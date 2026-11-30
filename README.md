@@ -151,9 +151,10 @@ systemctl status plane.service
 tail -F logs/plane.log
 ```
 
-安装启动 `plane.service` 并启用开机自启。服务以调用 `sudo` 的部署账号运行，直接以 root 执行安装脚本时使用运行目录的属主账号。服务最早在系统开机满 10 秒时启动。后台运行时应用日志写入 `logs/plane.log`，启动脚本和第三方库的标准输出、错误可用 `sudo journalctl -u plane.service -f` 查看。
+安装脚本先执行 `timedatectl set-timezone Asia/Shanghai`，将板端时区设为 UTC+8 北京时间，再启动 `plane.service` 并启用开机自启。时区设置失败时会提示修复命令并继续安装；卸载服务不恢复时区。服务以调用 `sudo` 的部署账号运行，直接以 root 执行安装脚本时使用运行目录的属主账号。服务最早在系统开机满 10 秒时启动。后台运行时应用日志写入 `logs/plane.log`，启动脚本和第三方库的标准输出、错误可用 `sudo journalctl -u plane.service -f` 查看。
 
 使用 `./runplane.sh --service [plane_dir]` 启动后台服务，使用 `./stopplane.sh` 停止。主动停止会取消已排队的自动重启，保留下次开机自启。服务模式的优雅停机超时为 10 秒，手动模式可通过 `./stopplane.sh [超时秒数]` 指定。
+启动脚本会检查当前时区名称是否为 `Asia/Shanghai`。不是该时区或无法读取时，脚本输出警告和 `sudo timedatectl set-timezone Asia/Shanghai`，但不阻止程序启动。
 
 异常退出后等待 5 秒重启。60 秒内最多启动 5 次，超过限额进入 `failed`。排除故障后执行 `sudo systemctl reset-failed plane.service`，再执行 `./runplane.sh --service`。
 

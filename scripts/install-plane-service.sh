@@ -199,6 +199,8 @@ if ! cmp -s -- "$staging/$plane_service_unit" "$plane_service_file"; then
     install -m 0644 -- "$staging/$plane_service_unit" "$plane_service_file"
 fi
 
+plane_timezone_configure
+
 if (( ! core_managed )); then
     printf '%s\n%s%s\n%s\n' "$plane_service_marker" "$previous_prefix" "$previous_core" "$core_assignment" > "$staging/core.conf"
     config_created=1

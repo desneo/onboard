@@ -4,6 +4,30 @@
 plane_service_unit=plane.service
 plane_service_file=/etc/systemd/system/plane.service
 plane_service_marker='# 由 install-plane-service.sh 管理'
+plane_timezone=Asia/Shanghai
+plane_timezone_fix_command='sudo timedatectl set-timezone Asia/Shanghai'
+
+plane_timezone_warn() {
+    printf '警告: %s\n' "$1" >&2
+    printf '修复命令: %s\n' "$plane_timezone_fix_command" >&2
+}
+
+plane_timezone_check() {
+    local current_timezone
+    if ! current_timezone=$(timedatectl show -p Timezone --value); then
+        plane_timezone_warn '无法读取当前时区，要求使用 Asia/Shanghai（UTC+8 北京时间）'
+    elif [[ "$current_timezone" != "$plane_timezone" ]]; then
+        plane_timezone_warn "当前时区为 ${current_timezone:-空}，要求使用 Asia/Shanghai（UTC+8 北京时间）"
+    fi
+    return 0
+}
+
+plane_timezone_configure() {
+    if ! timedatectl set-timezone "$plane_timezone"; then
+        plane_timezone_warn '设置时区为 Asia/Shanghai（UTC+8 北京时间）失败，将继续安装服务'
+    fi
+    return 0
+}
 
 plane_service_error() {
     printf '错误: %s\n' "$*" >&2
@@ -86,6 +110,12 @@ runplane_main() {
         runplane_usage >&2
         return 1
     fi
+    if [[ "$mode" == systemd && -z "${INVOCATION_ID:-}" ]]; then
+        plane_service_error '--systemd 由 plane.service 使用'
+        return 1
+    fi
+
+    plane_timezone_check
 
     if [[ "$mode" != systemd ]]; then
         if plane_service_status; then
@@ -115,10 +145,6 @@ runplane_main() {
             return 1
         fi
     else
-        if [[ -z "${INVOCATION_ID:-}" ]]; then
-            plane_service_error '--systemd 由 plane.service 使用'
-            return 1
-        fi
         # 使用系统运行时间，异常恢复时无需再次等待开机延迟。
         read -r uptime _ < /proc/uptime
         uptime=${uptime%%.*}

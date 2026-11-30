@@ -96,6 +96,8 @@ include(CTest)
 add_subdirectory(tools/gcs_sim)
 
 if(BUILD_TESTING)
+  add_test(NAME start_scripts COMMAND bash "${CMAKE_SOURCE_DIR}/tests/unit/start_scripts_test.sh")
+
   add_executable(logging_flush_test tests/unit/logging_flush_test.cpp src/core/log.cpp)
   target_include_directories(logging_flush_test PRIVATE src)
   target_compile_options(logging_flush_test PRIVATE -Wall -Wextra)
