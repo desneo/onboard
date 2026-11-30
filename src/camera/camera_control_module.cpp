@@ -43,7 +43,7 @@ bool CameraControlModule::init() {
     }
     std::string error;
     if (!driver_) {
-        auto transport = make_pod_transport(config_.pod_control_url, error);
+        auto transport = make_pod_transport(config_.pod_control_url, config_.pod_local_ip, error);
         if (transport) {
             driver_ = make_pod_driver(config_.pod_model, std::move(transport), error);
         }
@@ -53,7 +53,7 @@ bool CameraControlModule::init() {
     state_->model = config_.pod_model;
     state_->canMove = driver_ && driver_->can_move();
     if (!driver_) {
-        set_control_error(std::move(error));
+        set_control_error("吊舱控制无法使用：" + (error.empty() ? std::string("初始化失败") : std::move(error)));
     }
     return true;
 }
@@ -151,6 +151,9 @@ void CameraControlModule::worker_loop() {
         if (!opened && now >= next_open) {
             std::string error;
             opened = driver_->start(error);
+            if (!opened) {
+                error = "吊舱控制无法使用：" + (error.empty() ? std::string("打开链路失败") : std::move(error));
+            }
             set_control_error(std::move(error));
             next_open = now + kOpenRetryPeriod;
         }

@@ -173,6 +173,7 @@ void apply_profile(const std::string& path, const std::vector<std::string>& loca
         matched_id = plane_id;
         config.plane_id = plane_id;
         config.board_ip = board_ip;
+        config.pod_local_ip = profile_value(options, "pod_local_ip");
         config.pod_model = profile_value(options, "pod_model");
         config.pod_video_url = profile_value(options, "pod_video_url");
         config.pod_control_url = profile_value(options, "pod_control_url");

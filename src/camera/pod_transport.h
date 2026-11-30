@@ -22,6 +22,6 @@ class PodTransport {
     virtual void stop() = 0;
 };
 
-std::unique_ptr<PodTransport> make_pod_transport(std::string_view url, std::string& error);
+std::unique_ptr<PodTransport> make_pod_transport(std::string_view url, std::string_view local_ip, std::string& error);
 
 }  // namespace plane::camera

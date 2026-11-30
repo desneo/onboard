@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import configparser
 import dataclasses
 import datetime as dt
@@ -435,14 +436,19 @@ def preflight(
 ) -> None:
     require_local_commands(["python3", "ssh", "rsync", "cmake"])
     sim = config.simulator
+    try:
+        start_program = shlex.split(sim.start_command)[0]
+        stop_program = shlex.split(sim.stop_command)[0]
+    except (ValueError, IndexError) as exc:
+        raise FleetError("SITL 启停命令为空或引号不完整") from exc
     sim_script = (
         f"if [ ! -d {shlex.quote(sim.scenario_dir)} ]; then "
         f"echo '缺少 SITL 目录: {shlex.quote(sim.scenario_dir)}'; exit 11; fi; "
         f"cd {shlex.quote(sim.scenario_dir)}; "
-        f"if [ ! -x {shlex.quote(sim.start_command)} ]; then "
-        f"echo '启动脚本不存在或不可执行: {shlex.quote(sim.start_command)}'; ls -la; exit 12; fi; "
-        f"if [ ! -x {shlex.quote(sim.stop_command)} ]; then "
-        f"echo '停止脚本不存在或不可执行: {shlex.quote(sim.stop_command)}'; ls -la; exit 13; fi; "
+        f"if [ ! -x {shlex.quote(start_program)} ]; then "
+        f"echo '启动脚本不存在或不可执行: {shlex.quote(start_program)}'; ls -la; exit 12; fi; "
+        f"if [ ! -x {shlex.quote(stop_program)} ]; then "
+        f"echo '停止脚本不存在或不可执行: {shlex.quote(stop_program)}'; ls -la; exit 13; fi; "
         "printf 'ok arch=%s dir=%s\\n' \"$(uname -m)\" \"$(pwd)\""
     )
     if include_simulator:
@@ -712,6 +718,9 @@ def configure_plane(base: PlaneConfiguration, plane: Plane, simulator_host: str 
         if port is not None:
             profile_text = set_ini_value(profile_text, plane.plane_id, "fc_url", f"udpout://{simulator_host}:{port}")
     addresses = {base.get("system", "board_ip")}
+    pod_local_ip = base.get("camera", "pod_local_ip")
+    if pod_local_ip:
+        addresses.add(pod_local_ip)
     settings = tuple(deployment_settings(base.profile_path, profile_text, addresses))
     return dataclasses.replace(base, profile_text=profile_text, settings=settings)
 
@@ -728,17 +737,42 @@ def configured_sitl_ports(configurations: Sequence[PlaneConfiguration]) -> list[
     return ports
 
 
+def configured_sitl_pod_ports(configurations: Sequence[PlaneConfiguration]) -> list[int]:
+    ports = []
+    for configuration in configurations:
+        url = configuration.get("camera", "pod_control_url")
+        if not url.startswith("udp://"):
+            continue
+        port = endpoint_port(url)
+        if port is not None and 0 < port <= 65535:
+            ports.append(port)
+    duplicates = sorted(port for port, count in Counter(ports).items() if count > 1)
+    if duplicates:
+        raise FleetError(f"所选飞机预置的 SITL 吊舱 UDP 端口重复: {duplicates}")
+    return ports
+
+
 def check_sitl_profile_listeners(
     config: FleetConfig, configurations: Sequence[PlaneConfiguration], remote: RemoteExecutor
 ) -> None:
-    ports = configured_sitl_ports(configurations)
-    if not ports:
+    flight_ports = configured_sitl_ports(configurations)
+    pod_ports = configured_sitl_pod_ports(configurations)
+    conflicts = sorted(set(flight_ports) & set(pod_ports))
+    if conflicts:
+        raise FleetError(f"所选飞机预置的 SITL 飞控与吊舱 UDP 端口冲突: {conflicts}")
+    if not flight_ports and not pod_ports:
         return
     sockets = remote.run(config.simulator, "ss -uln").stdout
     listening = {int(port) for port in re.findall(r":(\d+)\s", sockets)}
-    missing = sorted(set(ports) - listening)
-    if missing:
-        raise FleetError(f"SITL 主机 {config.simulator.host} 未监听预置飞控 UDP 端口: {missing}")
+    missing_flight = sorted(set(flight_ports) - listening)
+    missing_pod = sorted(set(pod_ports) - listening)
+    problems = []
+    if missing_flight:
+        problems.append(f"未监听预置飞控 UDP 端口: {missing_flight}")
+    if missing_pod:
+        problems.append(f"未监听预置吊舱 UDP 端口: {missing_pod}")
+    if problems:
+        raise FleetError(f"SITL 主机 {config.simulator.host} " + "；".join(problems))
 
 
 def remote_ipv4_addresses(plane: Plane, remote: RemoteExecutor) -> set[str]:
@@ -765,6 +799,8 @@ def deployment_settings(path: str, text: str, local_addresses: set[str]) -> list
     selected_ip: ipaddress.IPv4Address | None = None
     section_names = set()
     board_ips: set[ipaddress.IPv4Address] = set()
+    pod_local_ip_counts: Counter[ipaddress.IPv4Address] = Counter()
+    selected_pod_local_ip: ipaddress.IPv4Address | None = None
     groundstation_ip = ""
     for section in parser.sections():
         plane_id = section.strip()
@@ -782,6 +818,12 @@ def deployment_settings(path: str, text: str, local_addresses: set[str]) -> list
         if board_ip in board_ips:
             raise FleetError(f"部署预置 {path} 的 board_ip 重复: {board_ip}")
         board_ips.add(board_ip)
+        try:
+            pod_local_ip = ipaddress.IPv4Address(entry.get("pod_local_ip", ""))
+        except ipaddress.AddressValueError:
+            pod_local_ip = None
+        if pod_local_ip is not None:
+            pod_local_ip_counts[pod_local_ip] += 1
         fc_url = entry.get("fc_url", "")
         scheme, _, address = fc_url.partition("://")
         host_or_device, separator, port_or_baud = address.rpartition(":")
@@ -812,6 +854,7 @@ def deployment_settings(path: str, text: str, local_addresses: set[str]) -> list
         if selected_ip is not None:
             raise FleetError(f"部署预置 {path} 中有多个飞机 ID 匹配本机 IPv4")
         selected_ip = board_ip
+        selected_pod_local_ip = pod_local_ip
         selected = [
             ("communication", "plane_id", plane_id),
             ("system", "board_ip", str(board_ip)),
@@ -832,6 +875,14 @@ def deployment_settings(path: str, text: str, local_addresses: set[str]) -> list
 
     if selected_ip is None:
         raise FleetError(f"部署预置 {path} 未匹配本机 IPv4")
+    usable_pod_local_ip = (
+        selected_pod_local_ip is not None
+        and str(selected_pod_local_ip) in local_addresses
+        and selected_pod_local_ip not in board_ips
+        and pod_local_ip_counts[selected_pod_local_ip] == 1
+        and (not groundstation_ip or str(selected_pod_local_ip) != groundstation_ip)
+    )
+    selected.append(("camera", "pod_local_ip", str(selected_pod_local_ip) if usable_pod_local_ip else ""))
     connect_endpoints.extend(f"tcp/{peer_ip}:7447" for peer_ip in sorted(board_ips - {selected_ip}))
     selected.extend([
         ("communication", "zenoh_listen", f"tcp/{selected_ip}:7447"),

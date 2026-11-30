@@ -20,6 +20,7 @@ struct AppConfig {
     int state_report_period_ms = 1000;
 
     std::string board_ip;
+    std::string pod_local_ip;
     std::string pod_model;
     std::string pod_video_url;
     std::string pod_control_url;

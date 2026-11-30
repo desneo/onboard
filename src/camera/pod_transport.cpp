@@ -1,5 +1,6 @@
 #include "camera/pod_transport.h"
 
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -15,7 +16,11 @@ namespace {
 
 class UdpPodTransport final : public PodTransport {
    public:
-    UdpPodTransport(std::string host, std::string port) : host_(std::move(host)), port_(std::move(port)) {}
+    UdpPodTransport(std::string host, std::string port, std::string local_ip, in_addr local_address)
+        : host_(std::move(host)),
+          port_(std::move(port)),
+          local_ip_(std::move(local_ip)),
+          local_address_(local_address) {}
     ~UdpPodTransport() override { stop(); }
 
     bool start(std::string& error) override {
@@ -24,7 +29,7 @@ class UdpPodTransport final : public PodTransport {
         }
 
         addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
+        hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_DGRAM;
         hints.ai_flags = AI_NUMERICSERV;
         addrinfo* addresses = nullptr;
@@ -36,12 +41,23 @@ class UdpPodTransport final : public PodTransport {
         const std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> address_list(addresses, ::freeaddrinfo);
 
         int last_error = EADDRNOTAVAIL;
+        bool bind_failed = false;
         for (const auto* address = address_list.get(); address != nullptr; address = address->ai_next) {
             const int fd = ::socket(address->ai_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, address->ai_protocol);
             if (fd < 0) {
                 last_error = errno;
                 continue;
             }
+            sockaddr_in local{};
+            local.sin_family = AF_INET;
+            local.sin_addr = local_address_;
+            if (::bind(fd, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0) {
+                last_error = errno;
+                bind_failed = true;
+                ::close(fd);
+                continue;
+            }
+            bind_failed = false;
             // 已连接的 UDP socket 只接收指定 IP 和端口的数据报，并复用同一个源端口。
             if (::connect(fd, address->ai_addr, address->ai_addrlen) == 0) {
                 socket_ = fd;
@@ -50,7 +66,8 @@ class UdpPodTransport final : public PodTransport {
             last_error = errno;
             ::close(fd);
         }
-        error = std::string("打开吊舱 UDP 链路失败：") + std::strerror(last_error);
+        error = std::string(bind_failed ? "绑定吊舱 UDP 本地地址失败：" : "打开吊舱 UDP 链路失败：") +
+                "pod_local_ip=" + local_ip_ + " " + std::strerror(last_error);
         return false;
     }
 
@@ -100,12 +117,28 @@ class UdpPodTransport final : public PodTransport {
    private:
     std::string host_;
     std::string port_;
+    std::string local_ip_;
+    in_addr local_address_{};
     int socket_ = -1;
 };
 
 }  // namespace
 
-std::unique_ptr<PodTransport> make_pod_transport(std::string_view url, std::string& error) {
+std::unique_ptr<PodTransport> make_pod_transport(std::string_view url, std::string_view local_ip,
+                                                std::string& error) {
+    in_addr local_address{};
+    if (local_ip.empty()) {
+        error = "pod_local_ip 未配置";
+        return nullptr;
+    }
+    const std::string local_ip_text(local_ip);
+    const bool local_parsed = ::inet_pton(AF_INET, local_ip_text.c_str(), &local_address) == 1;
+    const auto ipv4 = ntohl(local_address.s_addr);
+    const auto first_octet = ipv4 >> 24;
+    if (!local_parsed || first_octet == 0 || first_octet == 127 || first_octet >= 224) {
+        error = "pod_local_ip 不是有效的单播 IPv4 地址: " + local_ip_text;
+        return nullptr;
+    }
     constexpr std::string_view prefix = "udp://";
     if (url.substr(0, prefix.size()) != prefix) {
         error = "pod_control_url 的传输类型暂未支持，仅支持 udp://";
@@ -137,7 +170,7 @@ std::unique_ptr<PodTransport> make_pod_transport(std::string_view url, std::stri
         error = "pod_control_url 的 UDP 主机无效";
         return nullptr;
     }
-    return std::make_unique<UdpPodTransport>(std::string(host), std::to_string(number));
+    return std::make_unique<UdpPodTransport>(std::string(host), std::to_string(number), local_ip_text, local_address);
 }
 
 }  // namespace plane::camera

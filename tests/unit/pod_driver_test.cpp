@@ -1,6 +1,8 @@
 #include "camera/pod_driver.h"
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -248,12 +250,38 @@ void test_jielian() {
             "捷联机械指令被转发");
 }
 
+struct LocalIpv4 {
+    in_addr address{};
+    std::string text;
+};
+
+LocalIpv4 local_ipv4() {
+    ifaddrs* interfaces = nullptr;
+    require(::getifaddrs(&interfaces) == 0, "无法枚举测试机 IPv4 地址");
+    LocalIpv4 result;
+    for (const auto* entry = interfaces; entry != nullptr; entry = entry->ifa_next) {
+        if (entry->ifa_addr == nullptr || entry->ifa_addr->sa_family != AF_INET ||
+            (entry->ifa_flags & IFF_UP) == 0 || (entry->ifa_flags & IFF_LOOPBACK) != 0) {
+            continue;
+        }
+        result.address = reinterpret_cast<const sockaddr_in*>(entry->ifa_addr)->sin_addr;
+        char buffer[INET_ADDRSTRLEN];
+        if (::inet_ntop(AF_INET, &result.address, buffer, sizeof(buffer)) != nullptr) {
+            result.text = buffer;
+            break;
+        }
+    }
+    ::freeifaddrs(interfaces);
+    require(!result.text.empty(), "测试机没有可用的非回环 IPv4 地址");
+    return result;
+}
+
 class LocalSocket {
    public:
-    LocalSocket() : fd(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)) {
+    explicit LocalSocket(in_addr local_address) : fd(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)) {
         require(fd >= 0, "创建测试 UDP socket 失败");
         address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_addr = local_address;
         require(::bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0,
                 "绑定测试 UDP socket 失败");
         socklen_t length = sizeof(address);
@@ -269,12 +297,24 @@ class LocalSocket {
 
 void test_udp() {
     std::string error;
-    require(!make_pod_transport("udp://localhost:65536", error) &&
-                !make_pod_transport("udp://:8001", error) && !make_pod_transport("serial:///dev/ttyS0:115200", error),
+    require(!make_pod_transport("udp://localhost:8001", "", error) && error == "pod_local_ip 未配置",
+            "接受了缺失的 pod_local_ip");
+    require(!make_pod_transport("udp://localhost:8001", "invalid", error) &&
+                error == "pod_local_ip 不是有效的单播 IPv4 地址: invalid" &&
+                !make_pod_transport("udp://localhost:8001", "0.1.2.3", error) &&
+                !make_pod_transport("udp://localhost:8001", "127.0.0.1", error) &&
+                !make_pod_transport("udp://localhost:8001", "224.0.0.1", error) &&
+                !make_pod_transport("udp://localhost:8001", "255.255.255.255", error),
+            "接受了非法的 pod_local_ip");
+    const auto local = local_ipv4();
+    require(!make_pod_transport("udp://localhost:65536", local.text, error) &&
+                !make_pod_transport("udp://:8001", local.text, error) &&
+                !make_pod_transport("serial:///dev/ttyS0:115200", local.text, error),
             "接受了非法或当前不支持的 pod_control_url");
-    LocalSocket gateway;
-    LocalSocket wrong_peer;
-    auto transport = make_pod_transport("udp://127.0.0.1:" + std::to_string(ntohs(gateway.address.sin_port)), error);
+    LocalSocket gateway(local.address);
+    LocalSocket wrong_peer(local.address);
+    auto transport = make_pod_transport(
+        "udp://" + local.text + ":" + std::to_string(ntohs(gateway.address.sin_port)), local.text, error);
     require(transport && transport->start(error) && transport->send({0x42}, error), "测试 UDP 发送失败");
     pollfd readable{gateway.fd, POLLIN, 0};
     require(::poll(&readable, 1, 500) == 1, "测试网关未收到帧");
@@ -283,6 +323,7 @@ void test_udp() {
     std::uint8_t byte = 0;
     require(::recvfrom(gateway.fd, &byte, 1, 0, reinterpret_cast<sockaddr*>(&peer), &peer_size) == 1 && byte == 0x42,
             "测试网关收到了错误的内容");
+    require(peer.sin_addr.s_addr == local.address.s_addr, "UDP 未绑定配置的 pod_local_ip");
     byte = 0xCC;
     require(::sendto(wrong_peer.fd, &byte, 1, 0, reinterpret_cast<const sockaddr*>(&peer), peer_size) == 1,
             "测试错误对端发送失败");
@@ -296,6 +337,12 @@ void test_udp() {
     }
     require(reply == PodFrame{0xDD}, "UDP 未使用同一源端口收发或未过滤错误对端");
     require(!transport->receive(reply), "UDP 接收了错误对端的数据报");
+
+    auto unavailable = make_pod_transport(
+        "udp://" + local.text + ":" + std::to_string(ntohs(gateway.address.sin_port)), "192.0.2.1", error);
+    require(unavailable && !unavailable->start(error) &&
+                error.find("绑定吊舱 UDP 本地地址失败") == 0,
+            "未报告 pod_local_ip 尚未配置在本机");
 }
 
 }  // namespace

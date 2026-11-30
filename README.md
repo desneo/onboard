@@ -39,7 +39,10 @@
 
 ### 相机／吊舱控制
 
-机载通过 UDP 接入艾晟 ASD-2、中科 D80 和捷联 A2416A 仿真吊舱。艾晟和中科支持双轴连续转动、单轴归零和指定机械角，固定光轴的捷联支持状态上报。机载按配置频率向 `sendToStation` 发布 `PodState`，`fields` 提供中文展示键和值。视频流地址随 `AgentInfo` 发布。
+机载通过 UDP 接入艾晟 ASD-2、中科 D80 和捷联 A2416A 吊舱。UDP socket 绑定预置中的
+`pod_local_ip`，使吊舱流量使用板卡上与组网地址分离的本地源地址。艾晟和中科支持双轴连续转动、
+单轴归零和指定机械角，固定光轴的捷联支持状态上报。机载按配置频率向 `sendToStation` 发布
+`PodState`，`fields` 提供中文展示键和值。视频流地址随 `AgentInfo` 发布。
 
 ### 地面站与机间通信
 
@@ -65,7 +68,7 @@
 当前已知限制：
 
 - 反无人机任务只实现中制导，不包含末端交接确认、视觉跟踪或末段导引撞击。
-- 吊舱控制链路支持仿真 UDP。实体吊舱使用的 RK3588 串口接入由 `PodTransport` 扩展。
+- 吊舱控制链路支持 UDP；RK3588 须由系统网络预先在组网网口上配置 `pod_local_ip`。
 - 友机状态参与 GCS 雷达航迹过滤，但尚未参与编队、避碰或其他协同决策。
 
 ## 目录概览
@@ -265,30 +268,41 @@ cd build/plane
 ### 机群部署预置
 
 `config/plane.ini` 的 `[deployment].profile` 必填且不能为空；部署时必须以包内相对路径引用随包预置。
-默认使用捷联 A2416A 仿真预置；只运行一架飞机时，也使用仅包含该飞机的预置。
+默认使用场景 02 的捷联 A2416A 仿真预置；只运行一架飞机时，也使用仅包含该飞机的预置。
 
 ```ini
 [deployment]
 profile = config/profiles/sitl_jielian_a2416a.ini
 ```
 
-预置使用飞机 ID 作为飞机节名，`board_ip` 和 `fc_url` 必填。UDP 飞控可填写 `udpout://192.168.1.56:14280`，串口可填写 `serial:///dev/ttyS0:57600`。以下为默认预置中的地面站和一号机。
+预置使用飞机 ID 作为飞机节名，`board_ip` 和 `fc_url` 必填。UDP 飞控可填写 `udpout://192.168.1.56:14280`，串口可填写 `serial:///dev/ttyS0:57600`。使用 UDP 吊舱时须填写 `pod_local_ip`，并由 Ubuntu 网络配置在同一网口预先配置该地址。以下为默认预置中的地面站和一号机。
 
 ```ini
 [groundstation]
+# 地面站 Zenoh TCP 监听所在的 IPv4 地址
 ip = 192.168.1.41
 
 [uav1]
+# 用于飞机身份识别、Zenoh 监听及地面站和机间通信的板卡 IPv4 地址
 board_ip = 192.168.1.100
+# 用于吊舱 UDP 通信的板卡本地源 IPv4 地址
+pod_local_ip = 192.168.1.120
+# 飞控连接地址
 fc_url = udpout://192.168.1.56:14280
+# 吊舱型号
 pod_model = jielian_a2416a
+# 吊舱视频流地址
 pod_video_url = rtsp://192.168.1.56:8554/jielian_a2416a
+# 吊舱控制和遥测 UDP 远端地址
 pod_control_url = udp://192.168.1.56:8001
 ```
 
 启动时，程序用已启用的非回环网卡 IPv4 地址匹配 `board_ip`。预置须有唯一匹配，飞机 ID 和板卡 IP 在文件内也须唯一。配置无法读取、必填项无效或匹配失败时，程序退出并记录原因。
 命中的节提供本机身份、飞控连接和吊舱配置，`pod_video_url` 随 `AgentInfo` 上报。
-`pod_model`、`pod_video_url` 和 `pod_control_url` 均可留空。
+`pod_model`、`pod_video_url` 和 `pod_control_url` 均可留空。配置 UDP 吊舱时，`pod_local_ip`
+缺失、不是有效单播 IPv4 或无法绑定只会禁用吊舱控制并通过日志和 `PodState` 提示，不会阻止
+飞控、Zenoh 和其他业务模块启动。UDP socket 绑定 `pod_local_ip` 和系统分配的临时端口，
+`pod_control_url` 仍表示吊舱远端地址。
 
 程序在本机 `board_ip` 的 TCP `7447` 端口监听，主动连接 `groundstation.ip` 和按 IPv4 数值升序排列的所有其他飞机。
 连接和监听端点由预置统一生成。`groundstation.ip` 可省略或留空，填写时须为单播 IPv4，且与所有板卡 IP 不同。

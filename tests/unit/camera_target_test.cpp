@@ -139,5 +139,21 @@ int main() {
     if (!wait_for([&] { return camera.pod_state()->connected; })) return 21;
     camera.stop();
     if (camera.pod_state()->connected || pod->moving != movement_count) return 22;
+
+    auto unavailable_config = config;
+    unavailable_config.pod_local_ip = "192.0.2.1";
+    unavailable_config.pod_control_url = "udp://192.0.2.2:8001";
+    plane::camera::CameraControlModule unavailable(unavailable_config);
+    if (!unavailable.init() || !unavailable.start()) return 23;
+    if (!wait_for([&] {
+            const auto state = unavailable.pod_state();
+            if (!state) return false;
+            const auto hint = state->fields.find("控制提示");
+            return !state->connected && hint != state->fields.end() &&
+                   std::get<std::string>(hint->second).find("吊舱控制无法使用") != std::string::npos;
+        })) {
+        return 24;
+    }
+    unavailable.stop();
     return 0;
 }

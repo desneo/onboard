@@ -414,17 +414,57 @@ class FleetCtlTest(unittest.TestCase):
         profile = (
             "# 现场机群\n[groundstation]\nip = 192.168.1.41\n"
             f"[uav1]\nboard_ip = {plane.host}\nfc_url = udpout://192.168.1.40:14280\n"
+            "pod_local_ip = 192.168.2.100\n"
             "pod_video_url = rtsp://pod/live?a=1&b=2\npod_control_url = udp://pod:8001\n"
             "[uav2]\nboard_ip = 192.168.1.101\nfc_url = serial:///dev/test:230400\n"
             "pod_model = zhongke_d80\npod_video_url = rtsp://second/live\n"
         )
-        source = self.configuration(plane, profile=profile)
+        settings = fleetctl.deployment_settings(
+            "config/profiles/site.ini", profile, {plane.host, "192.168.2.100"}
+        )
+        source = fleetctl.PlaneConfiguration(
+            "[deployment]\nprofile = config/profiles/site.ini\n",
+            "config/profiles/site.ini",
+            profile,
+            tuple(settings),
+        )
         result = fleetctl.configure_plane(source, plane, "192.168.1.56")
         self.assertEqual(result.profile_text, profile.replace("udpout://192.168.1.40:14280", "udpout://192.168.1.56:14280"))
+        self.assertEqual(result.get("camera", "pod_local_ip"), "192.168.2.100")
         self.assertEqual(result.get("camera", "pod_video_url"), "rtsp://pod/live?a=1&b=2")
         self.assertEqual(result.get("system", "board_ip"), plane.host)
         self.assertEqual(result.get("communication", "zenoh_connect"), "tcp/192.168.1.41:7447,tcp/192.168.1.101:7447")
         self.assertNotIn("pod_video_url", result.main)
+
+    def test_optional_pod_local_ip_never_blocks_deployment(self):
+        local_ip = "192.168.1.100"
+        base = (
+            f"[uav1]\nboard_ip = {local_ip}\nfc_url = serial:///dev/ttyS0:115200\n"
+            "{pod_local_ip}"
+            "[uav2]\nboard_ip = 192.168.1.101\nfc_url = serial:///dev/ttyS0:115200\n"
+            "{peer_pod_local_ip}"
+        )
+        cases = (
+            ("missing", "", "", {local_ip}, ""),
+            ("invalid", "pod_local_ip = invalid\n", "", {local_ip}, ""),
+            ("not-local", "pod_local_ip = 192.168.2.100\n", "", {local_ip}, ""),
+            ("board-conflict", f"pod_local_ip = {local_ip}\n", "", {local_ip}, ""),
+            (
+                "duplicate",
+                "pod_local_ip = 192.168.2.100\n",
+                "pod_local_ip = 192.168.2.100\n",
+                {local_ip, "192.168.2.100"},
+                "",
+            ),
+        )
+        for name, pod_local_ip, peer_pod_local_ip, addresses, expected in cases:
+            with self.subTest(name=name):
+                settings = fleetctl.deployment_settings(
+                    "profile.ini",
+                    base.format(pod_local_ip=pod_local_ip, peer_pod_local_ip=peer_pod_local_ip),
+                    addresses,
+                )
+                self.assertIn(("camera", "pod_local_ip", expected), settings)
 
     def test_full_deployment_overwrites_all_configuration_and_removes_old_files_preserving_logs(self):
         inventory_plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
@@ -679,26 +719,74 @@ class FleetCtlTest(unittest.TestCase):
         self.assertIn(f"profile = {configuration.profile_path}", configuration.main)
         remote.run.assert_called_once_with(plane, "ip -j -4 address show up")
 
-    def test_sitl_listener_check_uses_profile_ports_and_skips_serial(self):
+    def test_sitl_listener_check_uses_flight_and_pod_profile_ports(self):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+        def configuration(plane, fc_url, pod_control_url):
+            profile = (
+                f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = {fc_url}\n"
+                f"pod_control_url = {pod_control_url}\n"
+            )
+            return self.configuration(plane, profile=profile)
+
         configurations = (
-            self.configuration(config.planes[0], fc_url="udpout://192.168.1.56:14280"),
-            self.configuration(config.planes[1], fc_url="udpout://192.168.1.56:14581"),
+            configuration(config.planes[0], "udpout://192.168.1.56:14280", "udp://192.168.1.56:8001"),
+            configuration(config.planes[1], "udpout://192.168.1.56:14581", "udp://192.168.1.56:8002"),
         )
         remote = Mock()
-        remote.run.return_value.stdout = "UNCONN 0 0 0.0.0.0:14280 0.0.0.0:*\nUNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
+        remote.run.return_value.stdout = (
+            "UNCONN 0 0 0.0.0.0:14280 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:8001 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:8002 0.0.0.0:*\n"
+        )
         fleetctl.check_sitl_profile_listeners(config, configurations, remote)
         remote.run.assert_called_once_with(config.simulator, "ss -uln")
-        remote.run.return_value.stdout = "UNCONN 0 0 0.0.0.0:14580 0.0.0.0:*\n"
+
+        remote.run.return_value.stdout = "UNCONN 0 0 0.0.0.0:8001 0.0.0.0:*\nUNCONN 0 0 0.0.0.0:8002 0.0.0.0:*\n"
         with self.assertRaisesRegex(fleetctl.FleetError, "未监听预置飞控 UDP 端口"):
             fleetctl.check_sitl_profile_listeners(config, configurations, remote)
-        remote.reset_mock()
-        serial = self.configuration(config.planes[0], fc_url="serial:///dev/test:230400")
-        fleetctl.check_sitl_profile_listeners(config, (serial,), remote)
+
+        remote.run.return_value.stdout = "UNCONN 0 0 0.0.0.0:14280 0.0.0.0:*\nUNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
+        with self.assertRaisesRegex(fleetctl.FleetError, "未监听预置吊舱 UDP 端口"):
+            fleetctl.check_sitl_profile_listeners(config, configurations, remote)
+
+    def test_sitl_listener_check_skips_serial_and_empty_or_non_udp_pod(self):
+        config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+        remote = Mock()
+        for index, pod_control_url in enumerate(("", "serial:///dev/ttyS0:230400")):
+            plane = config.planes[index]
+            profile = (
+                f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = serial:///dev/test:230400\n"
+                f"pod_control_url = {pod_control_url}\n"
+            )
+            configuration = self.configuration(plane, profile=profile)
+            fleetctl.check_sitl_profile_listeners(config, (configuration,), remote)
         remote.run.assert_not_called()
-        duplicate = self.configuration(config.planes[1], fc_url="udpout://192.168.1.56:14280")
+
+    def test_sitl_listener_check_rejects_duplicate_and_conflicting_ports(self):
+        config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+        remote = Mock()
+
+        def configuration(plane, flight_port, pod_port):
+            profile = (
+                f"[{plane.plane_id}]\nboard_ip = {plane.host}\n"
+                f"fc_url = udpout://192.168.1.56:{flight_port}\n"
+                f"pod_control_url = udp://192.168.1.56:{pod_port}\n"
+            )
+            return self.configuration(plane, profile=profile)
+
+        first = configuration(config.planes[0], 14280, 8001)
+        duplicate_flight = configuration(config.planes[1], 14280, 8002)
         with self.assertRaisesRegex(fleetctl.FleetError, "端口重复"):
-            fleetctl.check_sitl_profile_listeners(config, (configurations[0], duplicate), remote)
+            fleetctl.check_sitl_profile_listeners(config, (first, duplicate_flight), remote)
+
+        duplicate_pod = configuration(config.planes[1], 14281, 8001)
+        with self.assertRaisesRegex(fleetctl.FleetError, "吊舱 UDP 端口重复"):
+            fleetctl.check_sitl_profile_listeners(config, (first, duplicate_pod), remote)
+
+        conflicting = configuration(config.planes[1], 14281, 14280)
+        with self.assertRaisesRegex(fleetctl.FleetError, "飞控与吊舱 UDP 端口冲突"):
+            fleetctl.check_sitl_profile_listeners(config, (first, conflicting), remote)
         remote.run.assert_not_called()
 
     def test_auto_discovery_configuration_bypass_is_removed(self):
@@ -998,6 +1086,21 @@ class FleetCtlTest(unittest.TestCase):
         with patch.object(fleetctl, "require_local_commands"):
             fleetctl.preflight(config, planes, remote, include_simulator=False)
         self.assertEqual([call.args[0] for call in remote.run.call_args_list], list(planes))
+
+    def test_simulator_preflight_checks_program_without_arguments(self):
+        config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+        simulator = dataclasses.replace(
+            config.simulator,
+            start_command="./start.sh --aircraft-model rocket_jielian_a2416a",
+        )
+        config = dataclasses.replace(config, simulator=simulator)
+        remote = Mock()
+        remote.run.return_value.stdout = "ok"
+        with patch.object(fleetctl, "require_local_commands"):
+            fleetctl.preflight(config, (), remote)
+        script = remote.run.call_args.args[1]
+        self.assertIn("[ ! -x ./start.sh ]", script)
+        self.assertNotIn("[ ! -x './start.sh --aircraft-model", script)
 
     def test_presence_counts_match_exact_plane_id(self):
         text = "他机上线: uav2\n他机上线: uav20\n他机下线: uav2\n他机上线: uav2\n"

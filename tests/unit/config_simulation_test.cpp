@@ -55,7 +55,8 @@ int main() {
         return static_cast<bool>(file);
     };
     const plane::core::AppConfig defaults;
-    if (!defaults.plane_id.empty() || !defaults.board_ip.empty() || !defaults.fc_link_type.empty() ||
+    if (!defaults.plane_id.empty() || !defaults.board_ip.empty() || !defaults.pod_local_ip.empty() ||
+        !defaults.fc_link_type.empty() ||
         !defaults.fc_udp_url.empty() || !defaults.fc_serial_device.empty() || defaults.fc_serial_baud != 0 ||
         defaults.log_flush_interval_ms != 1000 || defaults.pod_state_report_hz != 0 ||
         defaults.bt_update_rate_hz != 0 || defaults.bt_tick_period_s() != 0.0 ||
@@ -171,6 +172,7 @@ int main() {
     if (!write_main("", pod_options)) return 7;
     const std::string uav1 =
         "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14280\n"
+        "pod_local_ip = 192.168.1.200\n"
         "pod_model = jielian_a2416a\npod_video_url = rtsp://192.168.1.56:8554/jielian_a2416a\n"
         "pod_control_url = udp://192.168.1.56:8001\n";
     const std::string uav2 =
@@ -179,7 +181,8 @@ int main() {
     const std::string uav3 = "[uav3]\nboard_ip = 192.168.1.102\nfc_url = serial:///dev/ttyS0:57600\n";
     if (!write_profile("[groundstation]\nip = 192.168.1.41\n" + uav1 + uav3 + uav2)) return 8;
     if (!plane::core::load_config(path, config, &first) || config.plane_id != "uav1" ||
-        config.board_ip != "192.168.1.100" || config.fc_link_type != "udp" ||
+        config.board_ip != "192.168.1.100" || config.pod_local_ip != "192.168.1.200" ||
+        config.fc_link_type != "udp" ||
         config.fc_udp_url != "udpout://192.168.1.56:14280" || !config.is_sim ||
         !config.fc_serial_device.empty() || config.fc_serial_baud != 0 ||
         config.pod_model != "jielian_a2416a" || config.pod_video_url != "rtsp://192.168.1.56:8554/jielian_a2416a" ||
@@ -190,11 +193,18 @@ int main() {
         config.zenoh_connect != "tcp/192.168.1.41:7447,tcp/192.168.1.9:7447,tcp/192.168.1.102:7447") {
         return 9;
     }
+    const std::string invalid_pod_local_ip =
+        "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14280\n"
+        "pod_local_ip = invalid\npod_model = jielian_a2416a\npod_control_url = udp://192.168.1.56:8001\n";
+    if (!write_profile(invalid_pod_local_ip) || !plane::core::load_config(path, config, &first) ||
+        config.pod_local_ip != "invalid") {
+        return 47;
+    }
     const std::vector<std::string> second{"192.168.1.9"};
     if (!write_profile(uav1 + uav2 + uav3) || !plane::core::load_config(path, config, &second) ||
         config.plane_id != "uav2" || config.board_ip != "192.168.1.9" ||
         config.fc_udp_url != "udpin://:14281" || !config.is_sim ||
-        config.pod_video_url != "rtsp://192.168.1.56:8555/jielian_a2416a" ||
+        config.pod_video_url != "rtsp://192.168.1.56:8555/jielian_a2416a" || !config.pod_local_ip.empty() ||
         !config.pod_model.empty() || !config.pod_control_url.empty() ||
         config.zenoh_listen != "tcp/192.168.1.9:7447" ||
         config.zenoh_connect != "tcp/192.168.1.100:7447,tcp/192.168.1.102:7447") {
