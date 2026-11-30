@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import configparser
 import dataclasses
 import errno
 import importlib.util
@@ -65,6 +66,24 @@ class FleetCtlTest(unittest.TestCase):
         self.assertIn("飞控系统参数已缓存", sources)
         self.assertIn("[%^%l%$] [%t] %s:%# %v", sources)
         self.assertNotIn("[线程%t]", sources)
+
+    def test_repository_default_sitl_uses_d75_platform_seeker(self):
+        main = configparser.ConfigParser(interpolation=None)
+        main.read(ROOT / fleetctl.PLANE_CONFIG, encoding="utf-8")
+        profile_path = main["deployment"]["profile"]
+        self.assertEqual(profile_path, "config/profiles/sitl_aisheng_asd2.ini")
+
+        profile = configparser.ConfigParser(interpolation=None)
+        profile.read(ROOT / profile_path, encoding="utf-8")
+        for index in range(1, 5):
+            entry = profile[f"uav{index}"]
+            self.assertEqual(entry["pod_model"], "aisheng_asd2")
+            self.assertEqual(entry["fc_url"], f"udpout://192.168.1.56:{14279 + index}")
+            self.assertEqual(entry["pod_control_url"], f"udp://192.168.1.56:{8000 + index}")
+            self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.1.56:{8553 + index}/aisheng_seeker")
+
+        fleet = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+        self.assertEqual(fleet.simulator.start_command, "./start.sh --aircraft-model rocket_aisheng_seeker")
 
     def test_parse_dynamic_endpoints_by_uri_and_port(self):
         output = """
@@ -1091,7 +1110,7 @@ class FleetCtlTest(unittest.TestCase):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
         simulator = dataclasses.replace(
             config.simulator,
-            start_command="./start.sh --aircraft-model rocket_jielian_a2416a",
+            start_command="./start.sh --aircraft-model rocket_aisheng_seeker",
         )
         config = dataclasses.replace(config, simulator=simulator)
         remote = Mock()

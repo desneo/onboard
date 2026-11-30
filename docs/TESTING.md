@@ -158,8 +158,8 @@ cd build/plane
 
 ### 3.3 部署预置板端验收
 
-1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 `rocket_jielian_a2416a` 一号机，在 `192.168.1.56:14280` 提供飞控连接、`192.168.1.56:8001` 提供吊舱 UDP，并提供 `rtsp://192.168.1.56:8554/jielian_a2416a` 视频流。
-2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_jielian_a2416a.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
+1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_seeker` 一号机，在 `192.168.1.56:14280` 提供飞控连接、`192.168.1.56:8001` 提供吊舱 UDP，并提供 `rtsp://192.168.1.56:8554/aisheng_seeker` 视频流。
+2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_aisheng_asd2.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
 3. 确认机载监听 `192.168.1.100:7447`，主动连接正在 TCP `7447` 监听的地面站 `192.168.1.41`，以及其他飞机。检查地面站收到 `uav1` 的 `AgentInfo` 和持续的 `VehicleState`。可从同一网络显式连接机载并查询。
 
 ```bash
@@ -167,7 +167,7 @@ cd build/plane
 ```
 
 通过标准为启动日志显示匹配 `uav1`、飞控实际连接到 `14280`、吊舱 UDP 使用本地源地址 `192.168.1.120` 连接远端 `8001`，并收到 `fcLinkState=connected` 的有效位置遥测。
-查询结果应包含 `agentId=uav1`、`boardIp=192.168.1.100`、`videoUrl=rtsp://192.168.1.56:8554/jielian_a2416a` 和 `isSim=true`。
+查询结果应包含 `agentId=uav1`、`boardIp=192.168.1.100`、`videoUrl=rtsp://192.168.1.56:8554/aisheng_seeker` 和 `isSim=true`。
 
 ### 3.4 开机自启和崩溃恢复验收
 
@@ -328,7 +328,7 @@ UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由
 应使相机模块提示吊舱控制无法使用；有效但不属于本机的地址应绑定失败并周期重试。以上场景中相机模块
 初始化和主程序启动均须成功，`PodState.connected=false` 且 `fields["控制提示"]` 包含失败原因。
 
-板端验收在 `192.168.1.56` 的场景 02 按 `--aircraft-model` 分别选择 `rocket_jielian_a2416a`、`rocket_aisheng_seeker` 和 `rocket_zhongke_d80`。按 `interfaces.tsv` 核对飞控和吊舱 UDP 端口。部署到 `uav1` 前确认同一网口同时存在 `192.168.1.100/24` 和 `192.168.1.120/24`；启动后确认吊舱 UDP 使用 `.120`，Zenoh 仍监听 `.100:7447`，并收到 `fcLinkState=connected` 的实际位置遥测。
+板端默认验收使用 D75 平台式导引头模型 `rocket_aisheng_seeker`；其他型号验收再按 `--aircraft-model` 选择 `rocket_jielian_a2416a` 或 `rocket_zhongke_d80`。按 `interfaces.tsv` 核对飞控和吊舱 UDP 端口。部署到 `uav1` 前确认同一网口同时存在 `192.168.1.100/24` 和 `192.168.1.120/24`；启动后确认吊舱 UDP 使用 `.120`，Zenoh 仍监听 `.100:7447`，并收到 `fcLinkState=connected` 的实际位置遥测。
 
 ```bash
 ./build/gcs_sim --plane-id uav1 --no-radar-udp --control-settle-ms 700 --listen-seconds 4 --pod-angles 10,15

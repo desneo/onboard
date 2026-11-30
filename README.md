@@ -39,7 +39,7 @@
 
 ### 相机／吊舱控制
 
-机载通过 UDP 接入艾晟 ASD-2、中科 D80 和捷联 A2416A 吊舱。UDP socket 绑定预置中的
+机载通过 UDP 接入 D75 平台式导引头（艾晟 ASD-2-075-DD0）、中科 D80 和捷联 A2416A 吊舱。UDP socket 绑定预置中的
 `pod_local_ip`，使吊舱流量使用板卡上与组网地址分离的本地源地址。艾晟和中科支持双轴连续转动、
 单轴归零和指定机械角，固定光轴的捷联支持状态上报。机载按配置频率向 `sendToStation` 发布
 `PodState`，`fields` 提供中文展示键和值。视频流地址随 `AgentInfo` 发布。
@@ -268,11 +268,11 @@ cd build/plane
 ### 机群部署预置
 
 `config/plane.ini` 的 `[deployment].profile` 必填且不能为空；部署时必须以包内相对路径引用随包预置。
-默认使用场景 02 的捷联 A2416A 仿真预置；只运行一架飞机时，也使用仅包含该飞机的预置。
+默认使用场景 02 的 D75 平台式导引头（艾晟 ASD-2-075-DD0）仿真预置；只运行一架飞机时，也使用仅包含该飞机的预置。
 
 ```ini
 [deployment]
-profile = config/profiles/sitl_jielian_a2416a.ini
+profile = config/profiles/sitl_aisheng_asd2.ini
 ```
 
 预置使用飞机 ID 作为飞机节名，`board_ip` 和 `fc_url` 必填。UDP 飞控可填写 `udpout://192.168.1.56:14280`，串口可填写 `serial:///dev/ttyS0:57600`。使用 UDP 吊舱时须填写 `pod_local_ip`，并由 Ubuntu 网络配置在同一网口预先配置该地址。以下为默认预置中的地面站和一号机。
@@ -290,9 +290,9 @@ pod_local_ip = 192.168.1.120
 # 飞控连接地址
 fc_url = udpout://192.168.1.56:14280
 # 吊舱型号
-pod_model = jielian_a2416a
+pod_model = aisheng_asd2
 # 吊舱视频流地址
-pod_video_url = rtsp://192.168.1.56:8554/jielian_a2416a
+pod_video_url = rtsp://192.168.1.56:8554/aisheng_seeker
 # 吊舱控制和遥测 UDP 远端地址
 pod_control_url = udp://192.168.1.56:8001
 ```
