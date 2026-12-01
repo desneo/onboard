@@ -60,8 +60,10 @@ Camera Control 管理吊舱生命周期和命令调度，按 `pod_model` 选择 
 中制导通过 common 中的唯一公共接口
 直接链接 `libmidcourse_alg.so`，不通过 Plugin Management 或 Pluma 加载。构建及运行不依赖
 OpenCV、RGA、Pluma 或 RKNN。
+默认 `TwoAxisGimbal` 策略只使用 D75 静态能力做交班候选规划；Midcourse Controller 不依赖 Camera Control，
+不调用 `updateGimbal()` 或 `notifyHandoverConfirmed()`。算法输出的 `handover_ready` 只进入结构化日志。
 通用 Plugin Management 模块保留在 `src/plugin`，当前为空实现，仅接入模块生命周期，供后续插件扩展。
-`AntiUav` 只编排 Arm／Takeoff／Midcourse，不包含视觉或末制导；独立飞行指令保持可用。
+`AntiUav` 只编排 Arm／Takeoff／WaitTarget／Midcourse，不包含视觉或末制导；独立飞行指令保持可用。
 
 | 模块 | 主要职责 |
 | --- | --- |
@@ -74,7 +76,7 @@ OpenCV、RGA、Pluma 或 RKNN。
 | Task Scheduler | Task 与独立 Command 的唯一仲裁者 |
 | Task Execution Engine | 创建并运行任务树和指令树 |
 | Target Management | 雷达／地面站目标的最新值与按配置保留的严格递增历史 |
-| Midcourse Controller | 会话内持有聚合门面 `MidcourseAlgorithm`，使用算法公共类型完成初始化、输入量测并读取控制指令 |
+| Midcourse Controller | 会话内持有聚合门面 `MidcourseAlgorithm`，完成初始化、输入量测、读取飞控指令和记录规划状态，不控制吊舱 |
 | Camera Control | 相机链路、状态和控制能力 |
 | Geographic Tool | 地理距离和方位计算 |
 
@@ -233,18 +235,22 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
   配置加载后应用实际周期；日志重新初始化前先停止并回收旧刷新线程，正常退出前刷新剩余日志。
 - Flight Control 在飞控连接建立后读取并缓存通用 PX4 飞控系统参数；断连使缓存失效，重连后后台重读。
   中制导默认从 `[midcourse_algorithm]` 取规划限值，`use_px4_limits = true` 时从缓存取值。
+- 中制导每个 BT tick 先调用 `MidcourseAlgorithm::update` 并下发飞控指令，再按时间顺序调用
+  `updateTarget`，使本 tick 新量测在下一 tick 生效。TwoAxisGimbal 规划不要求 `quat_body_to_ned`；
+  当前传入 `nullopt`，且不进入可选云台控制接口。
 - `[midcourse].target_history_size` 必须填写 5～30 的整数，同时作为每航迹目标历史缓存深度和
   Midcourse 初始化所需的本次任务有效帧数 N。Target Management 独立于任务生命周期持续保留每个航迹最近 N 帧；
   中制导启动和停止不得清除此全局历史。Task Execution Engine 在反无任务启动时记录 revision 快照，Midcourse 只使用
   快照后的锁定航迹数据，使 Arm／Takeoff 期间收到的数据参与初始化、任务启动前的全局历史不参与初始化。
 - Target Management 在接受有效目标时原子更新最新值、历史、本机单调接收时间和墙钟接收时间，
-  按航迹首帧即时记录、后续 20 秒汇总。独立的可唤醒监测线程只在存在目标需求时工作，
+  并逐帧记录航迹、时间戳、历史深度、revision 和完整地理位置。独立的可唤醒监测线程只在存在目标需求时工作，
   连续 2 秒无所需目标更新后每 2 秒输出提示，不等待 BehaviorTree、MAVSDK 或算法锁。
 - Target Management 为每条被接受的目标更新分配进程内全局递增 revision，并在历史项中保存 revision 和本机
   单调接收时间；重复或乱序数据不递增 revision。`TargetStoreApi::gcs_target_updates_after` 返回反无任务 revision
   快照后的锁定航迹数据和最后接收时刻。
-  `[midcourse].target_timeout_ms` 必填正整数，单位为毫秒。超时检查从进入 Midcourse 起生效；已有本次任务数据时
-  按最后接收时间检查，尚无数据时从进入 Midcourse 起等待首帧。随后每帧被本次任务接受的锁定航迹数据刷新计时；
+  `[midcourse].target_timeout_ms` 必填正整数，单位为毫秒。`WaitTarget` 在 Midcourse 前只使用 revision
+  快照后的数据等待首帧，并按最后接收时间检查新鲜度；零帧或只有陈旧帧时不创建中制导会话。
+  随后每帧被本次任务接受的锁定航迹数据刷新计时；
   重复、乱序和其他航迹既不进入本次初始化数据集，也不刷新计时。
   严格超过阈值时由 BT tick 返回失败，沿用执行引擎清理、取消目标需求和 `Failed` 上报链路。
   收齐本次任务 N 帧后才调用算法初始化并启动 Offboard；30 秒初始化上限从进入 Midcourse 起独立生效。
@@ -298,7 +304,9 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
   保留其中的日志和 `logs/core/`。整目录回退备份独立保存，不作为配置来源。
 - SITL 部署使用包内预置声明的 UDP 端口和 `tests/fleet.ini` 的 `simulator.host`，
   必须验证对应端口实际监听以及启动后的飞控连接和遥测；串口连接按包内预置执行。
-- 修改后至少执行与风险相称的构建或静态检查。
+- 修改后直接使用 AArch64 工具链构建算法库、相关测试程序和完整运行包，不以 x64 构建结果替代交付验证。
+- ARM64 测试程序和完整运行包部署到 `tests/fleet.ini` 的 uav1 验证；动态库解析和
+  `./plane --deps-check` 必须在板端执行。
 - 优先运行与改动直接相关的现有测试，测试选择和命令见 `TESTING.md`。
 - 修改公共接口、插件加载、配置解析或媒体链路时，必须运行相应契约或集成测试。
 - 硬件、飞控、摄像头或真实流环境不可用时，明确记录未执行项，不得宣称通过。
@@ -357,6 +365,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 | GCS 目标历史 | 按 `midcourse.target_history_size` 为每个目标全局保留最近 N 条；Midcourse 初始化仅使用本次会话进入后重新收到的 N 条 |
 | 中制导集成 | 引用 `common_include/algorithm/midcourse_alg.h`，直连带 SONAME 的 `libmidcourse_alg.so`，不使用 Pluma |
 | 中制导输出 | 读取 `MidCourseOutput`，按指令类型使用 NED 速度和加速度前馈或 Attitude Offboard；飞控层转换单位及 MAVSDK 设定值格式，先发设定值再启动 Offboard |
+| 平台式规划边界 | `TwoAxisGimbal` 只消费 D75 静态能力并记录 `handover_ready`；不读取云台状态、不下发云台指令、不确认末制导交班 |
 | 雷达友机过滤 | 友机状态来自 Zenoh；只过滤门限内实际匹配航迹，友机未出现在雷达帧中不阻塞靶机 |
 
 重大决策变化时应在本节补充背景、选择、替代方案和影响，不得只修改代码。

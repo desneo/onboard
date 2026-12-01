@@ -15,8 +15,12 @@
 namespace plane::target {
 namespace {
 
-constexpr std::int64_t kTargetSummaryIntervalMs = 20000;
 constexpr std::int64_t kMissingTargetIntervalMs = 2000;
+
+std::string geo_text(const plane::model::GeoPoint& value) {
+    return fmt::format("{{latitude={:.6f} longitude={:.6f} height={:.1f} altitude={:.1f}}}", value.latitude,
+                       value.longitude, value.height, value.altitude);
+}
 
 std::string reception_time_text(std::chrono::system_clock::time_point received_time) {
     const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(received_time.time_since_epoch());
@@ -236,55 +240,38 @@ void TargetStore::monitor_loop() {
 
 void TargetStore::on_gcs_target(const plane::model::GcsTarget& target) {
     if (target.trackId.empty() || target.timestamp_ms <= 0) {
-        SPDLOG_WARN("忽略非法 GCS 目标: trackId={} timestamp_ms={}", target.trackId, target.timestamp_ms);
+        SPDLOG_WARN("忽略非法 GCS 目标: trackId={} timestamp_ms={} geoPos={}", target.trackId,
+                    target.timestamp_ms, geo_text(target.geoPos));
         return;
     }
     std::size_t history_size = 0;
-    std::size_t pending_updates = 0;
-    bool first_received = false;
-    bool summarize = false;
+    std::uint64_t revision = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!running_) return;
         const auto latest = gcs_latest_.find(target.trackId);
         if (latest != gcs_latest_.end() && target.timestamp_ms <= latest->second.timestamp_ms) {
-            SPDLOG_WARN("忽略乱序或重复 GCS 目标: trackId={} timestamp_ms={} latest.timestamp_ms={}", target.trackId,
-                        target.timestamp_ms, latest->second.timestamp_ms);
+            SPDLOG_WARN(
+                "忽略乱序或重复 GCS 目标: trackId={} timestamp_ms={} latest.timestamp_ms={} geoPos={}",
+                target.trackId, target.timestamp_ms, latest->second.timestamp_ms, geo_text(target.geoPos));
             return;
         }
         const auto now = plane::core::now_ms();
-        auto [reception, inserted] = receptions_.try_emplace(target.trackId);
-        auto& state = reception->second;
-        first_received = inserted;
+        auto& state = receptions_[target.trackId];
         state.received_ms = now;
         state.received_time = std::chrono::system_clock::now();
-        if (inserted) {
-            state.last_summary_ms = now;
-        } else {
-            ++state.pending_updates;
-            if (now - state.last_summary_ms >= kTargetSummaryIntervalMs) {
-                summarize = true;
-                pending_updates = state.pending_updates;
-                state.pending_updates = 0;
-                state.last_summary_ms = now;
-            }
-        }
         gcs_latest_[target.trackId] = target;
         auto& history = gcs_history_[target.trackId];
-        history.push_back(TargetHistoryItem{target, ++gcs_target_revision_, now});
+        revision = ++gcs_target_revision_;
+        history.push_back(TargetHistoryItem{target, revision, now});
         if (history.size() > static_cast<std::size_t>(config_.midcourse_target_history_size)) {
             history.pop_front();
         }
         history_size = history.size();
     }
     monitor_cv_.notify_all();
-    if (first_received) {
-        SPDLOG_INFO("GCS 目标更新: trackId={} timestamp_ms={} history_size={}", target.trackId, target.timestamp_ms,
-                    history_size);
-    } else if (summarize) {
-        SPDLOG_INFO("GCS 目标更新汇总: trackId={} timestamp_ms={} history_size={} 更新数量={}", target.trackId,
-                    target.timestamp_ms, history_size, pending_updates);
-    }
+    SPDLOG_INFO("GCS 目标更新: trackId={} timestamp_ms={} history_size={} revision={} geoPos={}", target.trackId,
+                target.timestamp_ms, history_size, revision, geo_text(target.geoPos));
 }
 
 }  // namespace plane::target

@@ -22,6 +22,7 @@
 #include "task/nodes/self_check_node.h"
 #include "task/nodes/stop_motor_node.h"
 #include "task/nodes/takeoff_node.h"
+#include "task/nodes/wait_target_node.h"
 #include "task/task_events.h"
 
 namespace plane::task {
@@ -195,6 +196,8 @@ BT::Tree TaskExecutionEngine::build_task_tree(const std::vector<std::string>& no
     factory.registerNodeType<ArmNode>("Arm", &flight_control_, &state_store_, &config_);
     factory.registerNodeType<TakeoffNode>("Takeoff", &flight_control_, &state_store_, &config_, &system_param_,
                                           &command_context_);
+    factory.registerNodeType<WaitTargetNode>("WaitTarget", &flight_control_, &state_store_, &config_, &task_context_,
+                                             &target_store_);
     factory.registerNodeType<MidcourseNode>("Midcourse", &flight_control_, &state_store_, &config_, &task_context_,
                                             &midcourse_controller_);
 

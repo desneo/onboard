@@ -68,7 +68,7 @@ SERIAL_BAUD_RATES = frozenset(
 )
 PEER_LINK_RE = re.compile(r"他机(上线|下线):\s*([^\s]+)")
 GCS_TARGET_HISTORY_RE = re.compile(
-    r"GCS 目标更新(?:汇总)?: trackId=([^\s]+) timestamp_ms=\d+ history_size=(\d+)(?=\s|$)"
+    r"GCS 目标更新: trackId=([^\s]+) timestamp_ms=\d+ history_size=(\d+)(?=\s|$)"
 )
 LOG_TIME_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\]")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -837,11 +837,12 @@ def configured_sitl_pod_status_forward_ports(configurations: Sequence[PlaneConfi
 
 
 def check_sitl_profile_listeners(
-    config: FleetConfig, configurations: Sequence[PlaneConfiguration], remote: RemoteExecutor
+    config: FleetConfig, configurations: Sequence[PlaneConfiguration], remote: RemoteExecutor, *,
+    check_camera: bool = True,
 ) -> None:
     flight_ports = configured_sitl_ports(configurations)
-    pod_ports = configured_sitl_pod_ports(configurations)
-    forward_ports = configured_sitl_pod_status_forward_ports(configurations)
+    pod_ports = configured_sitl_pod_ports(configurations) if check_camera else []
+    forward_ports = configured_sitl_pod_status_forward_ports(configurations) if check_camera else []
     conflicts = sorted(set(flight_ports) & set(pod_ports))
     if conflicts:
         raise FleetError(f"所选飞机预置的 SITL 飞控与吊舱 UDP 端口冲突: {conflicts}")
@@ -1628,7 +1629,7 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
 
 
 def radar_history_ready(text: str, target_id: str = "", *, required_size: int) -> bool:
-    """依据当前运行日志中的缓存帧数判断就绪，不将降频日志条数当作雷达帧数。"""
+    """依据逐帧接收日志中的缓存帧数判断雷达历史是否就绪。"""
     return any(
         (not target_id or observed_track_id == target_id) and int(history_size) >= required_size
         for observed_track_id, history_size in GCS_TARGET_HISTORY_RE.findall(text)
@@ -1788,7 +1789,9 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
 
         deployment = prepare_plane_deployment(plane, bundle, remote, run_dir, config.simulator.host)
         configuration = deployment.configuration
-        check_sitl_profile_listeners(config, (configuration,), remote)
+        # 本命令只验证中制导飞行链路。当前 TwoAxisGimbal 为规划-only，
+        # 不读取吊舱状态、不下发吊舱指令，也不验证状态帧转发。
+        check_sitl_profile_listeners(config, (configuration,), remote, check_camera=False)
         raw_target_history_size = configuration.get("midcourse", "target_history_size", "20")
         try:
             target_history_size = int(raw_target_history_size)

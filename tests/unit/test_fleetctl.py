@@ -264,14 +264,14 @@ class FleetCtlTest(unittest.TestCase):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[1]
         source = self.configuration(
             plane, "[system]\nsafe_height_m = 25\n[camera]\npod_state_report_hz = 7\n"
-            "[midcourse_algorithm]\nv_cruise_m_s = 12\n",
+            "[midcourse_algorithm]\nhandover_terminal_weight = 1.2\n",
             fc_url="serial:///dev/test:230400",
         )
         result = fleetctl.configure_plane(source, plane, "192.168.1.56")
         self.assertEqual(result.profile_text, source.profile_text)
         self.assertIn("safe_height_m = 25", result.main)
         self.assertIn("pod_state_report_hz = 7", result.main)
-        self.assertIn("v_cruise_m_s = 12", result.main)
+        self.assertIn("handover_terminal_weight = 1.2", result.main)
         self.assertIn("profile = config/profiles/site.ini", result.main)
         self.assertEqual(result.get("flight_control", "serial_device"), "/dev/test")
         self.assertEqual(result.get("flight_control", "serial_baud"), "230400")
@@ -892,6 +892,12 @@ class FleetCtlTest(unittest.TestCase):
         with self.assertRaisesRegex(fleetctl.FleetError, "未监听预置导引头状态转发 UDP 端口"):
             fleetctl.check_sitl_profile_listeners(config, configurations, remote)
 
+        remote.run.return_value.stdout = (
+            "UNCONN 0 0 0.0.0.0:14280 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
+        )
+        fleetctl.check_sitl_profile_listeners(config, configurations, remote, check_camera=False)
+
     def test_sitl_listener_check_skips_serial_and_disabled_status_forward_destination(self):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
         remote = Mock()
@@ -1149,7 +1155,7 @@ class FleetCtlTest(unittest.TestCase):
                  patch.object(fleetctl, "preflight") as preflight, \
                  patch.object(fleetctl, "ensure_bundle", return_value=root / "bundle"), \
                  patch.object(fleetctl, "prepare_plane_deployment", return_value=deployment), \
-                 patch.object(fleetctl, "check_sitl_profile_listeners"), \
+                 patch.object(fleetctl, "check_sitl_profile_listeners") as listener_check, \
                  patch.object(fleetctl, "backup_plane_runtime", return_value="/tmp/backup"), \
                  patch.object(fleetctl, "stop_planes"), \
                  patch.object(fleetctl, "deploy_plane_bundle"), \
@@ -1160,6 +1166,7 @@ class FleetCtlTest(unittest.TestCase):
                  patch("builtins.print", side_effect=displayed):
                 self.assertEqual(fleetctl.command_test_midcourse(args, config, remote), 0)
             preflight.assert_called_once_with(config, (plane,), remote, include_simulator=False)
+            listener_check.assert_called_once_with(config, (deployment.configuration,), remote, check_camera=False)
             stop_simulator.assert_not_called()
             start_simulator.assert_not_called()
             report_path, = (root / "logs/fleet").glob("*/midcourse-report.json")
@@ -1189,28 +1196,28 @@ class FleetCtlTest(unittest.TestCase):
         self.assertNotIn("中制导目标估计器首次增量更新", source)
         self.assertNotIn("setConfig → init → planner.update → estimator.update", source)
 
-    def test_radar_history_uses_reported_size_for_initial_and_summary_logs(self):
-        for prefix in ("GCS 目标更新", "GCS 目标更新汇总"):
-            for history_size in (1, 2, 19, 20, 21):
-                with self.subTest(prefix=prefix, history_size=history_size):
-                    text = (
-                        "[2026-11-20 12:00:00.000] [info] [1490] target_store.cpp:97 "
-                        f"{prefix}: trackId=mavlink_rc:1 timestamp_ms=1795076655339 "
-                        f"history_size={history_size} 更新数量=20\n"
-                    )
-                    self.assertEqual(
-                        fleetctl.radar_history_ready(text, required_size=20), history_size >= 20
-                    )
-                    self.assertEqual(
-                        fleetctl.radar_history_ready(text, "mavlink_rc:1", required_size=20),
-                        history_size >= 20,
-                    )
-                    self.assertTrue(fleetctl.radar_history_ready(text, "mavlink_rc:1", required_size=1))
+    def test_radar_history_uses_reported_size_for_each_frame_log(self):
+        for history_size in (1, 2, 19, 20, 21):
+            with self.subTest(history_size=history_size):
+                text = (
+                    "[2026-11-20 12:00:00.000] [info] [1490] target_store.cpp:97 "
+                    "GCS 目标更新: trackId=mavlink_rc:1 timestamp_ms=1795076655339 "
+                    f"history_size={history_size} revision=21 "
+                    "geoPos={latitude=32.0 longitude=119.0 height=10.0 altitude=14.0}\n"
+                )
+                self.assertEqual(
+                    fleetctl.radar_history_ready(text, required_size=20), history_size >= 20
+                )
+                self.assertEqual(
+                    fleetctl.radar_history_ready(text, "mavlink_rc:1", required_size=20),
+                    history_size >= 20,
+                )
+                self.assertTrue(fleetctl.radar_history_ready(text, "mavlink_rc:1", required_size=1))
 
     def test_radar_history_requires_exact_requested_track(self):
         text = (
-            "GCS 目标更新汇总: trackId=target.1 timestamp_ms=1000 history_size=19 更新数量=20\n"
-            "GCS 目标更新汇总: trackId=targetX1 timestamp_ms=2000 history_size=20 更新数量=20\n"
+            "GCS 目标更新: trackId=target.1 timestamp_ms=1000 history_size=19 revision=19\n"
+            "GCS 目标更新: trackId=targetX1 timestamp_ms=2000 history_size=20 revision=39\n"
             "GCS 目标更新: trackId=target.10 timestamp_ms=3000 history_size=20\n"
         )
         self.assertTrue(fleetctl.radar_history_ready(text, required_size=20))
@@ -1233,6 +1240,7 @@ class FleetCtlTest(unittest.TestCase):
             "中制导初始化完成: trackId=target timestamp_ms=1000 history_size=20\n",
             "等待所需目标更新: trackId=target 上次接收时间=从未收到 timestamp_ms=<无>\n",
             "GCS 目标更新: trackId=target timestamp_ms=1000\n其他日志 history_size=20\n",
+            "GCS 目标更新汇总: trackId=target timestamp_ms=1000 history_size=20 更新数量=20\n",
             "GCS 目标更新汇总: trackId=target timestamp_ms=1000 history_size=20x\n",
             "GCS 目标更新汇总: trackId=target timestamp_ms=1000 history_size=-20\n",
         ):

@@ -61,6 +61,10 @@ plane::model::GcsTarget target(const std::string& track_id, std::int64_t timesta
     plane::model::GcsTarget value;
     value.trackId = track_id;
     value.timestamp_ms = timestamp_ms;
+    value.geoPos.latitude = 30.1234567;
+    value.geoPos.longitude = 120.7654321;
+    value.geoPos.height = 12.34F;
+    value.geoPos.altitude = 56.78F;
     return value;
 }
 
@@ -72,7 +76,7 @@ std::int64_t now_ms() { return test_now_ms.load(); }
 
 namespace plane::target {
 
-// 直接触发生产监测路径，以可控单调时间验证边界，无需等待真实的 2 秒和 20 秒。
+// 直接触发生产监测路径，以可控单调时间验证边界，无需等待真实的 2 秒。
 struct TargetStoreTestAccess {
     static void check(TargetStore& store) { store.report_required_target(); }
 };
@@ -109,40 +113,38 @@ struct Fixture {
     std::shared_ptr<CaptureSink> sink;
 };
 
-void test_summary_and_history() {
+void test_frame_logging_and_history() {
     Fixture fixture;
     require(!fixture.store.gcs_target_last_received_ms("A"), "从未收到的目标不应有接收时间");
     fixture.send(100000, "A", 1000);
     for (int index = 1; index < 20; ++index) fixture.send(100000 + index * 1000, "A", 1000 + index);
     fixture.send(119999, "A", 1020);
-    require(fixture.sink->matching("GCS 目标更新:").size() == 1, "稳定更新不应逐帧打印");
-    require(fixture.sink->matching("GCS 目标更新汇总:").empty(), "20 秒前不应汇总");
     fixture.send(120000, "A", 1021);
-    auto summaries = fixture.sink->matching("GCS 目标更新汇总:");
-    require(summaries.size() == 1 &&
-                summaries[0].find("timestamp_ms=1021 history_size=20 更新数量=21") != std::string::npos,
-            "汇总应计入触发帧，排除已打印首帧，并保留真实历史帧数");
+    auto updates = fixture.sink->matching("GCS 目标更新:");
+    require(updates.size() == 22, "每个有效雷达目标都应逐帧打印");
+    require(updates.back().find("trackId=A timestamp_ms=1021 history_size=20 revision=22") !=
+                    std::string::npos &&
+                updates.back().find(
+                    "geoPos={latitude=30.123457 longitude=120.765432 height=12.3 altitude=56.8}") !=
+                    std::string::npos,
+            "逐帧日志应包含航迹、时间戳、缓存深度、版本和完整地理位置");
     const auto history = fixture.store.gcs_target_history("A");
     require(fixture.store.gcs_target_last_received_ms("A") == 120000,
             "查询应返回最后有效帧的本机单调接收时间");
     require(history.size() == 20 && history.front().timestamp_ms == 1002 && history.back().timestamp_ms == 1021,
-            "日志降频不得影响逐帧缓存和最近 20 帧历史");
+            "逐帧日志不得影响最近 20 帧历史");
 
     fixture.send(120100, "B", 2000);
     fixture.send(139999, "A", 1022);
     fixture.send(140000, "B", 2001);
-    require(fixture.sink->matching("GCS 目标更新汇总:").size() == 1, "各航迹应独立计时");
     fixture.send(140000, "A", 1023);
     fixture.send(140100, "B", 2002);
-    summaries = fixture.sink->matching("GCS 目标更新汇总:");
-    require(summaries.size() == 3 && summaries[1].find("trackId=A") != std::string::npos &&
-                summaries[1].find("更新数量=2") != std::string::npos &&
-                summaries[2].find("trackId=B") != std::string::npos &&
-                summaries[2].find("更新数量=2") != std::string::npos,
-            "汇总后应重新计数，多航迹统计应相互独立");
+    updates = fixture.sink->matching("GCS 目标更新:");
+    require(updates.size() == 27 && updates.back().find("trackId=B timestamp_ms=2002") != std::string::npos,
+            "多航迹有效目标也应逐帧打印");
     fixture.check(180000);
-    require(fixture.notices().empty() && fixture.sink->matching("GCS 目标更新汇总:").size() == 3,
-            "无需求不提示，无数据不产生汇总");
+    require(fixture.notices().empty() && fixture.sink->matching("GCS 目标更新:").size() == 27,
+            "无需求不提示，无新数据不产生目标日志");
 }
 
 void test_revision_updates() {
@@ -329,7 +331,7 @@ void test_worker_wakeup_and_restart() {
 
 int main() {
     try {
-        test_summary_and_history();
+        test_frame_logging_and_history();
         test_revision_updates();
         test_configured_history_depth();
         test_never_received_and_cancel();

@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <magic_enum/magic_enum.hpp>
@@ -57,10 +58,16 @@ std::string command_text(const plane::algorithm::MidcourseCommand& command) {
     return "<无指令>";
 }
 
+std::string quaternion_text(const std::optional<std::array<double, 4>>& value) {
+    if (!value) return "nullopt";
+    return fmt::format("[{}, {}, {}, {}]", (*value)[0], (*value)[1], (*value)[2], (*value)[3]);
+}
+
 std::string output_text(const plane::algorithm::MidCourseOutput& output) {
-    return fmt::format("{{cmd={{mode={} value={}}} eta_seconds={} following={} terminal_confirmed={}}}",
-                       magic_enum::enum_name(output.cmd.mode), command_text(output.cmd), output.eta_seconds,
-                       output.following, output.terminal_confirmed);
+    return fmt::format(
+        "{{cmd={{mode={} value={}}} eta_seconds={} following={} terminal_confirmed={} handover_ready={}}}",
+        magic_enum::enum_name(output.cmd.mode), command_text(output.cmd), output.eta_seconds, output.following,
+        output.terminal_confirmed, output.handover_ready);
 }
 
 }  // namespace
@@ -208,37 +215,51 @@ struct MidcourseController::Impl {
         SPDLOG_INFO(
             "中制导算法 MidcourseAlgorithm::init 输入: history={} ned_ref={} trackId={} use_px4_limits={} "
             "max_horizontal_speed_m_s={} max_climb_speed_m_s={} max_descent_speed_m_s={} "
-            "vehicle_mass_kg={} max_thrust_n={} v_cruise_m_s={} approach_brake_k={} tau_ff_s={} r_min_m={} "
-            "cmd_accel_max_m_s2={} update_dt_s={} target_invalid_grace_s={} control_output_mode={} "
+            "vehicle_mass_kg={} max_thrust_n={} cmd_accel_max_m_s2={} update_dt_s={} "
+            "target_invalid_grace_s={} control_output_mode={} "
             "hover_brake_accel_m_s2={} yaw_mode={} yaw_rate_max_deg_s={} enable_internal_terminal_confirmation={} "
+            "seeker_type={} gimbal.mount_yaw_rad={} gimbal.mount_pitch_rad={} "
+            "gimbal.az_min_rad={} gimbal.az_max_rad={} gimbal.el_min_rad={} gimbal.el_max_rad={} "
+            "gimbal.az_rate_max_rad_s={} gimbal.el_rate_max_rad_s={} gimbal.state_timeout_s={} "
             "half_fov_deg={} r_capture_min_m={} r_capture_max_m={} r_capture_nominal_m={} capture_discount={} "
             "sigma_dot_max_deg_s={} speed_ratio={} tol_pos_m={} tol_vel_m={} tol_accel_m_s2={} min_altitude_m={} "
-            "use_cost_search={} w_time={} w_speed={} w_accel={} replan_period_s={} replan_freeze_s={} "
+            "use_cost_search={} w_time={} w_speed={} w_accel={} platform_direction_count={} "
+            "handover_terminal_weight={} replan_period_s={} replan_freeze_s={} mode_hysteresis={} "
+            "mode_dwell_s={} anchor_smooth_max_m={} anchor_smooth_speed_k={} "
             "track_gain_k={} track_gain_d={} track_max_corr={} recovery_gain_k={} recovery_margin_m={} "
             "recovery_exit_hold_s={} recovery_vz_deadband_m_s={} recovery_altitude_tolerance_m={} "
             "follow_gain_k={} follow_filter_a={} follow_vel_tau_s={} "
-            "confirm_boresight_deg={} confirm_rate_deg_s={} confirm_hold_s={}",
+            "confirm_boresight_deg={} confirm_rate_deg_s={} confirm_hold_s={} "
+            "handover_ready_hold_s={} handover_ready_exit_scale={}",
             history_text(measurements), geo_text(own.startPos), locked_track_id, config.midcourse_use_px4_limits,
             algorithm_config.max_horizontal_speed_m_s, algorithm_config.max_climb_speed_m_s,
             algorithm_config.max_descent_speed_m_s, algorithm_config.vehicle_mass_kg, algorithm_config.max_thrust_n,
-            algorithm_config.v_cruise_m_s, algorithm_config.approach_brake_k, algorithm_config.tau_ff_s,
-            algorithm_config.r_min_m, algorithm_config.cmd_accel_max_m_s2, algorithm_config.update_dt_s,
+            algorithm_config.cmd_accel_max_m_s2, algorithm_config.update_dt_s,
             algorithm_config.target_invalid_grace_s, static_cast<int>(algorithm_config.control_output_mode),
             algorithm_config.hover_brake_accel_m_s2, algorithm_config.yaw_mode,
             algorithm_config.yaw_rate_max_deg_s, algorithm_config.enable_internal_terminal_confirmation,
+            magic_enum::enum_name(algorithm_config.seeker_type), algorithm_config.gimbal.mount_yaw_rad,
+            algorithm_config.gimbal.mount_pitch_rad, algorithm_config.gimbal.az_min_rad,
+            algorithm_config.gimbal.az_max_rad, algorithm_config.gimbal.el_min_rad,
+            algorithm_config.gimbal.el_max_rad, algorithm_config.gimbal.az_rate_max_rad_s,
+            algorithm_config.gimbal.el_rate_max_rad_s, algorithm_config.gimbal.state_timeout_s,
             algorithm_config.half_fov_deg, algorithm_config.r_capture_min_m, algorithm_config.r_capture_max_m,
             algorithm_config.r_capture_nominal_m, algorithm_config.capture_discount,
             algorithm_config.sigma_dot_max_deg_s, algorithm_config.speed_ratio, algorithm_config.tol_pos_m,
             algorithm_config.tol_vel_m, algorithm_config.tol_accel_m_s2, algorithm_config.min_altitude_m,
             algorithm_config.use_cost_search, algorithm_config.w_time, algorithm_config.w_speed,
-            algorithm_config.w_accel, algorithm_config.replan_period_s, algorithm_config.replan_freeze_s,
+            algorithm_config.w_accel, algorithm_config.platform_direction_count,
+            algorithm_config.handover_terminal_weight, algorithm_config.replan_period_s,
+            algorithm_config.replan_freeze_s, algorithm_config.mode_hysteresis, algorithm_config.mode_dwell_s,
+            algorithm_config.anchor_smooth_max_m, algorithm_config.anchor_smooth_speed_k,
             algorithm_config.track_gain_k, algorithm_config.track_gain_d, algorithm_config.track_max_corr,
             algorithm_config.recovery_gain_k, algorithm_config.recovery_margin_m,
             algorithm_config.recovery_exit_hold_s, algorithm_config.recovery_vz_deadband_m_s,
             algorithm_config.recovery_altitude_tolerance_m,
             algorithm_config.follow_gain_k, algorithm_config.follow_filter_a,
             algorithm_config.follow_vel_tau_s, algorithm_config.confirm_boresight_deg,
-            algorithm_config.confirm_rate_deg_s, algorithm_config.confirm_hold_s);
+            algorithm_config.confirm_rate_deg_s, algorithm_config.confirm_hold_s,
+            algorithm_config.handover_ready_hold_s, algorithm_config.handover_ready_exit_scale);
         error.clear();
         const bool initialized_algorithm = session->algorithm.init(measurements, own.startPos, algorithm_config, error);
         SPDLOG_INFO("中制导算法 MidcourseAlgorithm::init 输出: 返回值={} error={}", initialized_algorithm, error);
@@ -379,7 +400,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     }
     const plane::algorithm::MidcourseVehicleState vehicle{
         own.geoPos, own.startPos, own.vn_m_s, own.ve_m_s, own.vd_m_s,
-        static_cast<double>(own.yaw_deg) * kPi / 180.0};
+        static_cast<double>(own.yaw_deg) * kPi / 180.0, std::nullopt};
     if (!impl_->check_target_timeout_locked(error)) {
         return TickResult::Failure;
     }
@@ -391,9 +412,10 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     if (!updated || !last_update_log_ms || now - *last_update_log_ms >= kUpdateLogIntervalMs) {
         SPDLOG_INFO(
             "中制导算法 MidcourseAlgorithm::update 输入: "
-            "vehicle={{geoPos={} startPos={} vn_m_s={} ve_m_s={} vd_m_s={} yaw_rad={}}}",
+            "vehicle={{geoPos={} startPos={} vn_m_s={} ve_m_s={} vd_m_s={} yaw_rad={} "
+            "quat_body_to_ned={}}}",
             geo_text(vehicle.geoPos), geo_text(vehicle.startPos), vehicle.vn_m_s, vehicle.ve_m_s, vehicle.vd_m_s,
-            *vehicle.yaw_rad);
+            *vehicle.yaw_rad, quaternion_text(vehicle.quat_body_to_ned));
         SPDLOG_INFO("中制导算法 MidcourseAlgorithm::update 输出: 返回值={} output={} error={}", updated,
                     updated ? output_text(output) : "<无有效输出>", error);
         last_update_log_ms = now;

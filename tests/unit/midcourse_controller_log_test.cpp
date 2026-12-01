@@ -189,6 +189,7 @@ bool MidcourseAlgorithm::update(const MidcourseVehicleState&, MidCourseOutput& o
     output.eta_seconds = 12.5;
     output.following = true;
     output.terminal_confirmed = false;
+    output.handover_ready = true;
     error.clear();
     return true;
 }
@@ -207,6 +208,25 @@ int main() {
         config.midcourse_target_history_size = 20;
         config.midcourse_target_timeout_ms = 5000;
         config.midcourse_algorithm.update_dt_s = config.bt_tick_period_s();
+        config.midcourse_algorithm.seeker_type = plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
+        config.midcourse_algorithm.enable_internal_terminal_confirmation = false;
+        config.midcourse_algorithm.gimbal.mount_yaw_rad = 0.1;
+        config.midcourse_algorithm.gimbal.mount_pitch_rad = 1.2;
+        config.midcourse_algorithm.gimbal.az_min_rad = -1.1;
+        config.midcourse_algorithm.gimbal.az_max_rad = 1.1;
+        config.midcourse_algorithm.gimbal.el_min_rad = -1.2;
+        config.midcourse_algorithm.gimbal.el_max_rad = 0.4;
+        config.midcourse_algorithm.gimbal.az_rate_max_rad_s = 0.8;
+        config.midcourse_algorithm.gimbal.el_rate_max_rad_s = 0.7;
+        config.midcourse_algorithm.gimbal.state_timeout_s = 0.25;
+        config.midcourse_algorithm.platform_direction_count = 12;
+        config.midcourse_algorithm.handover_terminal_weight = 2.5;
+        config.midcourse_algorithm.mode_hysteresis = 1.8;
+        config.midcourse_algorithm.mode_dwell_s = 4.0;
+        config.midcourse_algorithm.anchor_smooth_max_m = 17.0;
+        config.midcourse_algorithm.anchor_smooth_speed_k = 1.5;
+        config.midcourse_algorithm.handover_ready_hold_s = 0.75;
+        config.midcourse_algorithm.handover_ready_exit_scale = 1.2;
         FakeFlightControl flight;
         FakeStateStore state;
         state.value.geoPos = target(0).geoPos;
@@ -262,14 +282,27 @@ int main() {
         require_fields(velocity_output, {"mode=VelocityAcceleration", "VelocityAccelerationCommand{", "vn_m_s=1",
                                         "ve_m_s=2", "vd_m_s=3", "an_m_s2=4", "ae_m_s2=5", "ad_m_s2=6",
                                         "yaw_rad=0.7", "eta_seconds=12.5", "following=true",
-                                        "terminal_confirmed=false", "返回值=true", "error="});
+                                        "terminal_confirmed=false", "handover_ready=true", "返回值=true", "error="});
         require_fields(sink->matching("::update 输入:").front().text,
                        {"geoPos={latitude=-30.123457 longitude=120.000000 height=20.0 altitude=300.0}", "startPos={latitude=",
-                        "vn_m_s=7", "ve_m_s=8", "vd_m_s=9", "yaw_rad="});
-        require_fields(sink->matching("::init 输入:").front().text,
+                        "vn_m_s=7", "ve_m_s=8", "vd_m_s=9", "yaw_rad=", "quat_body_to_ned=nullopt"});
+        const auto init_input = sink->matching("::init 输入:").front().text;
+        require_fields(init_input,
                        {"history=[", "timestamp_ms=1800000020000", "timestamp_ms=1800000039000", "ned_ref={",
                         "max_horizontal_speed_m_s=", "update_dt_s=", "recovery_vz_deadband_m_s=0.1",
-                        "recovery_altitude_tolerance_m=0.3", "confirm_hold_s="});
+                        "recovery_altitude_tolerance_m=0.3", "confirm_hold_s=", "seeker_type=TwoAxisGimbal",
+                        "gimbal.mount_yaw_rad=0.1", "gimbal.mount_pitch_rad=1.2", "gimbal.az_min_rad=-1.1",
+                        "gimbal.az_max_rad=1.1", "gimbal.el_min_rad=-1.2", "gimbal.el_max_rad=0.4",
+                        "gimbal.az_rate_max_rad_s=0.8", "gimbal.el_rate_max_rad_s=0.7",
+                        "gimbal.state_timeout_s=0.25", "platform_direction_count=12",
+                        "handover_terminal_weight=2.5", "mode_hysteresis=1.8", "mode_dwell_s=4",
+                        "anchor_smooth_max_m=17", "anchor_smooth_speed_k=1.5",
+                        "handover_ready_hold_s=0.75", "handover_ready_exit_scale=1.2"});
+        require(init_input.find("v_cruise_m_s=") == std::string::npos &&
+                    init_input.find("approach_brake_k=") == std::string::npos &&
+                    init_input.find("tau_ff_s=") == std::string::npos &&
+                    init_input.find("r_min_m=") == std::string::npos,
+                "初始化日志仍包含已移除的中制导配置字段");
 
         // 新会话不继承上一会话的日志时间，两个输出模式都保留完整字段。
         controller.stop();

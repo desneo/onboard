@@ -45,6 +45,7 @@ std::vector<std::string> anti_uav_node_names(const plane::flight_control::Flight
         if (!flight_status.armed) nodes.emplace_back("Arm");
         nodes.emplace_back("Takeoff");
     }
+    nodes.emplace_back("WaitTarget");
     nodes.emplace_back("Midcourse");
     return nodes;
 }

@@ -72,6 +72,16 @@ struct AppConfig {
         config.control_output_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
         config.yaw_mode = 1;
         config.enable_internal_terminal_confirmation = false;
+        config.seeker_type = plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
+        config.gimbal.mount_yaw_rad = 0.0;
+        config.gimbal.mount_pitch_rad = 1.5707963267948966;
+        config.gimbal.az_min_rad = -1.0471975511965976;
+        config.gimbal.az_max_rad = 1.0471975511965976;
+        config.gimbal.el_min_rad = -1.3962634015954636;
+        config.gimbal.el_max_rad = 0.5235987755982988;
+        config.gimbal.az_rate_max_rad_s = 1.0471975511965976;
+        config.gimbal.el_rate_max_rad_s = 1.0471975511965976;
+        config.gimbal.state_timeout_s = 0.1;
         return config;
     }(bt_tick_period_s());
 };

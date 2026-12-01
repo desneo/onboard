@@ -47,8 +47,6 @@ class TargetStore final : public plane::core::IModule, public TargetStoreApi {
     struct Reception {
         std::int64_t received_ms = 0;
         std::chrono::system_clock::time_point received_time;
-        std::int64_t last_summary_ms = 0;
-        std::size_t pending_updates = 0;
     };
 
     struct TargetHistoryItem {

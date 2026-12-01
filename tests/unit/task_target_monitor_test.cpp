@@ -65,6 +65,16 @@ class CapturedLogs final : public spdlog::sinks::base_sink<std::mutex> {
         return false;
     }
 
+    std::size_t count_containing(const std::string& text) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return count_containing_locked(text);
+    }
+
+    bool wait_for_count(const std::string& text, std::size_t count, Clock::duration timeout = 2s) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return changed_.wait_for(lock, timeout, [&] { return count_containing_locked(text) >= count; });
+    }
+
    protected:
     void sink_it_(const spdlog::details::log_msg& message) override {
         entries_.push_back({std::string(message.payload.data(), message.payload.size()), Clock::now()});
@@ -78,6 +88,14 @@ class CapturedLogs final : public spdlog::sinks::base_sink<std::mutex> {
         std::size_t count = 0;
         for (const auto& entry : entries_) {
             if (entry.text.find("等待所需目标更新:") != std::string::npos) ++count;
+        }
+        return count;
+    }
+
+    std::size_t count_containing_locked(const std::string& text) const {
+        std::size_t count = 0;
+        for (const auto& entry : entries_) {
+            if (entry.text.find(text) != std::string::npos) ++count;
         }
         return count;
     }
@@ -428,7 +446,127 @@ void takeoff_history_is_ready_on_midcourse_entry() {
     require(fixture.engine.abort(), "起飞历史就绪场景无法中止任务");
 }
 
-void midcourse_missing_target_failure_and_restart(CapturedLogs& logs) {
+void first_target_gates_midcourse(CapturedLogs& logs) {
+    Fixture fixture(true, true);
+    const std::string track_id = "gated-target";
+    auto publish_target = [&](const std::string& id, std::int64_t timestamp_ms) {
+        plane::model::GcsTarget target;
+        target.trackId = id;
+        target.timestamp_ms = timestamp_ms;
+        target.geoPos.latitude = 30.0;
+        target.geoPos.longitude = 120.0;
+        target.geoPos.altitude = 50.0F;
+        fixture.events.publish(plane::communication::events::kGcsTargetReceived, target);
+    };
+
+    publish_target(track_id, 999);
+    plane::model::TaskInfo task;
+    task.taskId = "first-target-gate";
+    task.taskCode = plane::model::TaskCode::AntiUav;
+    task.targetTrackId = track_id;
+    std::string error;
+    const auto wait_progress_count = logs.count_containing("currentNode=WaitTarget");
+    const auto session_count = logs.count_containing("中制导会话启动:");
+    require(fixture.engine.start(6, task, error), "首帧门控任务创建失败: " + error);
+    require(logs.wait_for_count("currentNode=WaitTarget", wait_progress_count + 1),
+            "零帧时未停留在 WaitTarget");
+    require(logs.count_containing("中制导会话启动:") == session_count && fixture.flight.setpoint_calls.load() == 0,
+            "任务前缓存使零帧任务提前进入中制导或下发控制");
+
+    publish_target("other-target", 1000);
+    std::this_thread::sleep_for(50ms);
+    require(logs.count_containing("中制导会话启动:") == session_count,
+            "其他航迹更新使指定目标任务提前进入中制导");
+
+    publish_target(track_id, 1000);
+    require(logs.wait_for_count("中制导会话启动:", session_count + 1),
+            "本次任务首帧到达后未进入 Midcourse");
+    require(logs.contains("任务执行进度: currentBehaviorTree=AntiUav currentNode=Midcourse"),
+            "首帧到达后未上报 Midcourse 进度");
+    require(fixture.flight.setpoint_calls.load() == 0, "仅一帧历史时不应初始化算法或下发控制");
+    require(fixture.engine.abort(), "首帧门控场景无法中止任务");
+}
+
+void stale_first_target_waits_for_fresh_update(CapturedLogs& logs) {
+    Fixture fixture(true);
+    fixture.config.midcourse_target_timeout_ms = 100;
+    const std::string track_id = "stale-first-target";
+    fixture.start_task(9, track_id);
+
+    plane::model::GcsTarget target;
+    target.trackId = track_id;
+    target.timestamp_ms = 1000;
+    target.geoPos.latitude = 30.0;
+    target.geoPos.longitude = 120.0;
+    target.geoPos.altitude = 50.0F;
+    fixture.events.publish(plane::communication::events::kGcsTargetReceived, target);
+    std::this_thread::sleep_for(150ms);
+
+    const auto wait_progress_count = logs.count_containing("currentNode=WaitTarget");
+    const auto session_count = logs.count_containing("中制导会话启动:");
+    fixture.flight.release_takeoff_successfully();
+    require(fixture.flight.wait_until_takeoff_observed(), "陈旧首帧场景未观测到 Takeoff 模式");
+    fixture.flight.finish_takeoff();
+    require(logs.wait_for_count("currentNode=WaitTarget", wait_progress_count + 1),
+            "陈旧首帧场景未进入 WaitTarget");
+    std::this_thread::sleep_for(30ms);
+    require(logs.count_containing("中制导会话启动:") == session_count,
+            "陈旧首帧错误放行进入 Midcourse");
+
+    target.timestamp_ms = 1001;
+    fixture.events.publish(plane::communication::events::kGcsTargetReceived, target);
+    require(logs.wait_for_count("中制导会话启动:", session_count + 1),
+            "新鲜目标更新未使 WaitTarget 放行");
+    require(fixture.engine.abort(), "陈旧首帧恢复场景无法中止任务");
+}
+
+void automatic_target_requires_unique_candidate(CapturedLogs& logs) {
+    auto publish_target = [](Fixture& fixture, const std::string& id, std::int64_t timestamp_ms) {
+        plane::model::GcsTarget target;
+        target.trackId = id;
+        target.timestamp_ms = timestamp_ms;
+        target.geoPos.latitude = 30.0;
+        target.geoPos.longitude = 120.0;
+        target.geoPos.altitude = 50.0F;
+        fixture.events.publish(plane::communication::events::kGcsTargetReceived, target);
+    };
+    {
+        Fixture fixture(true, true);
+        publish_target(fixture, "old-target", 999);
+        plane::model::TaskInfo task;
+        task.taskId = "automatic-unique-target";
+        task.taskCode = plane::model::TaskCode::AntiUav;
+        std::string error;
+        const auto session_count = logs.count_containing("中制导会话启动:");
+        require(fixture.engine.start(7, task, error), "自动目标任务创建失败: " + error);
+        publish_target(fixture, "new-target", 1000);
+        require(logs.wait_for_count("中制导会话启动:", session_count + 1),
+                "自动目标未锁定本次任务唯一候选");
+        require(logs.contains("中制导自动锁定唯一靶机目标: trackId=new-target"),
+                "自动目标锁定结果不正确");
+        require(fixture.engine.abort(), "自动唯一目标场景无法中止任务");
+    }
+    {
+        Fixture fixture(true);
+        const auto session_count = logs.count_containing("中制导会话启动:");
+        fixture.start_task(8, "");
+        publish_target(fixture, "target-a", 1000);
+        publish_target(fixture, "target-b", 1000);
+        fixture.flight.release_takeoff_successfully();
+        require(fixture.flight.wait_until_takeoff_observed(), "自动多目标场景未观测到 Takeoff 模式");
+        fixture.flight.finish_takeoff();
+        require(fixture.wait_for_result(), "自动多目标未结束任务");
+        const auto results = fixture.result_snapshot();
+        require(results.size() == 1 && results[0].currentNode == "WaitTarget" &&
+                    results[0].detail.find("本次任务有效靶机目标数不为 1") != std::string::npos,
+                "自动多目标未在 WaitTarget 明确失败");
+        require(logs.count_containing("中制导会话启动:") == session_count &&
+                    fixture.flight.setpoint_calls.load() == 0,
+                "自动多目标错误进入中制导或下发控制");
+    }
+}
+
+void wait_target_missing_failure_and_restart(CapturedLogs& logs) {
     Fixture fixture(true, true);
     fixture.config.midcourse_target_timeout_ms = 100;
     const std::string track_id = "missing-midcourse-target";
@@ -440,20 +578,22 @@ void midcourse_missing_target_failure_and_restart(CapturedLogs& logs) {
     std::string error;
     const auto started_at = Clock::now();
     const auto clear_calls_before = fixture.flight.clear_calls.load();
+    const auto session_count = logs.count_containing("中制导会话启动:");
     require(fixture.engine.start(10, task, error), "中制导超时任务创建失败: " + error);
-    require(fixture.wait_for_results(1), "中制导未收到目标时未按配置超时结束");
-    require(Clock::now() - started_at >= 100ms, "中制导目标超时早于配置阈值");
+    require(fixture.wait_for_results(1), "WaitTarget 未收到目标时未按配置超时结束");
+    require(Clock::now() - started_at >= 100ms, "WaitTarget 首帧超时早于配置阈值");
     const auto results = fixture.result_snapshot();
     require(results.size() == 1 && results[0].execution_id == 10 &&
                 results[0].status == plane::model::TaskStatus::Failed &&
-                results[0].currentBehaviorTree == "AntiUav" && results[0].currentNode == "Midcourse",
-            "目标超时未上报一次关联当前执行和节点的任务失败");
-    require(results[0].detail.find("中制导目标雷达信息超时") != std::string::npos &&
+                results[0].currentBehaviorTree == "AntiUav" && results[0].currentNode == "WaitTarget",
+            "首帧超时未上报一次关联当前执行和 WaitTarget 的任务失败");
+    require(results[0].detail.find("等待中制导首帧雷达信息超时") != std::string::npos &&
                 results[0].detail.find("trackId=" + track_id) != std::string::npos &&
                 results[0].detail.find("target_timeout_ms=100") != std::string::npos &&
                 results[0].detail.find("从未收到") != std::string::npos,
-            "任务失败详情遗漏目标、配置阈值或从未收到的原因");
-    require(logs.contains("中段制导失败: " + results[0].detail), "目标超时缺少显式失败日志");
+            "首帧超时详情遗漏目标、配置阈值或从未收到的原因");
+    require(logs.count_containing("中制导会话启动:") == session_count,
+            "零帧任务仍创建了中制导会话");
     require(fixture.flight.clear_calls.load() == clear_calls_before + 1 &&
                 fixture.flight.setpoint_calls.load() == 0,
             "初始化前目标超时未清理 Offboard 或仍下发了控制设定值");
@@ -488,7 +628,7 @@ void midcourse_missing_target_failure_and_restart(CapturedLogs& logs) {
                 restarted_results[1].execution_id == 11 &&
                 restarted_results[1].status == plane::model::TaskStatus::Failed &&
                 restarted_results[1].currentBehaviorTree == "AntiUav" &&
-                restarted_results[1].currentNode == "Midcourse" &&
+                restarted_results[1].currentNode == "WaitTarget" &&
                 restarted_results[1].detail.find("trackId=new-midcourse-target") != std::string::npos,
             "新任务沿用了旧任务的超时结果、目标或计时起点");
 }
@@ -504,7 +644,10 @@ int main() {
         arm_wait_and_failure(*logs);
         takeoff_wait_abort_and_replacement(*logs);
         takeoff_history_is_ready_on_midcourse_entry();
-        midcourse_missing_target_failure_and_restart(*logs);
+        first_target_gates_midcourse(*logs);
+        stale_first_target_waits_for_fresh_update(*logs);
+        automatic_target_requires_unique_candidate(*logs);
+        wait_target_missing_failure_and_restart(*logs);
     } catch (const std::exception& error) {
         spdlog::set_default_logger(spdlog::stderr_color_mt("task-target-monitor-error"));
         SPDLOG_ERROR("任务目标监测测试失败: {}", error.what());

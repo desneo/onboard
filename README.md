@@ -19,8 +19,8 @@
 
 本版本完全移除本地视觉处理。`AntiUav` 任务恢复中制导阶段，但不恢复视觉／末制导；任务持续运行，
 直到目标雷达信息超时、任务失败、收到 Task Stop、新控制内容、人工接管或进程退出。
-整个中制导阶段（含等待初始化历史）按 `midcourse.target_timeout_ms` 检查目标更新，随包配置值为 5000 ms。
-超时检查从每次进入 Midcourse 时生效；任务前缓存不参与本次算法初始化。
+进入 Midcourse 前先由 `WaitTarget` 检查本次任务的首帧雷达信息，随包超时值为 5000 ms；
+任务启动后完全没有有效更新时停留在该门控并失败，不创建中制导会话。任务前缓存不参与本次算法初始化。
 从反无任务启动起累计 `midcourse.target_history_size` 指定数量的目标航迹有效数据，Arm／Takeoff 期间收到的数据有效；
 进入 Midcourse 时数据已收齐且最新帧未超时，就立即初始化并启动 Offboard；
 首帧和任意后续有效帧之间超过阈值时停止 Offboard 并上报 `Failed`。
@@ -56,6 +56,8 @@
 - 周期广播本机状态，接收并缓存其他无人机的最新状态；位置更新不逐条打印，通过 Zenoh liveliness 仅记录上下线。
 - 调度器按控制优先级仲裁单个 Task 或 Command，执行引擎通过 BehaviorTree 执行。
 - 中制导控制器使用 common 公共类型直接调用 `libmidcourse_alg.so` 中的聚合门面 `MidcourseAlgorithm`。
+- 默认中制导策略为 `TwoAxisGimbal`，使用 D75 的安装角、机械限位和角速度能力参与交班候选规划；
+  当前只消费飞行控制输出，不读取吊舱状态、不生成吊舱指令，也不执行末制导交班确认。
 - 中制导规划限值默认来自 `[midcourse_algorithm]`；设置 `use_px4_limits = true` 后，会话使用飞控在连接阶段读取的四项 PX4 缓存值。
 - 配套 `gcs_sim` 监听 UDP 7790，将雷达 confirmed 航迹与 Zenoh 友机状态匹配，过滤友机后发布靶机。
 - 中制导默认下发 NED 速度、加速度前馈和航向，也支持 Attitude Offboard 的姿态与推力设定值。
@@ -104,11 +106,13 @@ BehaviorTree.CPP、eventpp、GeographicLib、spdlog、fmt、nlohmann-json 和 ma
 ## 构建与打包
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++ \
+  -DPLANE_MIDCOURSE_ALG_LIBRARY=../algorithm/midcourse_alg/build/libmidcourse_alg.so
 cmake --build build -j
 ```
 
-默认构建会生成可独立运行的 `build/plane/`，包含主程序、中制导库及运行库；本版本不暂存图像插件、
+部署构建直接生成 ARM64 的独立运行目录 `build/plane/`，包含主程序、中制导库及运行库；本版本不暂存图像插件、
 模型、检测配置、Pluma 或 RKNN 库。
 
 已有构建目录也可以手动重新打包：
@@ -203,17 +207,18 @@ tail -f logs/plane.log
 中制导算法的 `MidcourseAlgorithm::init/updateTarget` 每次调用均以 `[info]` 输出完整入参、
 返回值和原始 `error`，包括初始化全部历史量测和原始目标量测。
 `MidcourseAlgorithm::update` 的完整输入输出按 1 Hz 成对记录，会话首次调用和调用失败时立即记录，
-输入包含实际航向的本机状态；算法调用及控制下发仍按每个 BT tick 执行。
+输入包含实际航向的本机状态，规划-only 模式下 `quat_body_to_ned=nullopt`；算法调用及控制下发仍按每个 BT tick 执行。
 `update` 还记录有效的速度加速度指令或姿态四元数与推力，以及 `eta_seconds`、`following` 和
-`terminal_confirmed`；`yaw_rad` 为空时显示 `nullopt`，调用失败时显示无有效输出。
+`terminal_confirmed`、`handover_ready`；`yaw_rad` 为空时显示 `nullopt`，调用失败时显示无有效输出。
 位置和算法字段保持公共接口原名。
-机载控制闭环不调用可选的只读诊断接口 `getTelemetry()`。
-GCS 目标按 `trackId` 首次接收立即打印，后续每 20 秒由新有效更新触发汇总，包含最新
-`timestamp_ms`、`history_size` 和更新数量；没有新数据时不输出汇总。
-`AntiUav` 从任务创建成功起监测所需目标，覆盖 Arm／Takeoff 和 Midcourse：任务开始满 2 秒后，
+机载控制闭环不调用 `getTelemetry()`、`updateGimbal()` 或 `notifyHandoverConfirmed()`；
+`handover_ready` 只供日志观察，不触发任务完成、飞控模式切换或吊舱动作。
+每个被接受的 GCS 目标都立即打印，包含 `trackId`、`timestamp_ms`、`history_size`、`revision` 和完整
+`geoPos`；非法、重复或乱序目标分别记录忽略原因和原始字段。
+`AntiUav` 从任务创建成功起监测所需目标，覆盖 Arm／Takeoff、WaitTarget 和 Midcourse：任务开始满 2 秒后，
 连续 2 秒无有效更新则每 2 秒提示一次，包含本机上次接收时间及其时区偏移、原始 `timestamp_ms`
 和未更新时长。从未收到时显示“从未收到”和 `timestamp_ms=<无>`。收到有效更新后重新计时，
-任务结束后停止提示；无任务或独立 Command 不提示。两个日志间隔均固定，无需配置。
+任务结束后停止提示；无任务或独立 Command 不提示。提示间隔固定，无需配置。
 多机部署同样使用此目录，不再为每次启动创建日期目录。
 飞控 `STATUSTEXT` 按 `[info]` 输出，格式为 `飞控 STATUSTEXT：type=<类型> text=<飞控原文>`，保留 MAVSDK 的 `type` 和 `text`。
 `plane.stdout.log` 单独记录标准输出和错误输出，包含重复的程序日志以及第三方库、插件和启动脚本输出；
@@ -368,21 +373,28 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `midcourse_algorithm.max_horizontal_speed_m_s` | 水平速度限值，默认 60 m/s |
 | `midcourse_algorithm.max_climb_speed_m_s` / `max_descent_speed_m_s` | 爬升、下降速度限值，默认均为 20 m/s |
 | `midcourse_algorithm.cmd_accel_max_m_s2` | 指令加速度限值，默认 20 m/s² |
-| `midcourse_algorithm.v_cruise_m_s` | 逼近段巡航速度，默认 55 m/s |
-| `midcourse_algorithm.approach_brake_k` | 逼近段到点减速增益，默认 0.5 s⁻¹ |
-| `midcourse_algorithm.tau_ff_s` / `r_min_m` | 视线角速率前馈增益和距离保护，默认 1 秒和 50 米 |
 | `midcourse_algorithm.update_dt_s` | 中制导算法更新周期，默认 0.05 秒，须与行为树 tick 周期一致 |
 | `midcourse_algorithm.target_invalid_grace_s` | 目标预测宽限期，默认 3 秒 |
 | `midcourse_algorithm.control_output_mode` | 默认 `VelocityAcceleration`，可选 `Attitude` |
 | `midcourse_algorithm.hover_brake_accel_m_s2` | 速度档触发悬停时的减速度，默认 5 m/s² |
 | `midcourse_algorithm.yaw_mode` / `yaw_rate_max_deg_s` | 默认 `1` 按速度方向调整期望航向，变化率上限 45 deg/s；`0` 保持当前航向 |
+| `midcourse_algorithm.seeker_type` | 默认 `TwoAxisGimbal`，启用两轴平台式交班候选规划 |
+| `midcourse_algorithm.gimbal.*` | D75 云台零位安装角、方位/俯仰机械限位、角速度能力和状态超时；角度使用 rad，角速度使用 rad/s |
+| `midcourse_algorithm.platform_direction_count` / `handover_terminal_weight` | 平台式周向候选数和末端代价权重，默认 `8`、`1.0` |
 | `midcourse_algorithm.replan_period_s` | 重规划尝试的最小间隔，默认 1.0 秒 |
 | `midcourse_algorithm.replan_freeze_s` | 重规划近端冻结时长，默认 2.5 秒 |
+| `midcourse_algorithm.mode_hysteresis` / `mode_dwell_s` | 预测时域升级滞回倍数和驻留时长，默认 `1.4`、`3.0 s` |
+| `midcourse_algorithm.anchor_smooth_max_m` / `anchor_smooth_speed_k` | 交班点锚点平滑限幅及速度自适应系数，默认 `15 m`、`1.0` |
 | `midcourse_algorithm.track_gain_d` | 轨迹跟踪速度误差反馈增益，默认 `0.0`，仅使用位置反馈 |
 | `midcourse_algorithm.recovery_vz_deadband_m_s` | 高度恢复退出时允许的下降速度死区，默认 `0.1 m/s` |
 | `midcourse_algorithm.recovery_altitude_tolerance_m` | 高度恢复退出时允许的高度容差，默认 `0.3 m` |
-| `midcourse_algorithm.enable_internal_terminal_confirmation` | 允许算法内部确认，默认 `false`。开启后达到确认条件时算法输出悬停设定值，任务继续运行 |
-| `midcourse_algorithm.confirm_boresight_deg` / `confirm_rate_deg_s` / `confirm_hold_s` | 内部确认的离轴角上限、弹轴角速率上限和持续时长，默认 5 度、5 度/秒和 2 秒 |
+| `midcourse_algorithm.enable_internal_terminal_confirmation` | 固定为 `false`，TwoAxisGimbal 规划不使用算法内部末端确认 |
+| `midcourse_algorithm.handover_ready_hold_s` / `handover_ready_exit_scale` | 交班条件进入去抖时长和退出距离倍率，默认 `1.0 s`、`1.1`；结果仅记录日志 |
+
+D75 静态能力配置为 `mount_yaw_rad=0`、`mount_pitch_rad=1.5707963267948966`，
+方位限位 `[-1.0471975511965976, 1.0471975511965976] rad`，俯仰限位
+`[-1.3962634015954636, 0.5235987755982988] rad`，两轴最大角速度均为
+`1.0471975511965976 rad/s`，`state_timeout_s=0.1`。这些值只用于候选规划，不表示机载已接入云台闭环控制。
 
 省略 `update_dt_s` 时，中制导算法更新周期取自行为树 tick 周期。
 聚合算法使用同一 `update_dt_s` 作为固定制导周期；原始目标量测时间戳随历史和增量帧传入算法。
@@ -455,14 +467,16 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 ```
 
 人工发令模式将完整运行包部署到 `192.168.1.100:/home/firefly/plane`，检查飞控连接、实际遥测和通信，
-启动只观测的 GCS 并采集证据。工具保持现有 SITL 和用户雷达链路，只接收用户实际下发的任务及目标更新，
+启动只观测的 GCS 并采集证据。该 GCS 使用 `--no-radar-udp`，不会代替现有地面站转发雷达；工具保持现有
+SITL 和用户雷达链路，只接收用户实际下发的任务及目标更新，
 不自动发送 Task、Command 或 Task Stop。出现“环境已就绪，可以开始下发反无任务。”后，
 用户保持当前目标雷达更新并下发任务；按实际 `taskId` 和目标航迹检查 Offboard 持续控制与 1 Hz 日志，
+其中 `handover_ready` 用于观察平台式规划是否进入交班准备条件，不触发实际吊舱控制或末制导接管。
 正常阶段通过后再按提示暂停该目标更新，验证超时失败及清理上报。报告位于
 `logs/fleet/<run_id>/midcourse-report.json`。
 
-目标更新超时从每次进入 Midcourse 起生效。任务前缓存不参与算法初始化；本次任务已有数据时按最后接收时间检查，
-尚无数据时首帧必须在配置阈值内到达，之后每帧被本次任务接受的目标更新都会重新开始计时，严格超过阈值后在下一次 BT tick 失败。
+`WaitTarget` 在 Midcourse 前等待本次任务首帧，并要求最新帧未超过目标更新阈值；零帧或只有陈旧数据时
+不得创建中制导会话。进入 Midcourse 后，每帧被本次任务接受的目标更新都会重新开始计时，严格超过阈值后在下一次 BT tick 失败。
 重复、乱序和其他目标的数据既不计入本次 N 帧，也不刷新计时。超时失败后数据恢复不会恢复旧任务。
 `midcourse.init_timeout_ms` 的历史收集上限和算法 `target_invalid_grace_s` 的预测宽限期各自生效，
 目标更新超时可以提前结束初始化等待；Arm／Takeoff 阶段不受此超时限制。

@@ -68,6 +68,7 @@ add_executable(plane
   src/task/nodes/self_check_node.cpp
   src/task/nodes/hover_node.cpp
   src/task/nodes/stop_motor_node.cpp
+  src/task/nodes/wait_target_node.cpp
   src/task/nodes/midcourse_controller.cpp
   src/task/nodes/midcourse_node.cpp
   src/task/task_execution_engine.cpp

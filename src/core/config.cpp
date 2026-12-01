@@ -285,6 +285,8 @@ void apply_profile(const std::string& path, const std::vector<std::string>& loca
 bool load_midcourse_algorithm_option(const std::string& key, const std::string& value, AppConfig& out) {
     using plane::algorithm::MidCourseConfig;
     using plane::algorithm::MidcourseControlMode;
+    using plane::algorithm::MidcourseSeekerType;
+    using plane::algorithm::TwoAxisGimbalConfig;
     static const std::unordered_map<std::string, double MidCourseConfig::*> numeric_fields = {
         {"max_horizontal_speed_m_s", &MidCourseConfig::max_horizontal_speed_m_s},
         {"max_climb_speed_m_s", &MidCourseConfig::max_climb_speed_m_s},
@@ -292,10 +294,6 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
         {"cmd_accel_max_m_s2", &MidCourseConfig::cmd_accel_max_m_s2},
         {"vehicle_mass_kg", &MidCourseConfig::vehicle_mass_kg},
         {"max_thrust_n", &MidCourseConfig::max_thrust_n},
-        {"v_cruise_m_s", &MidCourseConfig::v_cruise_m_s},
-        {"approach_brake_k", &MidCourseConfig::approach_brake_k},
-        {"tau_ff_s", &MidCourseConfig::tau_ff_s},
-        {"r_min_m", &MidCourseConfig::r_min_m},
         {"update_dt_s", &MidCourseConfig::update_dt_s},
         {"target_invalid_grace_s", &MidCourseConfig::target_invalid_grace_s},
         {"hover_brake_accel_m_s2", &MidCourseConfig::hover_brake_accel_m_s2},
@@ -314,8 +312,13 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
         {"w_time", &MidCourseConfig::w_time},
         {"w_speed", &MidCourseConfig::w_speed},
         {"w_accel", &MidCourseConfig::w_accel},
+        {"handover_terminal_weight", &MidCourseConfig::handover_terminal_weight},
         {"replan_period_s", &MidCourseConfig::replan_period_s},
         {"replan_freeze_s", &MidCourseConfig::replan_freeze_s},
+        {"mode_hysteresis", &MidCourseConfig::mode_hysteresis},
+        {"mode_dwell_s", &MidCourseConfig::mode_dwell_s},
+        {"anchor_smooth_max_m", &MidCourseConfig::anchor_smooth_max_m},
+        {"anchor_smooth_speed_k", &MidCourseConfig::anchor_smooth_speed_k},
         {"track_gain_k", &MidCourseConfig::track_gain_k},
         {"track_gain_d", &MidCourseConfig::track_gain_d},
         {"track_max_corr", &MidCourseConfig::track_max_corr},
@@ -330,8 +333,22 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
         {"confirm_boresight_deg", &MidCourseConfig::confirm_boresight_deg},
         {"confirm_rate_deg_s", &MidCourseConfig::confirm_rate_deg_s},
         {"confirm_hold_s", &MidCourseConfig::confirm_hold_s},
+        {"handover_ready_hold_s", &MidCourseConfig::handover_ready_hold_s},
+        {"handover_ready_exit_scale", &MidCourseConfig::handover_ready_exit_scale},
+    };
+    static const std::unordered_map<std::string, double TwoAxisGimbalConfig::*> gimbal_numeric_fields = {
+        {"gimbal.mount_yaw_rad", &TwoAxisGimbalConfig::mount_yaw_rad},
+        {"gimbal.mount_pitch_rad", &TwoAxisGimbalConfig::mount_pitch_rad},
+        {"gimbal.az_min_rad", &TwoAxisGimbalConfig::az_min_rad},
+        {"gimbal.az_max_rad", &TwoAxisGimbalConfig::az_max_rad},
+        {"gimbal.el_min_rad", &TwoAxisGimbalConfig::el_min_rad},
+        {"gimbal.el_max_rad", &TwoAxisGimbalConfig::el_max_rad},
+        {"gimbal.az_rate_max_rad_s", &TwoAxisGimbalConfig::az_rate_max_rad_s},
+        {"gimbal.el_rate_max_rad_s", &TwoAxisGimbalConfig::el_rate_max_rad_s},
+        {"gimbal.state_timeout_s", &TwoAxisGimbalConfig::state_timeout_s},
     };
     const auto field = numeric_fields.find(key);
+    const auto gimbal_field = gimbal_numeric_fields.find(key);
     try {
         if (field != numeric_fields.end()) {
             std::size_t parsed = 0;
@@ -343,10 +360,30 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
                 out.midcourse_algorithm.*(field->second) = number;
                 return true;
             }
+        } else if (gimbal_field != gimbal_numeric_fields.end()) {
+            std::size_t parsed = 0;
+            const double number = std::stod(value, &parsed);
+            if (parsed == value.size() && std::isfinite(number)) {
+                out.midcourse_algorithm.gimbal.*(gimbal_field->second) = number;
+                return true;
+            }
+        } else if (key == "platform_direction_count") {
+            std::size_t parsed = 0;
+            const int count = std::stoi(value, &parsed);
+            if (parsed == value.size() && count >= 0 && count <= 32) {
+                out.midcourse_algorithm.platform_direction_count = count;
+                return true;
+            }
         } else if (key == "control_output_mode") {
             if (value == "VelocityAcceleration" || value == "Attitude") {
                 out.midcourse_algorithm.control_output_mode = value == "Attitude"
                     ? MidcourseControlMode::Attitude : MidcourseControlMode::VelocityAcceleration;
+                return true;
+            }
+        } else if (key == "seeker_type") {
+            if (value == "Strapdown" || value == "TwoAxisGimbal") {
+                out.midcourse_algorithm.seeker_type = value == "TwoAxisGimbal"
+                    ? MidcourseSeekerType::TwoAxisGimbal : MidcourseSeekerType::Strapdown;
                 return true;
             }
         } else if (key == "yaw_mode") {
@@ -398,7 +435,6 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"midcourse.target_history_size", "midcourse_target_history_size"},
         {"midcourse.target_timeout_ms", "midcourse_target_timeout_ms"},
         {"midcourse.target_invalid_grace_s", "midcourse_target_invalid_grace_s"},
-        {"midcourse.r_min_m", "midcourse_r_min_m"},
     };
     const std::string qualified = section + "." + key;
     const auto it = keys.find(qualified);
@@ -526,8 +562,6 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             }
             out.midcourse_target_timeout_ms = timeout_ms;
         } else if (key == "midcourse_target_invalid_grace_s") {
-            load_midcourse_algorithm_option(raw_key, value, out);
-        } else if (key == "midcourse_r_min_m") {
             load_midcourse_algorithm_option(raw_key, value, out);
         } else {
             SPDLOG_WARN("未知配置项: {}.{}", section, raw_key);

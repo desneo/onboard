@@ -118,13 +118,15 @@ void route_tree_depends_on_flight_state() {
 
 void anti_uav_tree_depends_on_flight_state() {
     plane::flight_control::FlightStatus status;
-    require(plane::task::anti_uav_node_names(status) == std::vector<std::string>({"Arm", "Takeoff", "Midcourse"}),
+    require(plane::task::anti_uav_node_names(status) ==
+                std::vector<std::string>({"Arm", "Takeoff", "WaitTarget", "Midcourse"}),
             "未解锁且未起飞的 AntiUav 节点错误");
     status.armed = true;
-    require(plane::task::anti_uav_node_names(status) == std::vector<std::string>({"Takeoff", "Midcourse"}),
+    require(plane::task::anti_uav_node_names(status) ==
+                std::vector<std::string>({"Takeoff", "WaitTarget", "Midcourse"}),
             "已解锁但未起飞的 AntiUav 节点错误");
     status.in_air = true;
-    require(plane::task::anti_uav_node_names(status) == std::vector<std::string>({"Midcourse"}),
+    require(plane::task::anti_uav_node_names(status) == std::vector<std::string>({"WaitTarget", "Midcourse"}),
             "已起飞的 AntiUav 节点错误");
 }
 

@@ -64,6 +64,12 @@ int main() {
         defaults.midcourse_target_timeout_ms != 0 || defaults.midcourse_target_history_size != 0 ||
         defaults.midcourse_algorithm.replan_period_s != 1.0 ||
         defaults.midcourse_algorithm.replan_freeze_s != 2.5 ||
+        defaults.midcourse_algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
+        defaults.midcourse_algorithm.gimbal.mount_pitch_rad != 1.5707963267948966 ||
+        defaults.midcourse_algorithm.gimbal.az_min_rad != -1.0471975511965976 ||
+        defaults.midcourse_algorithm.gimbal.az_max_rad != 1.0471975511965976 ||
+        defaults.midcourse_algorithm.gimbal.el_min_rad != -1.3962634015954636 ||
+        defaults.midcourse_algorithm.gimbal.el_max_rad != 0.5235987755982988 ||
         defaults.midcourse_algorithm.recovery_vz_deadband_m_s != 0.1 ||
         defaults.midcourse_algorithm.recovery_altitude_tolerance_m != 0.3) {
         return 28;
@@ -105,10 +111,18 @@ int main() {
     custom_options.target_timeout_ms = "6500";
     if (!write_main("[logging]\nflush_interval_ms = 250\n"
                     "[midcourse]\ninit_timeout_ms = 12345\n"
-                    "target_invalid_grace_s = 2.0\nr_min_m = 75.0\n"
+                    "target_invalid_grace_s = 2.0\n"
                     "[midcourse_algorithm]\nuse_px4_limits = true\nmax_horizontal_speed_m_s = 30.0\n"
                     "max_climb_speed_m_s = 8.0\nmax_descent_speed_m_s = 4.0\ncmd_accel_max_m_s2 = 7.0\n"
-                    "approach_brake_k = 0.75\nhover_brake_accel_m_s2 = 4.0\ntrack_gain_d = 0.25\n"
+                    "hover_brake_accel_m_s2 = 4.0\ntrack_gain_d = 0.25\n"
+                    "seeker_type = TwoAxisGimbal\ngimbal.mount_yaw_rad = 0.1\n"
+                    "gimbal.mount_pitch_rad = 1.2\ngimbal.az_min_rad = -0.9\ngimbal.az_max_rad = 0.8\n"
+                    "gimbal.el_min_rad = -0.7\ngimbal.el_max_rad = 0.6\n"
+                    "gimbal.az_rate_max_rad_s = 0.5\ngimbal.el_rate_max_rad_s = 0.4\n"
+                    "gimbal.state_timeout_s = 0.3\nplatform_direction_count = 12\n"
+                    "handover_terminal_weight = 1.5\nmode_hysteresis = 1.6\nmode_dwell_s = 2.5\n"
+                    "anchor_smooth_max_m = 18.0\nanchor_smooth_speed_k = 1.2\n"
+                    "handover_ready_hold_s = 0.8\nhandover_ready_exit_scale = 1.25\n"
                     "replan_period_s = 0.75\nreplan_freeze_s = 3.25\n"
                     "recovery_vz_deadband_m_s = 0.25\nrecovery_altitude_tolerance_m = 0.45\n"
                     "control_output_mode = Attitude\nyaw_mode = 0\n", custom_options)) {
@@ -122,8 +136,18 @@ int main() {
         !config.midcourse_use_px4_limits ||
         algorithm.max_horizontal_speed_m_s != 30.0 || algorithm.max_climb_speed_m_s != 8.0 ||
         algorithm.max_descent_speed_m_s != 4.0 || algorithm.cmd_accel_max_m_s2 != 7.0 ||
-        algorithm.approach_brake_k != 0.75 || algorithm.hover_brake_accel_m_s2 != 4.0 ||
-        algorithm.track_gain_d != 0.25 || algorithm.target_invalid_grace_s != 2.0 || algorithm.r_min_m != 75.0 ||
+        algorithm.hover_brake_accel_m_s2 != 4.0 || algorithm.track_gain_d != 0.25 ||
+        algorithm.target_invalid_grace_s != 2.0 ||
+        algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
+        algorithm.gimbal.mount_yaw_rad != 0.1 || algorithm.gimbal.mount_pitch_rad != 1.2 ||
+        algorithm.gimbal.az_min_rad != -0.9 || algorithm.gimbal.az_max_rad != 0.8 ||
+        algorithm.gimbal.el_min_rad != -0.7 || algorithm.gimbal.el_max_rad != 0.6 ||
+        algorithm.gimbal.az_rate_max_rad_s != 0.5 || algorithm.gimbal.el_rate_max_rad_s != 0.4 ||
+        algorithm.gimbal.state_timeout_s != 0.3 || algorithm.platform_direction_count != 12 ||
+        algorithm.handover_terminal_weight != 1.5 || algorithm.mode_hysteresis != 1.6 ||
+        algorithm.mode_dwell_s != 2.5 || algorithm.anchor_smooth_max_m != 18.0 ||
+        algorithm.anchor_smooth_speed_k != 1.2 || algorithm.handover_ready_hold_s != 0.8 ||
+        algorithm.handover_ready_exit_scale != 1.25 ||
         algorithm.replan_period_s != 0.75 || algorithm.replan_freeze_s != 3.25 ||
         algorithm.recovery_vz_deadband_m_s != 0.25 ||
         algorithm.recovery_altitude_tolerance_m != 0.45 ||
@@ -329,6 +353,22 @@ int main() {
             return 30;
         }
     }
+    for (const auto* invalid : {"-1", "33", "1.5", "abc", ""}) {
+        if (!write_main(std::string("[midcourse_algorithm]\nplatform_direction_count = ") + invalid + '\n')) {
+            return 52;
+        }
+        if (plane::core::load_config(path, config, &first) ||
+            config.midcourse_algorithm.platform_direction_count != valid_midcourse_config.platform_direction_count) {
+            return 53;
+        }
+    }
+    for (const auto* invalid : {"two_axis", "TwoAxis", "strapdown", ""}) {
+        if (!write_main(std::string("[midcourse_algorithm]\nseeker_type = ") + invalid + '\n')) return 54;
+        if (plane::core::load_config(path, config, &first) ||
+            config.midcourse_algorithm.seeker_type != valid_midcourse_config.seeker_type) {
+            return 55;
+        }
+    }
     for (const auto* invalid : {"0", "-1", "5.5", "8Hz", "", "9999999999999999999"}) {
         RequiredOptions options;
         options.pod_state_report_hz = invalid;
@@ -337,13 +377,13 @@ int main() {
     }
     RequiredOptions tree_options;
     tree_options.tree_update_rate_hz = "10";
-    if (!write_main("[midcourse_algorithm]\nv_cruise_m_s = 45.0\ntau_ff_s = 1.5\nr_min_m = 60.0\n"
+    if (!write_main("[midcourse_algorithm]\nseeker_type = Strapdown\n"
                     "update_dt_s = 0.1\nenable_internal_terminal_confirmation = true\n"
                     "confirm_boresight_deg = 6.0\nconfirm_rate_deg_s = 7.0\nconfirm_hold_s = 2.5\n", tree_options)) {
         return 19;
     }
     if (!plane::core::load_config(path, config, &first) || config.bt_update_rate_hz != 10 ||
-        algorithm.v_cruise_m_s != 45.0 || algorithm.tau_ff_s != 1.5 || algorithm.r_min_m != 60.0 ||
+        algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::Strapdown ||
         algorithm.update_dt_s != 0.1 || !algorithm.enable_internal_terminal_confirmation ||
         algorithm.confirm_boresight_deg != 6.0 || algorithm.confirm_rate_deg_s != 7.0 ||
         algorithm.confirm_hold_s != 2.5) {

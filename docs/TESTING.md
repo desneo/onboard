@@ -10,6 +10,7 @@
 - 因硬件、模型、插件或网络环境缺失而未运行时，必须说明原因和影响。
 - 不得通过删除断言、放宽标准或静默跳过掩盖失败。
 - 自动化脚本覆盖不完整时，仍需按本文执行人工或联调验收。
+- 本版本直接验证 ARM64 产物，不以 x64 构建或测试结果代替板端结果。
 - 测试产生的临时文件应放在测试临时目录，不污染工程和正式配置。
 - 相关场景不验证低电压告警。
 
@@ -84,6 +85,7 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 ```
 
 该模式全量部署 uav1 到 `/home/firefly/plane`，使用既有 SITL 并核对飞控连接、实际遥测、通信和日志采集。
+该命令只预检运行包中的飞控 UDP 端口；当前 TwoAxisGimbal 为规划-only，不要求吊舱控制或状态转发端口监听。
 观测 GCS 不接管雷达 UDP 输入，不发布目标，也不发送 Task、Command 或 Task Stop。
 确认“环境已就绪，可以开始下发反无任务。”后，由用户保持目标雷达更新并下发任务，
 按实际 `taskId` 和目标航迹验证初始化、Offboard 持续控制，并采集至少 5 秒稳定的 1 Hz 日志及持续目标更新。
@@ -106,8 +108,8 @@ python3 tools/fleetctl.py down --count 2
 `test` 使用完整的 `build/plane`。停止现有机载进程前，先完成运行包及配置引用的校验；
 包内 `profile` 必须非空、为包内相对路径且引用实际存在的预置。随后按以下顺序准备板端环境：
 
-交叉编译运行包无法在代码机执行时，本地依赖自检延后到目标板；每次部署仍须在启动程序前于目标板完成
-动态库解析检查和 `./plane --deps-check`，失败时不得启动。
+ARM64 运行包和测试程序在代码机交叉编译，在 uav1 执行；每次部署仍须在启动程序前于目标板完成
+相关 ARM64 测试、动态库解析检查和 `./plane --deps-check`，失败时不得启动。
 
 1. 校验板端架构与 Ubuntu 版本，再把清单中的代理写入板端 `/etc/apt/apt.conf.d/99zz-fleet-proxy`。
 2. 按清单补装核心运行依赖。
@@ -135,14 +137,30 @@ python3 tools/fleetctl.py down --count 2
 
 ### 3.1 构建
 
+先直接交叉构建 ARM64 中制导库及其 C++ 测试，Python 扩展不进入部署验证：
+
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S ../algorithm/midcourse_alg -B ../algorithm/midcourse_alg/build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=../algorithm/midcourse_alg/cmake/toolchains/aarch64-linux-gnu.cmake \
+  -DMIDCOURSE_BUILD_PYTHON=OFF \
+  -DBUILD_TESTING=ON
+cmake --build ../algorithm/midcourse_alg/build -j
+```
+
+再使用同一 ARM64 算法库构建完整机载运行包及测试程序：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++ \
+  -DPLANE_MIDCOURSE_ALG_LIBRARY=../algorithm/midcourse_alg/build/libmidcourse_alg.so \
+  -DBUILD_TESTING=ON
 cmake --build build -j
 ```
 
 通过标准：
 
-- CMake 配置和编译成功；
+- CMake 配置和编译成功，`file` 确认主程序、算法库和测试程序均为 AArch64 ELF；
 - 生成 `build/plane/plane`；
 - 打包阶段成功生成独立运行目录；
 - 不新增编译警告；已有警告应在交付说明中列出。
@@ -190,7 +208,7 @@ cd build/plane
 
 `zenoh_liveliness` 在本机关闭组播和 gossip，使用两个互相拨号的机载 peer 和一个地面站 peer 验证 TCP 单播收发、`AgentInfo` 查询、退出下线和重连上线。
 `state_store_quiet` 验证连续状态更新仍发布内部事件并更新缓存，但不产生日志。
-`target_store_log` 使用可控时间验证目标首帧与 20 秒汇总、1999／2000 毫秒缺失边界、
+`target_store_log` 使用可控时间验证每个有效目标的完整逐帧日志、1999／2000 毫秒缺失边界、
 持续缺失、恢复、任务前陈旧缓存、从未收到、错误航迹和无效数据不续期、自动需求及停止清理。
 `task_target_monitor` 使用真实目标管理与任务执行引擎，模拟 Arm／Takeoff 同步阻塞超过 4 秒，
 验证缺失提示独立运行，且取消需求先于等待行为树退出；任务失败、替换和独立 Command 不残留提示。
@@ -220,7 +238,8 @@ cd build/plane
 状态帧转发配置测试覆盖缺省关闭、显式关闭、UDP 和串口目的地址、不同飞机节匹配，以及非法布尔值、
 启用时地址缺失、非法 IP／端口／设备／波特率。加载失败必须保留原有效配置，切换预置时不得残留旧转发地址。
 配置加载失败必须保留原有效配置，切换预置时不得残留另一种飞控连接的信息。
-中制导配置测试覆盖巡航与前馈参数、重规划周期与冻结时长、内部末端确认及其阈值、
+中制导配置测试覆盖 `seeker_type`、全部 `gimbal.*`、平台候选、预测时域与锚点平滑参数、
+重规划周期与冻结时长、固定关闭的内部末端确认、`handover_ready` 去抖与滞回参数、
 `recovery_vz_deadband_m_s`、`recovery_altitude_tolerance_m` 的默认值与自定义值、
 `target_history_size` 的边界值 5 和 30、越界值及非法整数输入、
 `update_dt_s` 与行为树周期一致和不一致的情况，以及省略 `update_dt_s` 时的周期换算。
@@ -235,7 +254,7 @@ SITL 使用包内预置端口及清单主机并检查实际监听，串口连接
 `radar_target_filter` 位于 `tools/gcs_sim/tests`，验证不带速度和方位角的雷达航迹、JSON 容错、
 空扫描、coasting 忽略、confirmed 过滤、严格时间戳输入、多友机全局匹配、
 50 米门限、NED 状态外推、过期状态失败关闭，以及“友机未出现在雷达帧时仍转发靶机”。
-`midcourse_controller` 使用真实 `libmidcourse_alg.so`，验证任务前历史不参与本次初始化、从反无任务启动起按配置累计 N 帧、增量更新、
+`midcourse_controller` 使用真实 ARM64 `libmidcourse_alg.so`，验证任务前历史不参与本次初始化、从反无任务启动起按配置累计 N 帧、增量更新、
 INI／PX4 限值来源、两种输出模式、会话重置和错误路径，以及目标更新超时的初始化、运行和边界场景；
 独立日志测试使用可控单调时间、日志捕获与算法门面测试替身，验证 1 Hz 成对日志的 500／1000 ms 边界、
 首次调用、失败立即输出、会话重启和逐 tick 调用数量；真实算法库回归用于验证集成行为。
@@ -434,7 +453,9 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
 自动化和板端联调必须共同覆盖：
 
 1. `ldd build/plane/plane` 包含 `libmidcourse_alg.so`，不包含 Pluma；算法库可由 `$ORIGIN/lib` 解析。
-2. `AntiUav` 根据飞行状态选择直接 Midcourse、Takeoff → Midcourse 或 Arm → Takeoff → Midcourse。
+2. `AntiUav` 根据飞行状态选择 WaitTarget → Midcourse、Takeoff → WaitTarget → Midcourse 或
+   Arm → Takeoff → WaitTarget → Midcourse。任务启动后零帧或只有陈旧帧时停留在 WaitTarget，
+   超时失败且不得出现“中制导会话启动”、算法调用或 Offboard 设定值。
 3. 指定 ID 时锁定该目标；未指定时只允许唯一候选，不得在多个目标间自动跳换。
 4. `[midcourse].target_history_size` 必填，范围 5～30，同时决定每航迹缓存深度和初始化所需帧数 N。
    机载从进程启动起持续缓存目标，但任务前缓存不参与本次算法初始化。从反无任务启动起为锁定航迹累计
@@ -444,17 +465,20 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
 5. `[midcourse_algorithm]` 默认使用 INI 的四项限值，飞控缓存未就绪仍可校验并初始化聚合算法。
    `use_px4_limits = true` 时分别使用 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 缓存值，
    缓存未就绪时任务失败，断连时缓存失效，重连后重新获取。
+   随包配置必须使用 `seeker_type=TwoAxisGimbal`、D75 静态安装角/限位/角速度参数和
+   `enable_internal_terminal_confirmation=false`；验证初始化日志中的生效值与包内配置一致。
+   当前不得调用 `updateGimbal()`、读取 `PodState`、发送 `PodCommand` 或调用 `notifyHandoverConfirmed()`。
 6. 使用 `VelocityAcceleration` 时，SITL 实际进入 Offboard。检查发往 SITL 的 `SET_POSITION_TARGET_LOCAL_NED`，
    三轴速度和加速度均有效，跟踪时至少一帧具有非零加速度，位置字段无效，航向使用弧度。使用 `Attitude` 时，
    校验 body→NED 四元数及推力，横向推力接近零，使用换算后的姿态和推力设定值。
 7. `[midcourse].target_timeout_ms` 必填正整数。缺失、零、负数及非法输入加载失败并保留原配置。
-   目标超时检查从进入 Midcourse 起生效；本次任务已有目标数据时按最后接收时间检查，尚无数据时首帧必须在 5 秒内到达。
+   WaitTarget 要求本次任务首帧在 5 秒内到达且最新接收时间未超时，之后由 Midcourse 按最后接收时间检查。
    之后每帧本次任务接受的锁定航迹有效更新都重新开始 5 秒计时；恰好等于阈值时继续，
    严格超过阈值后下一次 BT tick 失败，失败 tick 不再调用算法或下发控制。重复、乱序和其他航迹数据
    不计入本次 N 帧，也不刷新计时。
    默认配置下，3 秒预测宽限期结束后至目标更新超时前，任务继续执行算法保持指令；
    超时后停止 Offboard、清空设定值、重置会话并取消目标需求，上报一次关联原 `taskId` 的 `Failed`。
-   检查中文日志包含 `trackId`、未更新时长、实际阈值及本次会话从未收到或目标更新中断的说明；
+   检查中文日志包含 `trackId`、未更新时长、实际阈值及本次任务从未收到或目标更新中断的说明；
    恢复目标更新不得恢复旧任务。持续有有效数据但不足 N 帧时，原 30 秒历史初始化上限仍生效，
    Arm／Takeoff 不受目标更新超时限制。Task Stop、新控制内容和异常退出均停止 Offboard 并重置会话。
 8. GCS 从 Zenoh 获取防守机状态，只过滤 50 米内实际匹配到的雷达航迹；雷达帧没有友机航迹时仍转发靶机，状态缺失或过期时暂停整帧。
@@ -463,16 +487,19 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
    其中 `status = "Failed"`、`currentBehaviorTree = "AntiUav"`、`currentNode = "Midcourse"`。
 10. 按调用顺序检查 `[info]` 的算法输入输出日志：`MidcourseAlgorithm::init` 的全部 N 帧 `history`、
     `ned_ref`、完整 `MidCourseConfig`、返回值和原始 `error`；`MidcourseAlgorithm::update` 的完整
-    `vehicle`（含实际 `yaw_rad`）和 `output`；`MidcourseAlgorithm::updateTarget` 的 `measurement`、返回值和原始 `error`。
+    `vehicle`（含实际 `yaw_rad` 和 `quat_body_to_ned=nullopt`）和 `output`；
+    `MidcourseAlgorithm::updateTarget` 的 `measurement`、返回值和原始 `error`。
     检查所有地理点的 `latitude`、`longitude`、`height`、`altitude`，
-    两种控制指令的全部字段、`yaw_rad=nullopt`、`eta_seconds`、`following`、`terminal_confirmed`。
+    两种控制指令的全部字段、`yaw_rad=nullopt`、`eta_seconds`、`following`、`terminal_confirmed`、
+    `handover_ready`。确认 `handover_ready` 变化不结束任务、不切换飞控模式且不产生吊舱指令。
     `init/updateTarget` 每次调用均记录；`update` 输入输出成对按 1 Hz 记录，会话首次调用和调用失败立即记录，
     可控时间验证首拍立即记录、500 ms 不增加日志、1000 ms 增加一对日志；不足 1000 ms 时发生 `update` 失败也立即记录，
     stop／begin 后重新首拍记录。算法调用及控制下发仍逐 tick 执行，并通过调用计数核对。
     每组日志均保留返回值和原始 `error`，失败时不将出参标为有效值，
     高频日志不附加会话号、调用号或更新号；
-    机载不调用 `getTelemetry()`。
-    可在板端使用已部署的真实算法库运行 `midcourse_controller_test` 核对日志；该测试使用模拟飞控，
+    机载不调用 `getTelemetry()`、`updateGimbal()` 或 `notifyHandoverConfirmed()`。
+    在板端使用已部署的真实 ARM64 算法库运行 `config_simulation_test`、`midcourse_controller_test` 和
+    `midcourse_controller_log_test`；这些测试使用模拟飞控，
     不向飞控发送控制指令，不能替代实际飞行任务验收。
 
 板端验收只有在用户确认 SITL 已启动后才允许发送控制；网络、权限或仿真环境缺失时必须报告阻塞。
@@ -487,7 +514,7 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
 | 场景 | 通过标准 |
 | --- | --- |
 | GCS 目标 | 按 trackId 保存最新值，每个目标最多保留 `midcourse.target_history_size` 条历史 |
-| 目标日志汇总 | 每航迹首帧立即输出，约 1 Hz 连续更新至少 45 秒时后续约每 20 秒汇总，计数正确；无新数据不输出汇总 |
+| 目标逐帧日志 | 每个被接受目标立即输出 `trackId`、`timestamp_ms`、`history_size`、`revision` 和完整 `geoPos`；重复或乱序帧明确告警 |
 | 所需目标缺失 | AntiUav 创建满 2 秒且所需航迹连续 2 秒无有效更新后，每 2 秒输出提示，包含真实接收时间、时区偏移、timestamp_ms 和未更新时长 |
 | 目标提示边界 | 错误航迹、重复或乱序数据不续期；从未收到明确标注；恢复后重新计时；停止、替换、接管、失败及完成后不再提示 |
 | 历史就绪判断 | fleetctl 按 `midcourse.target_history_size` 验证匹配航迹从反无任务启动起累计 N 帧，包含 Arm／Takeoff 期间数据，不使用任务前缓存，不累计日志条数，也不跨航迹累计 |
