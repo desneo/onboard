@@ -24,6 +24,8 @@ struct AppConfig {
     std::string pod_model;
     std::string pod_video_url;
     std::string pod_control_url;
+    bool pod_status_forward_enabled = false;
+    std::string pod_status_forward_url;
     int pod_state_report_hz = 0;
 
     std::string plane_id;

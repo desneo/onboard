@@ -33,6 +33,7 @@ target_link_libraries(plane_protocol
 add_library(plane_camera STATIC
   src/camera/camera_control_module.cpp
   src/camera/pod_driver.cpp
+  src/camera/pod_frame_forwarder.cpp
   src/camera/pod_transport.cpp
 )
 target_include_directories(plane_camera PUBLIC src)
@@ -199,6 +200,11 @@ if(BUILD_TESTING)
   target_compile_options(pod_driver_test PRIVATE -Wall -Wextra)
   target_link_libraries(pod_driver_test PRIVATE plane_camera)
   add_test(NAME pod_driver COMMAND pod_driver_test)
+
+  add_executable(pod_frame_forwarder_test tests/unit/pod_frame_forwarder_test.cpp)
+  target_compile_options(pod_frame_forwarder_test PRIVATE -Wall -Wextra)
+  target_link_libraries(pod_frame_forwarder_test PRIVATE plane_camera)
+  add_test(NAME pod_frame_forwarder COMMAND pod_frame_forwarder_test)
 
   add_executable(serialization_vehicle_state_test tests/unit/serialization_vehicle_state_test.cpp)
   target_compile_options(serialization_vehicle_state_test PRIVATE -Wall -Wextra)

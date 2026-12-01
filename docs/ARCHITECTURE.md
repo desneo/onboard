@@ -56,7 +56,8 @@ Radar UDP :7790 ── gcs_sim ──┘
 
 Perception、检测节点、视觉目标接口和视频推流已完全移除，不保留 DisabledPerception。
 Camera Control 管理吊舱生命周期和命令调度，按 `pod_model` 选择 `PodDriver`。驱动负责型号协议，
-`PodTransport` 负责帧传输。中制导通过 common 中的唯一公共接口
+`PodTransport` 负责吊舱帧收发，独立的状态帧转发器将驱动已验证的原始帧输出到 UDP 或串口。
+中制导通过 common 中的唯一公共接口
 直接链接 `libmidcourse_alg.so`，不通过 Plugin Management 或 Pluma 加载。构建及运行不依赖
 OpenCV、RGA、Pluma 或 RKNN。
 通用 Plugin Management 模块保留在 `src/plugin`，当前为空实现，仅接入模块生命周期，供后续插件扩展。
@@ -110,6 +111,11 @@ ZenohTransport 管理原生 queryable 的生命周期和带超时的 get。`Comm
 成功解码 TaskInfo、Command、SystemParam 或 GcsTarget 时更新地面站链路活跃时间。
 
 `PodCommand` 使用指定飞机单播，Communication 校验报文并向 Camera 交接指令，设备 I/O 在 Camera 工作线程执行。Communication 读取 Camera 的最新快照，按必填的 `camera.pod_state_report_hz` 配置频率上报 `PodState`。
+
+型号驱动只在 `decode` 验证成功后将原始状态帧提交给转发器，因此一次 tick 内的多个有效帧
+会逐帧输出，而非只转发 `PodState` 保留的最新遥测。转发器使用独立工作线程和有界队列；
+目的链路打开、重试、部分串口写入和丢帧统计不阻塞 Camera 工作线程。失败会清理过期队列并限频记录中文日志，
+恢复时记录一次结果，不向 `PodState` 添加转发状态。
 
 吊舱传输工厂当前识别 `udp://<主机>:<端口>`，仿真接入为各型号注入 UDP 会话保活。UDP transport
 在连接远端前绑定预置的 IPv4 `pod_local_ip` 和系统分配的临时端口，系统网络负责在 RK3588 组网网口

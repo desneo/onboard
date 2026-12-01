@@ -6,6 +6,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cmath>
@@ -117,6 +118,59 @@ std::string profile_value(const IniOptions& options, const std::string& key) {
     return it == options.end() ? std::string{} : it->second;
 }
 
+bool profile_bool(const IniOptions& options, const std::string& key, bool default_value) {
+    const auto it = options.find(key);
+    if (it == options.end()) {
+        return default_value;
+    }
+    if (it->second == "true") {
+        return true;
+    }
+    if (it->second == "false") {
+        return false;
+    }
+    throw std::runtime_error(key + " 只允许 true 或 false");
+}
+
+bool is_unicast_ipv4(const std::string& text) {
+    in_addr address{};
+    if (inet_pton(AF_INET, text.c_str(), &address) != 1) {
+        return false;
+    }
+    const auto first_octet = ntohl(address.s_addr) >> 24;
+    return first_octet != 0 && first_octet != 127 && first_octet < 224;
+}
+
+bool is_supported_serial_baud(int baud) {
+    static constexpr std::array kSupportedBauds{
+        50,      75,      110,     134,     150,     200,     300,     600,
+        1200,    1800,    2400,    4800,    9600,    19200,   38400,   57600,
+        115200,  230400,  460800,  500000,  576000,  921600,  1000000, 1152000,
+        1500000, 2000000, 2500000, 3000000, 3500000, 4000000,
+    };
+    return std::find(kSupportedBauds.begin(), kSupportedBauds.end(), baud) != kSupportedBauds.end();
+}
+
+bool valid_pod_status_forward_url(const std::string& url) {
+    const auto scheme_end = url.find("://");
+    const auto number_start = url.rfind(':');
+    if (scheme_end == std::string::npos || number_start < scheme_end + 3 ||
+        url.find_first_of(" \t\r\n") != std::string::npos) {
+        return false;
+    }
+    const auto scheme = url.substr(0, scheme_end);
+    const auto address = url.substr(scheme_end + 3, number_start - scheme_end - 3);
+    const int number = parse_positive_int(std::string_view(url).substr(number_start + 1));
+    if (scheme == "udp") {
+        return number > 0 && number <= 65535 && is_unicast_ipv4(address);
+    }
+    if (scheme == "serial") {
+        return !address.empty() && address.front() == '/' &&
+               address.find_first_of("\\?#@") == std::string::npos && is_supported_serial_baud(number);
+    }
+    return false;
+}
+
 struct FlightEndpoint {
     std::string serial_device;
     int serial_baud = 0;
@@ -164,6 +218,11 @@ void apply_profile(const std::string& path, const std::vector<std::string>& loca
 
         const auto fc_url = profile_value(options, "fc_url");
         const auto endpoint = parse_flight_url(fc_url, plane_id);
+        const bool pod_status_forward_enabled = profile_bool(options, "pod_status_forward_enabled", false);
+        const auto pod_status_forward_url = profile_value(options, "pod_status_forward_url");
+        if (pod_status_forward_enabled && !valid_pod_status_forward_url(pod_status_forward_url)) {
+            throw std::runtime_error("pod_status_forward_url 无效，plane_id=" + plane_id);
+        }
         if (std::find(local_addresses.begin(), local_addresses.end(), board_ip) == local_addresses.end()) {
             continue;
         }
@@ -177,6 +236,8 @@ void apply_profile(const std::string& path, const std::vector<std::string>& loca
         config.pod_model = profile_value(options, "pod_model");
         config.pod_video_url = profile_value(options, "pod_video_url");
         config.pod_control_url = profile_value(options, "pod_control_url");
+        config.pod_status_forward_enabled = pod_status_forward_enabled;
+        config.pod_status_forward_url = pod_status_forward_url;
         if (endpoint.serial_device.empty()) {
             config.fc_link_type = "udp";
             config.fc_udp_url = fc_url;

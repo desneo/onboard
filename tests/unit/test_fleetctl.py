@@ -28,7 +28,7 @@ class FleetCtlTest(unittest.TestCase):
             profile = (
                 f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = {fc_url}\n"
                 "pod_model = jielian_a2416a\npod_video_url = rtsp://pod/live?a=1&b=2\n"
-                "pod_control_url = udp://pod:8001\n"
+                "pod_control_url = udp://pod:8001\npod_status_forward_enabled = false\n"
             )
         main = "[deployment]\nprofile = config/profiles/site.ini\n" + main
         settings = fleetctl.deployment_settings("config/profiles/site.ini", profile, {plane.host})
@@ -81,9 +81,32 @@ class FleetCtlTest(unittest.TestCase):
             self.assertEqual(entry["fc_url"], f"udpout://192.168.1.56:{14279 + index}")
             self.assertEqual(entry["pod_control_url"], f"udp://192.168.1.56:{8000 + index}")
             self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.1.56:{8553 + index}/aisheng_seeker")
+            self.assertEqual(entry["pod_status_forward_enabled"], "true")
+            self.assertEqual(entry["pod_status_forward_url"], f"udp://192.168.1.56:{8999 + index}")
 
         fleet = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
         self.assertEqual(fleet.simulator.start_command, "./start.sh --aircraft-model rocket_aisheng_seeker")
+
+    def test_repository_profiles_select_pod_status_forwarding_by_environment(self):
+        for filename in (
+            "sitl_aisheng_asd2.ini",
+            "sitl_jielian_a2416a.ini",
+            "sitl_zhongke_d80.ini",
+        ):
+            with self.subTest(filename=filename):
+                profile = configparser.ConfigParser(interpolation=None)
+                profile.read(ROOT / fleetctl.PROFILE_DIR / filename, encoding="utf-8")
+                for index in range(1, 5):
+                    entry = profile[f"uav{index}"]
+                    self.assertEqual(entry["pod_status_forward_enabled"], "true")
+                    self.assertEqual(entry["pod_status_forward_url"], f"udp://192.168.1.56:{8999 + index}")
+
+        for filename in ("real_test.ini", "sitl_two_axis.ini"):
+            with self.subTest(filename=filename):
+                profile = configparser.ConfigParser(interpolation=None)
+                profile.read(ROOT / fleetctl.PROFILE_DIR / filename, encoding="utf-8")
+                for index in range(1, 5):
+                    self.assertEqual(profile[f"uav{index}"]["pod_status_forward_enabled"], "false")
 
     def test_parse_dynamic_endpoints_by_uri_and_port(self):
         output = """
@@ -435,6 +458,7 @@ class FleetCtlTest(unittest.TestCase):
             f"[uav1]\nboard_ip = {plane.host}\nfc_url = udpout://192.168.1.40:14280\n"
             "pod_local_ip = 192.168.2.100\n"
             "pod_video_url = rtsp://pod/live?a=1&b=2\npod_control_url = udp://pod:8001\n"
+            "pod_status_forward_enabled = true\npod_status_forward_url = udp://192.168.1.40:9000\n"
             "[uav2]\nboard_ip = 192.168.1.101\nfc_url = serial:///dev/test:230400\n"
             "pod_model = zhongke_d80\npod_video_url = rtsp://second/live\n"
         )
@@ -448,12 +472,79 @@ class FleetCtlTest(unittest.TestCase):
             tuple(settings),
         )
         result = fleetctl.configure_plane(source, plane, "192.168.1.56")
-        self.assertEqual(result.profile_text, profile.replace("udpout://192.168.1.40:14280", "udpout://192.168.1.56:14280"))
+        expected = profile.replace("udpout://192.168.1.40:14280", "udpout://192.168.1.56:14280")
+        expected = expected.replace("udp://192.168.1.40:9000", "udp://192.168.1.56:9000")
+        self.assertEqual(result.profile_text, expected)
         self.assertEqual(result.get("camera", "pod_local_ip"), "192.168.2.100")
         self.assertEqual(result.get("camera", "pod_video_url"), "rtsp://pod/live?a=1&b=2")
+        self.assertEqual(result.get("camera", "pod_status_forward_enabled"), "true")
+        self.assertEqual(result.get("camera", "pod_status_forward_url"), "udp://192.168.1.56:9000")
         self.assertEqual(result.get("system", "board_ip"), plane.host)
         self.assertEqual(result.get("communication", "zenoh_connect"), "tcp/192.168.1.41:7447,tcp/192.168.1.101:7447")
         self.assertNotIn("pod_video_url", result.main)
+
+    def test_profile_validates_pod_status_forward_destination(self):
+        local_ip = "192.168.1.100"
+
+        def profile(options):
+            return (
+                f"[uav1]\nboard_ip = {local_ip}\nfc_url = serial:///dev/ttyS0:115200\n"
+                f"{options}"
+            )
+
+        settings = fleetctl.deployment_settings(
+            "profile.ini",
+            profile(
+                "pod_status_forward_enabled = true\n"
+                "pod_status_forward_url = serial:///dev/ttyS7:230400\n"
+            ),
+            {local_ip},
+        )
+        self.assertIn(("camera", "pod_status_forward_enabled", "true"), settings)
+        self.assertIn(("camera", "pod_status_forward_url", "serial:///dev/ttyS7:230400"), settings)
+
+        disabled = fleetctl.deployment_settings(
+            "profile.ini",
+            profile("pod_status_forward_enabled = false\npod_status_forward_url = disabled-value\n"),
+            {local_ip},
+        )
+        self.assertIn(("camera", "pod_status_forward_enabled", "false"), disabled)
+
+        for enabled in ("", "1", "True", "on"):
+            with self.subTest(enabled=enabled), self.assertRaisesRegex(
+                fleetctl.FleetError, "pod_status_forward_enabled"
+            ):
+                fleetctl.deployment_settings(
+                    "profile.ini", profile(f"pod_status_forward_enabled = {enabled}\n"), {local_ip}
+                )
+
+        invalid_urls = (
+            "",
+            "udp://simulator:9000",
+            "udp://0.1.2.3:9000",
+            "udp://127.0.0.1:9000",
+            "udp://224.0.0.1:9000",
+            "udp://192.168.1.56:0",
+            "udp://192.168.1.56:65536",
+            "serial://dev/ttyS7:230400",
+            "serial:///dev/tty?S7:230400",
+            "serial:///dev/ttyS7:12345",
+            "tcp://192.168.1.56:9000",
+        )
+        for url in invalid_urls:
+            with self.subTest(url=url), self.assertRaisesRegex(fleetctl.FleetError, "pod_status_forward_url"):
+                fleetctl.deployment_settings(
+                    "profile.ini",
+                    profile(f"pod_status_forward_enabled = true\npod_status_forward_url = {url}\n"),
+                    {local_ip},
+                )
+
+        unselected_invalid = profile("pod_status_forward_enabled = false\n") + (
+            "[uav2]\nboard_ip = 192.168.1.101\nfc_url = serial:///dev/ttyS0:115200\n"
+            "pod_status_forward_enabled = true\npod_status_forward_url = udp://simulator:9001\n"
+        )
+        with self.assertRaisesRegex(fleetctl.FleetError, "pod_status_forward_url"):
+            fleetctl.deployment_settings("profile.ini", unselected_invalid, {local_ip})
 
     def test_optional_pod_local_ip_never_blocks_deployment(self):
         local_ip = "192.168.1.100"
@@ -738,18 +829,29 @@ class FleetCtlTest(unittest.TestCase):
         self.assertIn(f"profile = {configuration.profile_path}", configuration.main)
         remote.run.assert_called_once_with(plane, "ip -j -4 address show up")
 
-    def test_sitl_listener_check_uses_flight_and_pod_profile_ports(self):
+    def test_sitl_listener_check_uses_flight_pod_and_status_forward_profile_ports(self):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
-        def configuration(plane, fc_url, pod_control_url):
+        def configuration(plane, fc_url, pod_control_url, forward_url):
             profile = (
                 f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = {fc_url}\n"
                 f"pod_control_url = {pod_control_url}\n"
+                f"pod_status_forward_enabled = true\npod_status_forward_url = {forward_url}\n"
             )
             return self.configuration(plane, profile=profile)
 
         configurations = (
-            configuration(config.planes[0], "udpout://192.168.1.56:14280", "udp://192.168.1.56:8001"),
-            configuration(config.planes[1], "udpout://192.168.1.56:14581", "udp://192.168.1.56:8002"),
+            configuration(
+                config.planes[0],
+                "udpout://192.168.1.56:14280",
+                "udp://192.168.1.56:8001",
+                "udp://192.168.1.56:9000",
+            ),
+            configuration(
+                config.planes[1],
+                "udpout://192.168.1.56:14581",
+                "udp://192.168.1.56:8002",
+                "udp://192.168.1.56:9001",
+            ),
         )
         remote = Mock()
         remote.run.return_value.stdout = (
@@ -757,26 +859,53 @@ class FleetCtlTest(unittest.TestCase):
             "UNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
             "UNCONN 0 0 0.0.0.0:8001 0.0.0.0:*\n"
             "UNCONN 0 0 0.0.0.0:8002 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:9000 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:9001 0.0.0.0:*\n"
         )
         fleetctl.check_sitl_profile_listeners(config, configurations, remote)
         remote.run.assert_called_once_with(config.simulator, "ss -uln")
 
-        remote.run.return_value.stdout = "UNCONN 0 0 0.0.0.0:8001 0.0.0.0:*\nUNCONN 0 0 0.0.0.0:8002 0.0.0.0:*\n"
+        remote.run.return_value.stdout = (
+            "UNCONN 0 0 0.0.0.0:8001 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:8002 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:9000 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:9001 0.0.0.0:*\n"
+        )
         with self.assertRaisesRegex(fleetctl.FleetError, "未监听预置飞控 UDP 端口"):
             fleetctl.check_sitl_profile_listeners(config, configurations, remote)
 
-        remote.run.return_value.stdout = "UNCONN 0 0 0.0.0.0:14280 0.0.0.0:*\nUNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
+        remote.run.return_value.stdout = (
+            "UNCONN 0 0 0.0.0.0:14280 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:9000 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:9001 0.0.0.0:*\n"
+        )
         with self.assertRaisesRegex(fleetctl.FleetError, "未监听预置吊舱 UDP 端口"):
             fleetctl.check_sitl_profile_listeners(config, configurations, remote)
 
-    def test_sitl_listener_check_skips_serial_and_empty_or_non_udp_pod(self):
+        remote.run.return_value.stdout = (
+            "UNCONN 0 0 0.0.0.0:14280 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:8001 0.0.0.0:*\n"
+            "UNCONN 0 0 0.0.0.0:8002 0.0.0.0:*\n"
+        )
+        with self.assertRaisesRegex(fleetctl.FleetError, "未监听预置导引头状态转发 UDP 端口"):
+            fleetctl.check_sitl_profile_listeners(config, configurations, remote)
+
+    def test_sitl_listener_check_skips_serial_and_disabled_status_forward_destination(self):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
         remote = Mock()
-        for index, pod_control_url in enumerate(("", "serial:///dev/ttyS0:230400")):
+        cases = (
+            ("", "true", "serial:///dev/ttyS7:230400"),
+            ("serial:///dev/ttyS0:230400", "false", "udp://192.168.1.56:9001"),
+        )
+        for index, (pod_control_url, forward_enabled, forward_url) in enumerate(cases):
             plane = config.planes[index]
             profile = (
                 f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = serial:///dev/test:230400\n"
                 f"pod_control_url = {pod_control_url}\n"
+                f"pod_status_forward_enabled = {forward_enabled}\n"
+                f"pod_status_forward_url = {forward_url}\n"
             )
             configuration = self.configuration(plane, profile=profile)
             fleetctl.check_sitl_profile_listeners(config, (configuration,), remote)
@@ -786,26 +915,40 @@ class FleetCtlTest(unittest.TestCase):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
         remote = Mock()
 
-        def configuration(plane, flight_port, pod_port):
+        def configuration(plane, flight_port, pod_port, forward_port):
             profile = (
                 f"[{plane.plane_id}]\nboard_ip = {plane.host}\n"
                 f"fc_url = udpout://192.168.1.56:{flight_port}\n"
                 f"pod_control_url = udp://192.168.1.56:{pod_port}\n"
+                "pod_status_forward_enabled = true\n"
+                f"pod_status_forward_url = udp://192.168.1.56:{forward_port}\n"
             )
             return self.configuration(plane, profile=profile)
 
-        first = configuration(config.planes[0], 14280, 8001)
-        duplicate_flight = configuration(config.planes[1], 14280, 8002)
+        first = configuration(config.planes[0], 14280, 8001, 9000)
+        duplicate_flight = configuration(config.planes[1], 14280, 8002, 9001)
         with self.assertRaisesRegex(fleetctl.FleetError, "端口重复"):
             fleetctl.check_sitl_profile_listeners(config, (first, duplicate_flight), remote)
 
-        duplicate_pod = configuration(config.planes[1], 14281, 8001)
+        duplicate_pod = configuration(config.planes[1], 14281, 8001, 9001)
         with self.assertRaisesRegex(fleetctl.FleetError, "吊舱 UDP 端口重复"):
             fleetctl.check_sitl_profile_listeners(config, (first, duplicate_pod), remote)
 
-        conflicting = configuration(config.planes[1], 14281, 14280)
+        conflicting = configuration(config.planes[1], 14281, 14280, 9001)
         with self.assertRaisesRegex(fleetctl.FleetError, "飞控与吊舱 UDP 端口冲突"):
             fleetctl.check_sitl_profile_listeners(config, (first, conflicting), remote)
+
+        duplicate_forward = configuration(config.planes[1], 14281, 8002, 9000)
+        with self.assertRaisesRegex(fleetctl.FleetError, "状态转发 UDP 端口重复"):
+            fleetctl.check_sitl_profile_listeners(config, (first, duplicate_forward), remote)
+
+        forward_flight_conflict = configuration(config.planes[1], 14281, 8002, 14280)
+        with self.assertRaisesRegex(fleetctl.FleetError, "飞控与导引头状态转发 UDP 端口冲突"):
+            fleetctl.check_sitl_profile_listeners(config, (first, forward_flight_conflict), remote)
+
+        forward_pod_conflict = configuration(config.planes[1], 14281, 8002, 8001)
+        with self.assertRaisesRegex(fleetctl.FleetError, "吊舱与导引头状态转发 UDP 端口冲突"):
+            fleetctl.check_sitl_profile_listeners(config, (first, forward_pod_conflict), remote)
         remote.run.assert_not_called()
 
     def test_auto_discovery_configuration_bypass_is_removed(self):

@@ -32,6 +32,40 @@ DEFAULT_CONFIG = ROOT / "tests" / "fleet.ini"
 PLANE_CONFIG = "config/plane.ini"
 PROFILE_DIR = "config/profiles"
 SITL_REMOTE_PORT_RANGES = ((14030, 14039), (14280, 14289), (14580, 14589))
+SERIAL_BAUD_RATES = frozenset(
+    (
+        50,
+        75,
+        110,
+        134,
+        150,
+        200,
+        300,
+        600,
+        1200,
+        1800,
+        2400,
+        4800,
+        9600,
+        19200,
+        38400,
+        57600,
+        115200,
+        230400,
+        460800,
+        500000,
+        576000,
+        921600,
+        1000000,
+        1152000,
+        1500000,
+        2000000,
+        2500000,
+        3000000,
+        3500000,
+        4000000,
+    )
+)
 PEER_LINK_RE = re.compile(r"他机(上线|下线):\s*([^\s]+)")
 GCS_TARGET_HISTORY_RE = re.compile(
     r"GCS 目标更新(?:汇总)?: trackId=([^\s]+) timestamp_ms=\d+ history_size=(\d+)(?=\s|$)"
@@ -616,6 +650,31 @@ def sitl_remote_port(uri: str) -> int | None:
     return None
 
 
+def pod_status_forward_endpoint(url: str) -> tuple[str, str, int]:
+    scheme, separator, address = url.partition("://")
+    host_or_device, number_separator, number_text = address.rpartition(":")
+    if not separator or not number_separator or re.search(r"\s", url) or not re.fullmatch(r"[0-9]+", number_text):
+        raise ValueError("格式无效")
+    digits = number_text.lstrip("0")
+    number = int(digits) if 0 < len(digits) <= 10 else 0
+    if scheme == "udp":
+        try:
+            host = ipaddress.IPv4Address(host_or_device)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError("UDP 目标不是 IPv4 地址") from exc
+        if host.packed[0] in (0, 127) or host.packed[0] >= 224 or not 0 < number <= 65535:
+            raise ValueError("UDP 目标不是有效单播地址或端口")
+        return scheme, str(host), number
+    if (
+        scheme == "serial"
+        and host_or_device.startswith("/")
+        and not any(character in host_or_device for character in "\\?#@")
+        and number in SERIAL_BAUD_RATES
+    ):
+        return scheme, host_or_device, number
+    raise ValueError("仅支持 UDP 或串口目标")
+
+
 def validate_flight_ports(flight_ports: Sequence[int]) -> tuple[int, ...]:
     ports = tuple(flight_ports)
     if not ports or len(ports) != len(set(ports)) or any(port <= 0 or port > 65535 for port in ports):
@@ -717,6 +776,13 @@ def configure_plane(base: PlaneConfiguration, plane: Plane, simulator_host: str 
         port = sitl_remote_port(url)
         if port is not None:
             profile_text = set_ini_value(profile_text, plane.plane_id, "fc_url", f"udpout://{simulator_host}:{port}")
+    if simulator_host and base.get("camera", "pod_status_forward_enabled") == "true":
+        forward_url = base.get("camera", "pod_status_forward_url")
+        scheme, _, number = pod_status_forward_endpoint(forward_url)
+        if scheme == "udp":
+            profile_text = set_ini_value(
+                profile_text, plane.plane_id, "pod_status_forward_url", f"udp://{simulator_host}:{number}"
+            )
     addresses = {base.get("system", "board_ip")}
     pod_local_ip = base.get("camera", "pod_local_ip")
     if pod_local_ip:
@@ -752,25 +818,53 @@ def configured_sitl_pod_ports(configurations: Sequence[PlaneConfiguration]) -> l
     return ports
 
 
+def configured_sitl_pod_status_forward_ports(configurations: Sequence[PlaneConfiguration]) -> list[int]:
+    ports = []
+    for configuration in configurations:
+        if configuration.get("camera", "pod_status_forward_enabled") != "true":
+            continue
+        url = configuration.get("camera", "pod_status_forward_url")
+        try:
+            scheme, _, number = pod_status_forward_endpoint(url)
+        except ValueError as exc:
+            raise FleetError(f"导引头状态转发目标无效: {url}") from exc
+        if scheme == "udp":
+            ports.append(number)
+    duplicates = sorted(port for port, count in Counter(ports).items() if count > 1)
+    if duplicates:
+        raise FleetError(f"所选飞机预置的 SITL 导引头状态转发 UDP 端口重复: {duplicates}")
+    return ports
+
+
 def check_sitl_profile_listeners(
     config: FleetConfig, configurations: Sequence[PlaneConfiguration], remote: RemoteExecutor
 ) -> None:
     flight_ports = configured_sitl_ports(configurations)
     pod_ports = configured_sitl_pod_ports(configurations)
+    forward_ports = configured_sitl_pod_status_forward_ports(configurations)
     conflicts = sorted(set(flight_ports) & set(pod_ports))
     if conflicts:
         raise FleetError(f"所选飞机预置的 SITL 飞控与吊舱 UDP 端口冲突: {conflicts}")
-    if not flight_ports and not pod_ports:
+    conflicts = sorted(set(flight_ports) & set(forward_ports))
+    if conflicts:
+        raise FleetError(f"所选飞机预置的 SITL 飞控与导引头状态转发 UDP 端口冲突: {conflicts}")
+    conflicts = sorted(set(pod_ports) & set(forward_ports))
+    if conflicts:
+        raise FleetError(f"所选飞机预置的 SITL 吊舱与导引头状态转发 UDP 端口冲突: {conflicts}")
+    if not flight_ports and not pod_ports and not forward_ports:
         return
     sockets = remote.run(config.simulator, "ss -uln").stdout
     listening = {int(port) for port in re.findall(r":(\d+)\s", sockets)}
     missing_flight = sorted(set(flight_ports) - listening)
     missing_pod = sorted(set(pod_ports) - listening)
+    missing_forward = sorted(set(forward_ports) - listening)
     problems = []
     if missing_flight:
         problems.append(f"未监听预置飞控 UDP 端口: {missing_flight}")
     if missing_pod:
         problems.append(f"未监听预置吊舱 UDP 端口: {missing_pod}")
+    if missing_forward:
+        problems.append(f"未监听预置导引头状态转发 UDP 端口: {missing_forward}")
     if problems:
         raise FleetError(f"SITL 主机 {config.simulator.host} " + "；".join(problems))
 
@@ -824,6 +918,22 @@ def deployment_settings(path: str, text: str, local_addresses: set[str]) -> list
             pod_local_ip = None
         if pod_local_ip is not None:
             pod_local_ip_counts[pod_local_ip] += 1
+        if "pod_status_forward_enabled" not in entry:
+            pod_status_forward_enabled = "false"
+        else:
+            pod_status_forward_enabled = entry.get("pod_status_forward_enabled", "")
+            if pod_status_forward_enabled not in {"true", "false"}:
+                raise FleetError(
+                    f"部署预置 {path} 的 [{plane_id}] pod_status_forward_enabled 须为 true 或 false"
+                )
+        pod_status_forward_url = entry.get("pod_status_forward_url", "")
+        if pod_status_forward_enabled == "true":
+            try:
+                pod_status_forward_endpoint(pod_status_forward_url)
+            except ValueError as exc:
+                raise FleetError(
+                    f"部署预置 {path} 的 [{plane_id}] 缺少有效 pod_status_forward_url"
+                ) from exc
         fc_url = entry.get("fc_url", "")
         scheme, _, address = fc_url.partition("://")
         host_or_device, separator, port_or_baud = address.rpartition(":")
@@ -860,6 +970,8 @@ def deployment_settings(path: str, text: str, local_addresses: set[str]) -> list
             ("system", "board_ip", str(board_ip)),
             *flight_settings,
             *(("camera", key, entry.get(key, "")) for key in ("pod_model", "pod_video_url", "pod_control_url")),
+            ("camera", "pod_status_forward_enabled", pod_status_forward_enabled),
+            ("camera", "pod_status_forward_url", pod_status_forward_url),
         ]
     connect_endpoints = []
     if groundstation_ip:

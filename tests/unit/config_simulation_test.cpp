@@ -56,6 +56,7 @@ int main() {
     };
     const plane::core::AppConfig defaults;
     if (!defaults.plane_id.empty() || !defaults.board_ip.empty() || !defaults.pod_local_ip.empty() ||
+        defaults.pod_status_forward_enabled || !defaults.pod_status_forward_url.empty() ||
         !defaults.fc_link_type.empty() ||
         !defaults.fc_udp_url.empty() || !defaults.fc_serial_device.empty() || defaults.fc_serial_baud != 0 ||
         defaults.log_flush_interval_ms != 1000 || defaults.pod_state_report_hz != 0 ||
@@ -174,11 +175,15 @@ int main() {
         "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14280\n"
         "pod_local_ip = 192.168.1.200\n"
         "pod_model = jielian_a2416a\npod_video_url = rtsp://192.168.1.56:8554/jielian_a2416a\n"
-        "pod_control_url = udp://192.168.1.56:8001\n";
+        "pod_control_url = udp://192.168.1.56:8001\n"
+        "pod_status_forward_enabled = true\npod_status_forward_url = udp://192.168.1.56:9000\n";
     const std::string uav2 =
         "[uav2]\nboard_ip = 192.168.1.9\nfc_url = udpin://:14281\n"
-        "pod_video_url = rtsp://192.168.1.56:8555/jielian_a2416a\n";
-    const std::string uav3 = "[uav3]\nboard_ip = 192.168.1.102\nfc_url = serial:///dev/ttyS0:57600\n";
+        "pod_video_url = rtsp://192.168.1.56:8555/jielian_a2416a\n"
+        "pod_status_forward_enabled = false\npod_status_forward_url =\n";
+    const std::string uav3 =
+        "[uav3]\nboard_ip = 192.168.1.102\nfc_url = serial:///dev/ttyS0:57600\n"
+        "pod_status_forward_enabled = true\npod_status_forward_url = serial:///dev/ttyS1:230400\n";
     if (!write_profile("[groundstation]\nip = 192.168.1.41\n" + uav1 + uav3 + uav2)) return 8;
     if (!plane::core::load_config(path, config, &first) || config.plane_id != "uav1" ||
         config.board_ip != "192.168.1.100" || config.pod_local_ip != "192.168.1.200" ||
@@ -187,6 +192,8 @@ int main() {
         !config.fc_serial_device.empty() || config.fc_serial_baud != 0 ||
         config.pod_model != "jielian_a2416a" || config.pod_video_url != "rtsp://192.168.1.56:8554/jielian_a2416a" ||
         config.pod_control_url != "udp://192.168.1.56:8001" || config.pod_state_report_hz != 8 ||
+        !config.pod_status_forward_enabled ||
+        config.pod_status_forward_url != "udp://192.168.1.56:9000" ||
         config.midcourse_target_history_size != 20 || config.midcourse_target_timeout_ms != 5000 ||
         config.log_flush_interval_ms != 1000 ||
         config.zenoh_listen != "tcp/192.168.1.100:7447" ||
@@ -197,7 +204,8 @@ int main() {
         "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14280\n"
         "pod_local_ip = invalid\npod_model = jielian_a2416a\npod_control_url = udp://192.168.1.56:8001\n";
     if (!write_profile(invalid_pod_local_ip) || !plane::core::load_config(path, config, &first) ||
-        config.pod_local_ip != "invalid") {
+        config.pod_local_ip != "invalid" || config.pod_status_forward_enabled ||
+        !config.pod_status_forward_url.empty()) {
         return 47;
     }
     const std::vector<std::string> second{"192.168.1.9"};
@@ -206,6 +214,7 @@ int main() {
         config.fc_udp_url != "udpin://:14281" || !config.is_sim ||
         config.pod_video_url != "rtsp://192.168.1.56:8555/jielian_a2416a" || !config.pod_local_ip.empty() ||
         !config.pod_model.empty() || !config.pod_control_url.empty() ||
+        config.pod_status_forward_enabled || !config.pod_status_forward_url.empty() ||
         config.zenoh_listen != "tcp/192.168.1.9:7447" ||
         config.zenoh_connect != "tcp/192.168.1.100:7447,tcp/192.168.1.102:7447") {
         return 10;
@@ -215,7 +224,8 @@ int main() {
         !plane::core::load_config(path, config, &third) || config.plane_id != "uav3" ||
         config.fc_link_type != "serial" || config.fc_serial_device != "/dev/ttyS0" ||
         config.fc_serial_baud != 57600 || !config.fc_udp_url.empty() || config.is_sim ||
-        !config.pod_video_url.empty() ||
+        !config.pod_video_url.empty() || !config.pod_status_forward_enabled ||
+        config.pod_status_forward_url != "serial:///dev/ttyS1:230400" ||
         config.zenoh_listen != "tcp/192.168.1.102:7447" ||
         config.zenoh_connect != "tcp/192.168.1.200:7447,tcp/192.168.1.9:7447,tcp/192.168.1.100:7447") {
         return 11;
@@ -241,8 +251,34 @@ int main() {
         uav1 + uav2 + "[groundstation]\nip = 192.168.1.9\n",
     };
     for (const auto& invalid : invalid_profiles) {
-        if (!write_profile(invalid) || plane::core::load_config(path, config, &first) || config.plane_id != "uav3") {
+        if (!write_profile(invalid) || plane::core::load_config(path, config, &first) || config.plane_id != "uav3" ||
+            !config.pod_status_forward_enabled ||
+            config.pod_status_forward_url != "serial:///dev/ttyS1:230400") {
             return 13;
+        }
+    }
+    const std::string forward_base =
+        "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14280\n";
+    const std::string invalid_forward_options[] = {
+        "pod_status_forward_enabled = true\n",
+        "pod_status_forward_enabled = 1\npod_status_forward_url = udp://192.168.1.56:9000\n",
+        "pod_status_forward_enabled = True\npod_status_forward_url = udp://192.168.1.56:9000\n",
+        "pod_status_forward_enabled = on\npod_status_forward_url = udp://192.168.1.56:9000\n",
+        "pod_status_forward_enabled =\npod_status_forward_url = udp://192.168.1.56:9000\n",
+        "pod_status_forward_enabled = true\npod_status_forward_url = udp://192.168.1.56:0\n",
+        "pod_status_forward_enabled = true\npod_status_forward_url = udp://192.168.1.56:65536\n",
+        "pod_status_forward_enabled = true\npod_status_forward_url = udp://localhost:9000\n",
+        "pod_status_forward_enabled = true\npod_status_forward_url = udp://224.0.0.1:9000\n",
+        "pod_status_forward_enabled = true\npod_status_forward_url = udp://127.0.0.1:9000\n",
+        "pod_status_forward_enabled = true\npod_status_forward_url = serial://dev/ttyS1:230400\n",
+        "pod_status_forward_enabled = true\npod_status_forward_url = serial:///dev/ttyS1:12345\n",
+        "pod_status_forward_enabled = true\npod_status_forward_url = tcp://192.168.1.56:9000\n",
+    };
+    for (const auto& invalid : invalid_forward_options) {
+        if (!write_profile(forward_base + invalid) || plane::core::load_config(path, config, &first) ||
+            config.plane_id != "uav3" || !config.pod_status_forward_enabled ||
+            config.pod_status_forward_url != "serial:///dev/ttyS1:230400") {
+            return 48;
         }
     }
     if (!write_profile(uav1 + "[groundstation]\nip =\n" + uav3) ||

@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "camera/pod_driver.h"
+#include "camera/pod_frame_forwarder.h"
 #include "core/time_utils.h"
 
 namespace plane::camera {
@@ -43,9 +44,19 @@ bool CameraControlModule::init() {
     }
     std::string error;
     if (!driver_) {
+        std::unique_ptr<PodFrameForwarder> forwarder;
+        if (config_.pod_status_forward_enabled) {
+            std::string forward_error;
+            forwarder = make_pod_frame_forwarder(config_.pod_status_forward_url, forward_error);
+            if (!forwarder) {
+                SPDLOG_WARN("导引头状态报文转发配置无法使用: pod_status_forward_url={}，{}",
+                            config_.pod_status_forward_url,
+                            forward_error.empty() ? std::string("初始化失败") : forward_error);
+            }
+        }
         auto transport = make_pod_transport(config_.pod_control_url, config_.pod_local_ip, error);
         if (transport) {
-            driver_ = make_pod_driver(config_.pod_model, std::move(transport), error);
+            driver_ = make_pod_driver(config_.pod_model, std::move(transport), error, std::move(forwarder));
         }
     }
     state_.emplace();

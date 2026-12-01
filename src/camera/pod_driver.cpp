@@ -1,5 +1,7 @@
 #include "camera/pod_driver.h"
 
+#include "camera/pod_frame_forwarder.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -138,10 +140,19 @@ struct SessionKeepalive {
 
 class FramePodDriver : public PodDriver {
    public:
-    FramePodDriver(std::unique_ptr<PodTransport> transport, SessionKeepalive keepalive)
-        : transport_(std::move(transport)), keepalive_(std::move(keepalive)) {}
+    FramePodDriver(std::unique_ptr<PodTransport> transport, SessionKeepalive keepalive,
+                   std::unique_ptr<PodFrameForwarder> forwarder)
+        : transport_(std::move(transport)), keepalive_(std::move(keepalive)), forwarder_(std::move(forwarder)) {}
 
-    bool start(std::string& error) override { return transport_->start(error); }
+    bool start(std::string& error) override {
+        if (!transport_->start(error)) {
+            return false;
+        }
+        if (forwarder_) {
+            forwarder_->start();
+        }
+        return true;
+    }
 
     std::optional<PodTelemetry> tick(Clock::time_point now) override {
         if (last_sample_ && !fresh(now)) {
@@ -159,6 +170,9 @@ class FramePodDriver : public PodDriver {
         PodFrame frame;
         for (int count = 0; count < kMaxFramesPerTick && transport_->receive(frame); ++count) {
             if (auto sample = decode(frame)) {
+                if (forwarder_) {
+                    forwarder_->submit(frame);
+                }
                 last_sample_ = now;
                 latest = std::move(sample);
             }
@@ -168,6 +182,9 @@ class FramePodDriver : public PodDriver {
     }
 
     void stop() override {
+        if (forwarder_) {
+            forwarder_->stop();
+        }
         transport_->stop();
         next_keepalive_ = Clock::time_point::min();
         last_sample_.reset();
@@ -186,6 +203,7 @@ class FramePodDriver : public PodDriver {
 
     std::unique_ptr<PodTransport> transport_;
     SessionKeepalive keepalive_;
+    std::unique_ptr<PodFrameForwarder> forwarder_;
     Clock::time_point next_keepalive_ = Clock::time_point::min();
     std::optional<Clock::time_point> last_sample_;
 };
@@ -199,8 +217,9 @@ struct MotionLimits {
 
 class MovingPodDriver : public FramePodDriver {
    public:
-    MovingPodDriver(std::unique_ptr<PodTransport> transport, SessionKeepalive keepalive, MotionLimits limits)
-        : FramePodDriver(std::move(transport), std::move(keepalive)), limits_(limits) {}
+    MovingPodDriver(std::unique_ptr<PodTransport> transport, SessionKeepalive keepalive, MotionLimits limits,
+                    std::unique_ptr<PodFrameForwarder> forwarder)
+        : FramePodDriver(std::move(transport), std::move(keepalive), std::move(forwarder)), limits_(limits) {}
 
     bool can_move() const override { return true; }
 
@@ -267,8 +286,10 @@ class MovingPodDriver : public FramePodDriver {
 
 class AishengAsd2Driver final : public MovingPodDriver {
    public:
-    AishengAsd2Driver(std::unique_ptr<PodTransport> transport, SessionKeepalive keepalive)
-        : MovingPodDriver(std::move(transport), std::move(keepalive), {60.0, -80.0, 30.0, 60.0}) {}
+    AishengAsd2Driver(std::unique_ptr<PodTransport> transport, SessionKeepalive keepalive,
+                      std::unique_ptr<PodFrameForwarder> forwarder)
+        : MovingPodDriver(std::move(transport), std::move(keepalive), {60.0, -80.0, 30.0, 60.0},
+                          std::move(forwarder)) {}
 
    private:
     enum class ServoState { Unknown, Locked, Ready };
@@ -407,8 +428,10 @@ class JielianA2416aDriver final : public FramePodDriver {
 
 class ZhongkeD80Driver final : public MovingPodDriver {
    public:
-    ZhongkeD80Driver(std::unique_ptr<PodTransport> transport, SessionKeepalive keepalive)
-        : MovingPodDriver(std::move(transport), std::move(keepalive), {90.0, -90.0, 30.0, 20.0}) {}
+    ZhongkeD80Driver(std::unique_ptr<PodTransport> transport, SessionKeepalive keepalive,
+                     std::unique_ptr<PodFrameForwarder> forwarder)
+        : MovingPodDriver(std::move(transport), std::move(keepalive), {90.0, -90.0, 30.0, 20.0},
+                          std::move(forwarder)) {}
 
    private:
     std::optional<PodTelemetry> decode(const PodFrame& frame) override {
@@ -451,20 +474,25 @@ class ZhongkeD80Driver final : public MovingPodDriver {
 }  // namespace
 
 std::unique_ptr<PodDriver> make_pod_driver(std::string_view model, std::unique_ptr<PodTransport> transport,
-                                          std::string& error) {
+                                          std::string& error, std::unique_ptr<PodFrameForwarder> forwarder) {
     if (!transport) {
         error = "吊舱驱动缺少有效传输";
         return nullptr;
     }
     if (model == "aisheng_asd2") {
-        return std::make_unique<AishengAsd2Driver>(std::move(transport), SessionKeepalive{aisheng_frame::encode(0), 100ms});
+        return std::make_unique<AishengAsd2Driver>(std::move(transport),
+                                                  SessionKeepalive{aisheng_frame::encode(0), 100ms},
+                                                  std::move(forwarder));
     }
     if (model == "jielian_a2416a") {
         return std::make_unique<JielianA2416aDriver>(std::move(transport),
-                                                   SessionKeepalive{aisheng_frame::encode(0), 100ms});
+                                                     SessionKeepalive{aisheng_frame::encode(0), 100ms},
+                                                     std::move(forwarder));
     }
     if (model == "zhongke_d80") {
-        return std::make_unique<ZhongkeD80Driver>(std::move(transport), SessionKeepalive{zhongke_frame::encode(0), 200ms});
+        return std::make_unique<ZhongkeD80Driver>(std::move(transport),
+                                                 SessionKeepalive{zhongke_frame::encode(0), 200ms},
+                                                 std::move(forwarder));
     }
     error = "未接入的 pod_model：" + std::string(model);
     return nullptr;

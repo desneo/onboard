@@ -12,6 +12,8 @@
 
 namespace plane::camera {
 
+class PodFrameForwarder;
+
 struct PodTelemetry {
     std::map<std::string, plane::model::PodStateField> fields;
 };
@@ -32,6 +34,7 @@ class PodDriver {
 };
 
 std::unique_ptr<PodDriver> make_pod_driver(std::string_view model, std::unique_ptr<PodTransport> transport,
-                                          std::string& error);
+                                          std::string& error,
+                                          std::unique_ptr<PodFrameForwarder> forwarder = nullptr);
 
 }  // namespace plane::camera

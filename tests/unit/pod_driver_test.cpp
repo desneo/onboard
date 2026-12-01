@@ -1,4 +1,5 @@
 #include "camera/pod_driver.h"
+#include "camera/pod_frame_forwarder.h"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -25,6 +26,7 @@ using plane::camera::make_pod_driver;
 using plane::camera::make_pod_transport;
 using plane::camera::PodDriver;
 using plane::camera::PodFrame;
+using plane::camera::PodFrameForwarder;
 using plane::camera::PodTransport;
 using plane::model::PodCommand;
 using plane::model::PodCommandType;
@@ -58,17 +60,41 @@ class MemoryTransport final : public PodTransport {
     std::vector<PodFrame> outgoing;
 };
 
+class MemoryForwarder final : public PodFrameForwarder {
+   public:
+    void start() override { running = true; }
+    void submit(const PodFrame& frame) override {
+        if (running) {
+            frames.push_back(frame);
+        }
+    }
+    void stop() override {
+        running = false;
+        stopped = true;
+    }
+
+    bool running = false;
+    bool stopped = false;
+    std::vector<PodFrame> frames;
+};
+
 struct DriverFixture {
-    explicit DriverFixture(const char* model) {
+    explicit DriverFixture(const char* model, bool enable_forwarding = false) {
         auto memory = std::make_unique<MemoryTransport>();
         transport = memory.get();
-        driver = make_pod_driver(model, std::move(memory), error);
+        std::unique_ptr<MemoryForwarder> forwarding;
+        if (enable_forwarding) {
+            forwarding = std::make_unique<MemoryForwarder>();
+            forwarder = forwarding.get();
+        }
+        driver = make_pod_driver(model, std::move(memory), error, std::move(forwarding));
         require(driver && driver->start(error), "启动内存吊舱驱动失败");
     }
 
     Clock::time_point now{1000ms};
     std::string error;
     MemoryTransport* transport = nullptr;
+    MemoryForwarder* forwarder = nullptr;
     std::unique_ptr<PodDriver> driver;
 };
 
@@ -250,6 +276,31 @@ void test_jielian() {
             "捷联机械指令被转发");
 }
 
+void require_valid_frames_are_forwarded(const char* model, PodFrame first, PodFrame second) {
+    DriverFixture fixture(model, true);
+    auto invalid = first;
+    ++invalid.back();
+    fixture.transport->incoming.push_back(invalid);
+    fixture.transport->incoming.push_back(first);
+    fixture.transport->incoming.push_back(second);
+
+    require(fixture.driver->tick(fixture.now).has_value(), "同一轮有效状态帧未完成解码");
+    require(fixture.forwarder->frames == std::vector<PodFrame>({first, second}),
+            "未逐帧原样转发有效状态帧或错误转发了坏帧");
+    fixture.driver->stop();
+    require(fixture.forwarder->stopped, "驱动停止时未停止状态帧转发器");
+}
+
+void test_valid_frames_are_forwarded() {
+    require_valid_frames_are_forwarded("aisheng_asd2", aisheng_telemetry(true), aisheng_telemetry(false));
+    require_valid_frames_are_forwarded("jielian_a2416a", aisheng_telemetry(true), aisheng_telemetry(false));
+    auto zhongke_first = zhongke_telemetry();
+    auto zhongke_second = zhongke_first;
+    zhongke_second[4] = 30;
+    seal(zhongke_second, 0);
+    require_valid_frames_are_forwarded("zhongke_d80", std::move(zhongke_first), std::move(zhongke_second));
+}
+
 struct LocalIpv4 {
     in_addr address{};
     std::string text;
@@ -351,6 +402,7 @@ int main() {
     test_aisheng();
     test_zhongke();
     test_jielian();
+    test_valid_frames_are_forwarded();
     test_udp();
     return 0;
 }

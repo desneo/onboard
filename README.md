@@ -295,6 +295,10 @@ pod_model = aisheng_asd2
 pod_video_url = rtsp://192.168.1.56:8554/aisheng_seeker
 # 吊舱控制和遥测 UDP 远端地址
 pod_control_url = udp://192.168.1.56:8001
+# 是否转发收到且校验通过的导引头状态原始帧
+pod_status_forward_enabled = true
+# 状态原始帧转发目的端点，支持 UDP 或串口
+pod_status_forward_url = udp://192.168.1.56:9000
 ```
 
 启动时，程序用已启用的非回环网卡 IPv4 地址匹配 `board_ip`。预置须有唯一匹配，飞机 ID 和板卡 IP 在文件内也须唯一。配置无法读取、必填项无效或匹配失败时，程序退出并记录原因。
@@ -304,11 +308,22 @@ pod_control_url = udp://192.168.1.56:8001
 飞控、Zenoh 和其他业务模块启动。UDP socket 绑定 `pod_local_ip` 和系统分配的临时端口，
 `pod_control_url` 仍表示吊舱远端地址。
 
+`pod_status_forward_enabled` 缺省为 `false`。启用时 `pod_status_forward_url` 必填，
+支持 `udp://<IPv4>:<端口>` 和 `serial:///绝对设备路径:<波特率>`。机载只转发型号驱动
+校验通过的厂商原始状态帧：UDP 一帧对应一个数据报，串口按原字节连续写入且不加
+额外分隔符。输出不可用或拥塞时丢弃旧状态帧并周期重试，不影响吊舱控制、`PodState`
+和飞控链路。
+
 程序在本机 `board_ip` 的 TCP `7447` 端口监听，主动连接 `groundstation.ip` 和按 IPv4 数值升序排列的所有其他飞机。
 连接和监听端点由预置统一生成。`groundstation.ip` 可省略或留空，填写时须为单播 IPv4，且与所有板卡 IP 不同。
 同一机群的 `board_ip` 应是节点之间可达的地址。地面站使用现有的 `tcp/0.0.0.0:7447` 监听。
 
 随包预置文件按 `sitl_<pod_model>.ini` 命名，可选 `jielian_a2416a`、`two_axis`、`aisheng_asd2` 和 `zhongke_d80`。
+艾晟、捷联和中科 SITL 预置将 uav1～uav4 的有效原始状态帧分别转发到仿真主机
+`9000`～`9003` 端口；`real_test.ini` 和尚未接入 `PodDriver` 的 `sitl_two_axis.ini` 关闭转发。
+这些端口由 PX4 SITL 的型号桥接模块监听，桥接模块校验并解析厂商原始帧后发布相应
+uORB 遥测主题；艾晟和捷联的 104 字节帧发布为 `dyt_aisheng_telemetry`。联动验收既要确认
+转发前后 UDP 载荷逐字节一致，也要将 uORB 全部协议字段与同一原始帧的独立解码结果比较。
 仿真预置的地面站为 `192.168.1.41`，`real_test.ini` 的地面站为 `192.168.1.200`。
 部署客户机群时，将对应 INI 放入本次运行包的 `config/profiles/` 并修改包内主配置的 `profile`。
 飞机身份、飞控连接和吊舱配置仅从命中的预置节读取；主配置保留安全高度、频率、超时和算法等通用参数。
