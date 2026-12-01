@@ -61,6 +61,7 @@ struct AppConfig {
     int midcourse_target_history_size = 0;
     int midcourse_target_timeout_ms = 0;
     bool midcourse_use_px4_limits = false;
+    bool terminal_guidance_enter_on_handover = false;
     int terminal_guidance_status_validity_ms = 200;
     int terminal_guidance_start_timeout_ms = 200;
     int terminal_guidance_status_timeout_ms = 1000;

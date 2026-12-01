@@ -435,6 +435,7 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"midcourse.target_history_size", "midcourse_target_history_size"},
         {"midcourse.target_timeout_ms", "midcourse_target_timeout_ms"},
         {"midcourse.target_invalid_grace_s", "midcourse_target_invalid_grace_s"},
+        {"terminal_guidance.enter_on_handover", "terminal_guidance_enter_on_handover"},
         {"terminal_guidance.status_validity_ms", "terminal_guidance_status_validity_ms"},
         {"terminal_guidance.start_timeout_ms", "terminal_guidance_start_timeout_ms"},
         {"terminal_guidance.status_timeout_ms", "terminal_guidance_status_timeout_ms"},
@@ -576,6 +577,14 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             out.midcourse_target_timeout_ms = timeout_ms;
         } else if (key == "midcourse_target_invalid_grace_s") {
             load_midcourse_algorithm_option(raw_key, value, out);
+        } else if (key == "terminal_guidance_enter_on_handover") {
+            if (value == "true") {
+                out.terminal_guidance_enter_on_handover = true;
+            } else if (value == "false") {
+                out.terminal_guidance_enter_on_handover = false;
+            } else {
+                throw std::invalid_argument("terminal_guidance.enter_on_handover 必须为 true 或 false");
+            }
         } else if (key == "terminal_guidance_status_validity_ms") {
             out.terminal_guidance_status_validity_ms = parse_positive_int(value);
             if (out.terminal_guidance_status_validity_ms == 0) {
@@ -637,6 +646,7 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
     loaded.bt_update_rate_hz = 0;
     loaded.midcourse_target_history_size = 0;
     loaded.midcourse_target_timeout_ms = 0;
+    loaded.terminal_guidance_enter_on_handover = false;
     std::string profile;
     try {
         profile = read_main_config(path, loaded);

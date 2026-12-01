@@ -99,6 +99,7 @@ struct MidcourseController::Impl {
         plane::algorithm::MidcourseAlgorithm algorithm;
         std::optional<std::int64_t> last_update_log_ms;
         std::optional<std::int64_t> last_handover_wait_log_ms;
+        bool handover_disabled_logged = false;
     };
 
     Impl(plane::core::EventBus& event_bus_value, const plane::core::AppConfig& config_value,
@@ -513,12 +514,21 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         const bool terminal_ready = status_in_effect && status->ready &&
                                     status->state == plane::flight_control::TerminalGuidanceState::NotStarted;
         if (!terminal_ready) {
+            impl_->session->handover_disabled_logged = false;
             auto& last_log_ms = impl_->session->last_handover_wait_log_ms;
             if (!last_log_ms || now - *last_log_ms >= kUpdateLogIntervalMs) {
                 SPDLOG_INFO("中制导已允许交班，等待飞控末制导条件: 状态在有效期内={} ready={} state={}",
                             status_in_effect, status ? status->ready : false,
                             status ? std::string(magic_enum::enum_name(status->state)) : "<无状态>");
                 last_log_ms = now;
+            }
+            return TickResult::Running;
+        }
+        if (!impl_->config.terminal_guidance_enter_on_handover) {
+            if (!impl_->session->handover_disabled_logged) {
+                SPDLOG_INFO(
+                    "中末制导交班条件已满足，但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
+                impl_->session->handover_disabled_logged = true;
             }
             return TickResult::Running;
         }
@@ -531,6 +541,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         SPDLOG_INFO("末制导 Start 已首次下发");
         return TickResult::Handover;
     }
+    impl_->session->handover_disabled_logged = false;
     return TickResult::Running;
 }
 

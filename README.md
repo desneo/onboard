@@ -18,14 +18,15 @@
 
 ### 任务范围
 
-本版本完全移除本地视觉处理。`AntiUav` 任务依次执行中制导和末制导交班；任务持续运行，
-直到末制导成功、目标雷达信息超时、任务失败、收到 Task Stop、新控制内容、人工接管或进程退出。
+本版本完全移除本地视觉处理。`AntiUav` 任务执行中制导，并按配置决定满足交班条件后持续中制导或进入末制导；
+任务持续运行，直到末制导成功、目标雷达信息超时、任务失败、收到 Task Stop、新控制内容、人工接管或进程退出。
 进入 Midcourse 前先由 `WaitTarget` 检查本次任务的首帧雷达信息，随包超时值为 5000 ms；
 任务启动后完全没有有效更新时停留在该门控并失败，不创建中制导会话。任务前缓存不参与本次算法初始化。
 从反无任务启动起累计 `midcourse.target_history_size` 指定数量的目标航迹有效数据，Arm／Takeoff 期间收到的数据有效；
 进入 Midcourse 时数据已收齐且最新帧未超时，就立即初始化并启动 Offboard；
 首帧和任意后续有效帧之间超过阈值时停止 Offboard 并上报 `Failed`。中制导输出
 `handover_ready=true`，且飞控末制导状态属于当前连接、仍在有效期内并为 `ready=true/state=NotStarted` 时，
+构成完整交班条件。随包 `terminal_guidance.enter_on_handover=false`，机载记录提示并继续中制导；设为 `true` 时，
 机载在同一个行为树 tick 停止中制导设定值重发、下发 `Start`，随后由 `TerminalGuidance` 节点跟踪打击状态。
 
 ### 单机飞行控制
@@ -60,7 +61,7 @@
 - 调度器按控制优先级仲裁单个 Task 或 Command，执行引擎通过 BehaviorTree 执行。
 - 中制导控制器使用 common 公共类型直接调用 `libmidcourse_alg.so` 中的聚合门面 `MidcourseAlgorithm`。
 - 默认中制导策略为 `TwoAxisGimbal`，使用 D75 的安装角、机械限位和角速度能力参与交班候选规划；
-  当前只消费飞行控制输出，不读取吊舱状态、不生成吊舱指令；`handover_ready` 与飞控末制导准备状态共同触发交班。
+  当前只消费飞行控制输出，不读取吊舱状态、不生成吊舱指令；`handover_ready` 与飞控末制导准备状态共同构成完整交班条件。
 - 中制导规划限值默认来自 `[midcourse_algorithm]`；设置 `use_px4_limits = true` 后，会话使用飞控在连接阶段读取的四项 PX4 缓存值。
 - 配套 `gcs_sim` 监听 UDP 7790，将雷达 confirmed 航迹与 Zenoh 友机状态匹配，过滤友机后发布靶机。
 - 中制导默认下发 NED 速度、加速度前馈和航向，也支持 Attitude Offboard 的姿态与推力设定值。
@@ -225,7 +226,9 @@ tail -f logs/plane.log
 成功向 `sendToStation` 发布的 `PodState` 以 `[debug]` 记录完整 `payload`，包含 `fields`
 的实际键值；日志频率与 `camera.pod_state_report_hz` 一致，默认 `info` 级别不输出。
 机载控制闭环不调用 `getTelemetry()`、`updateGimbal()` 或 `notifyHandoverConfirmed()`；
-`handover_ready` 不直接切换飞控模式或控制吊舱，只有同时取得当前连接内有效的飞控末制导准备状态时才触发交班。
+`handover_ready` 不直接切换飞控模式或控制吊舱；只有同时取得当前连接内有效的飞控末制导准备状态时才构成完整交班条件。
+`terminal_guidance.enter_on_handover=false` 时，条件每次由不满足变为满足均记录一次提示，中制导继续逐 tick
+调用算法和下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；设为 `true` 时才执行交班。
 末制导只在连接／订阅建立、`ready/state` 变化、交班、首次 `Start`、进入 `Striking/Succeeded/Failed`、
 启动或状态超时及 `Stop/NotStarted` 清理时记录关键日志；普通停止记录 Hold，人工接管保留飞控实际模式。
 周期状态和命令重试不逐帧记录，非法报文日志限频。
@@ -385,6 +388,7 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `midcourse.target_history_size` | 每航迹目标历史缓存帧数，同时为 Midcourse 初始化所需的本次任务有效帧数。必填，范围 5～30，随包配置为 20 |
 | `midcourse.init_timeout_ms` | 进入 Midcourse 后等待本次任务累计满 `target_history_size` 帧严格递增雷达数据的最长时间，默认 30000 ms |
 | `midcourse.target_timeout_ms` | 当前目标连续无有效更新的超时，整个 Midcourse 阶段适用。必填正整数，随包配置为 5000 ms |
+| `terminal_guidance.enter_on_handover` | 完整交班条件满足后是否进入末制导。随包及缺省值为 `false`，继续中制导；设为 `true` 时执行交班。非热加载，修改后需重启 |
 | `terminal_guidance.status_validity_ms` | 交班前飞控末制导状态允许的最大接收间隔，默认 200 ms |
 | `terminal_guidance.start_timeout_ms` | 首次下发 `Start` 后等待 `Striking` 的最长时间，默认 200 ms |
 | `terminal_guidance.status_timeout_ms` | `Striking` 期间允许的最大状态接收间隔，默认 1000 ms |
@@ -498,8 +502,9 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 SITL 和用户雷达链路，只接收用户实际下发的任务及目标更新，
 不自动发送 Task、Command 或 Task Stop。出现“环境已就绪，可以开始下发反无任务。”后，
 用户保持当前目标雷达更新并下发任务；按实际 `taskId` 和目标航迹检查 Offboard 持续控制与 1 Hz 日志，
-其中 `handover_ready` 与飞控上报的 `ready=true/state=NotStarted` 共同触发末制导接管；工具须同步采集
-交班、`Start`、`Striking` 及清理日志。
+其中 `handover_ready` 与飞控上报的 `ready=true/state=NotStarted` 共同构成完整交班条件。
+随包 `terminal_guidance.enter_on_handover=false` 时，工具核对交班被配置阻止的提示和持续中制导；需要验证末制导接管时，
+须将该项设为 `true` 并重启，再采集交班、`Start`、`Striking` 及清理日志。
 正常阶段通过后再按提示暂停该目标更新，验证超时失败及清理上报。报告位于
 `logs/fleet/<run_id>/midcourse-report.json`。
 

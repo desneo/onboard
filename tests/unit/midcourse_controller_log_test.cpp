@@ -453,6 +453,32 @@ int main() {
 
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             true, plane::flight_control::TerminalGuidanceState::NotStarted, 1, std::chrono::steady_clock::now()};
+        const auto operations_before_disabled_handover = flight.operations.size();
+        const auto disabled_logs_before = sink->matching("terminal_guidance.enter_on_handover=false").size();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "enter_on_handover=false 时交班条件满足后应持续运行中制导: " + error);
+        require(flight.release_calls == 0 && flight.start_terminal_calls == 0,
+                "enter_on_handover=false 时不得释放中制导设定值发布权或下发 Start");
+        require(flight.operations.size() == operations_before_disabled_handover + 2 &&
+                    flight.operations[operations_before_disabled_handover] == "setpoint" &&
+                    flight.operations[operations_before_disabled_handover + 1] == "setpoint",
+                "enter_on_handover=false 时应持续下发中制导设定值");
+        require(sink->matching("terminal_guidance.enter_on_handover=false").size() == disabled_logs_before + 1,
+                "持续满足交班条件时禁止交班提示应只记录一次");
+
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1, std::chrono::steady_clock::now()};
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "交班条件退出时中制导应持续运行");
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            true, plane::flight_control::TerminalGuidanceState::NotStarted, 1, std::chrono::steady_clock::now()};
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "交班条件再次满足时中制导应持续运行");
+        require(sink->matching("terminal_guidance.enter_on_handover=false").size() == disabled_logs_before + 2,
+                "交班条件退出后再次满足时应重新记录禁止交班提示");
+
+        config.terminal_guidance_enter_on_handover = true;
         const auto operations_before_handover = flight.operations.size();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Handover,
                 "有效 ready+NotStarted 状态未触发交班: " + error);

@@ -177,12 +177,12 @@
 
 ## 5. 反无人机任务
 
-`AntiUav` 编排中制导与飞控末制导交班，不恢复本地视觉处理。末制导开始条件和控制算法由飞控负责，
-机载负责交班条件组合、命令下发和打击状态跟踪：
+`AntiUav` 编排中制导，并按配置决定满足交班条件后持续中制导或与飞控末制导交班，不恢复本地视觉处理。
+末制导开始条件和控制算法由飞控负责，机载负责交班条件组合、命令下发和打击状态跟踪：
 
 - 已在空中时先执行 `WaitTarget`，未在空中则按解锁状态执行 Arm／Takeoff 后执行 `WaitTarget`；
-  只有收到任务启动 revision 之后且未超时的有效首帧，才进入 Midcourse；Midcourse 完成交班后进入
-  `TerminalGuidance`；
+  只有收到任务启动 revision 之后且未超时的有效首帧，才进入 Midcourse；完整交班条件满足后是否进入
+  `TerminalGuidance` 由 `terminal_guidance.enter_on_handover` 决定；
 - 指定 `targetTrackId` 时锁定该航迹；未指定时只允许自动锁定唯一候选，多个候选必须失败；
 - `[midcourse].target_history_size` 配置每航迹目标历史缓存帧数，同时作为中制导初始化所需的本次任务有效帧数 N。
   必须填写 5～30 的整数。执行引擎在反无任务启动时记录目标版本，任务启动前缓存不参与中制导算法初始化；
@@ -228,9 +228,13 @@
 - 算法内部末端确认保持关闭，机载不调用 `notifyHandoverConfirmed()`。只有本 tick 中制导输出
   `handover_ready=true`，且飞控末制导状态属于当前连接、距最后接收不超过
   `terminal_guidance.status_validity_ms`（随包 200 ms）、
-  `ready=true/state=NotStarted` 时才允许交班；
-- 交班 tick 必须先下发本周期最后一帧中制导设定值，再停止机载设定值定时重发并发送 `Start`，但不主动退出
-  PX4 Offboard。任务随后进入 `TerminalGuidance`，不得让中制导和末制导持续并发写入控制设定值；
+  `ready=true/state=NotStarted` 时才构成完整交班条件；Midcourse 启动前无论交班配置为何，仍须确认当前有效状态为
+  `NotStarted`；
+- `terminal_guidance.enter_on_handover` 缺省及随包值为 `false`，且不热加载。完整交班条件满足后继续逐 tick
+  调用中制导算法并下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；条件每次由不满足变为
+  满足时记录一次明确的中文提示。设为 `true` 时执行交班：交班 tick 先下发本周期最后一帧中制导设定值，再停止
+  机载设定值定时重发并发送 `Start`，但不主动退出 PX4 Offboard；任务随后进入 `TerminalGuidance`，不得让中制导和
+  末制导持续并发写入控制设定值；
 - 飞控通过标准 MAVLink `TUNNEL` 周期上报 `ready/state`，应用负载只包含这两个字段；机载通过同一通道下发
   只包含 `desired_state` 的 `Start/Stop`。命令为幂等期望状态，不增加业务序号或独立 ACK；
 - 打击状态包括 `NotStarted`、`Striking`、`Succeeded` 和 `Failed`。机载每 50 ms 重发 `Start`，超过

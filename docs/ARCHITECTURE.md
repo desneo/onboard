@@ -61,7 +61,8 @@ Camera Control 管理吊舱生命周期和命令调度，按 `pod_model` 选择 
 直接链接 `libmidcourse_alg.so`，不通过 Plugin Management 或 Pluma 加载。构建及运行不依赖
 OpenCV、RGA、Pluma 或 RKNN。
 默认 `TwoAxisGimbal` 策略只使用 D75 静态能力做交班候选规划；Midcourse Controller 不依赖 Camera Control，
-不调用 `updateGimbal()` 或 `notifyHandoverConfirmed()`。算法输出的 `handover_ready` 与飞控末制导准备状态共同触发交班。
+不调用 `updateGimbal()` 或 `notifyHandoverConfirmed()`。算法输出的 `handover_ready` 与飞控末制导准备状态共同构成
+完整交班条件，是否进入末制导由 `terminal_guidance.enter_on_handover` 决定。
 通用 Plugin Management 模块保留在 `src/plugin`，当前为空实现，仅接入模块生命周期，供后续插件扩展。
 `AntiUav` 编排 Arm／Takeoff／WaitTarget／Midcourse／TerminalGuidance，不包含本地视觉或飞控内部末制导算法；
 独立飞行指令保持可用。
@@ -268,8 +269,10 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
   `payload_type=32768` 和 2 字节 `[ready,state]`，命令使用 `payload_type=32769`
   和 1 字节 `[desired_state]`。`state` 依次定义 `NotStarted/Striking/Succeeded/Failed`，`desired_state`
   定义 `Stop/Start`。状态缓存绑定飞控连接代次并记录本机单调接收时间，连接变化立即使旧状态失效。
-- 中末制导交班在一个 BT tick 内完成最后一帧中制导下发、停止 MAVSDK 设定值重发和首个 `Start`，保持 PX4
-  Offboard 供飞控末制导接管。`TerminalGuidance` 负责 50 ms 命令重试，按 `[terminal_guidance]` 配置判断状态有效期、
+- `terminal_guidance.enter_on_handover` 缺省及随包值为 `false`，且不热加载。完整交班条件满足后继续中制导，
+  不释放 MAVSDK 设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；条件每次由不满足变为满足时记录一次提示。
+  设为 `true` 时，中末制导交班在一个 BT tick 内完成最后一帧中制导下发、停止 MAVSDK 设定值重发和首个 `Start`，
+  保持 PX4 Offboard 供飞控末制导接管。`TerminalGuidance` 负责 50 ms 命令重试，按 `[terminal_guidance]` 配置判断状态有效期、
   启动确认、运行状态更新和停止清理超时，并映射 `Succeeded/Failed` 任务终态。所有退出路径先发 `Stop`，
   再清理机载设定值；普通停止进入 Hold，人工接管保留飞控实际模式。只有首次 `Stop` 后收到的
   `NotStarted` 才构成停止确认。Midcourse 初始化
@@ -385,7 +388,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 | GCS 目标历史 | 按 `midcourse.target_history_size` 为每个目标全局保留最近 N 条；Midcourse 初始化仅使用本次会话进入后重新收到的 N 条 |
 | 中制导集成 | 引用 `common_include/algorithm/midcourse_alg.h`，直连带 SONAME 的 `libmidcourse_alg.so`，不使用 Pluma |
 | 中制导输出 | 读取 `MidCourseOutput`，按指令类型使用 NED 速度和加速度前馈或 Attitude Offboard；飞控层转换单位及 MAVSDK 设定值格式，先发设定值再启动 Offboard |
-| 平台式规划边界 | `TwoAxisGimbal` 只消费 D75 静态能力并输出 `handover_ready`；不读取云台状态或下发云台指令，交班还须取得当前连接内有效的飞控准备状态 |
+| 平台式规划边界 | `TwoAxisGimbal` 只消费 D75 静态能力并输出 `handover_ready`；不读取云台状态或下发云台指令，完整交班条件还须取得当前连接内有效的飞控准备状态，是否进入末制导由配置决定 |
 | 末制导交互 | 标准 MAVLink `TUNNEL` 承载最小状态和命令；飞控算法通过专用 uORB 解耦，SITL 模拟模块使用相同契约 |
 | 雷达友机过滤 | 友机状态来自 Zenoh；只过滤门限内实际匹配航迹，友机未出现在雷达帧中不阻塞靶机 |
 

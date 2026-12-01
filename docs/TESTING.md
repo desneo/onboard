@@ -88,8 +88,9 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 该命令只预检运行包中的飞控 UDP 端口；当前 TwoAxisGimbal 不要求吊舱控制或状态转发端口监听。
 观测 GCS 不接管雷达 UDP 输入，不发布目标，也不发送 Task、Command 或 Task Stop。
 确认“环境已就绪，可以开始下发反无任务。”后，由用户保持目标雷达更新并下发任务，
-按实际 `taskId` 和目标航迹验证初始化、Offboard 持续控制、中末制导交班和打击状态，并采集至少 5 秒稳定的
-1 Hz 中制导日志及持续目标更新。正常阶段通过后提示用户暂停该目标更新，验证严格超过配置阈值后的失败日志、Offboard 停止、
+按实际 `taskId` 和目标航迹验证初始化、Offboard 持续控制及至少 5 秒稳定的 1 Hz 中制导日志与持续目标更新。
+`terminal_guidance.enter_on_handover=false` 时验证完整交班条件满足后仍持续中制导且未发送 `Start`；设为 `true` 时验证
+中末制导交班和打击状态。正常阶段通过后提示用户暂停该目标更新，验证严格超过配置阈值后的失败日志、Offboard 停止、
 会话清理和 `TaskState::Failed`；恢复目标数据后旧任务不得重启。报告及原始证据保存在
 `logs/fleet/<run_id>/`。部署就绪只表示具备发令条件，任务验收结果以实际执行证据为准。
 
@@ -240,8 +241,9 @@ cd build/plane
 状态帧转发配置测试覆盖缺省关闭、显式关闭、UDP 和串口目的地址、不同飞机节匹配，以及非法布尔值、
 启用时地址缺失、非法 IP／端口／设备／波特率。加载失败必须保留原有效配置，切换预置时不得残留旧转发地址。
 配置加载失败必须保留原有效配置，切换预置时不得残留另一种飞控连接的信息。
-末制导配置测试覆盖 `terminal_guidance.status_validity_ms`、`start_timeout_ms`、`status_timeout_ms` 和
-`stop_timeout_ms` 的默认值、自定义正整数，以及零、负数和非法输入；重新加载失败时保留原有效配置。
+末制导配置测试覆盖 `terminal_guidance.enter_on_handover` 的缺省 `false`、显式 `true/false` 和非法输入，以及
+`status_validity_ms`、`start_timeout_ms`、`status_timeout_ms` 和 `stop_timeout_ms` 的默认值、自定义正整数、
+零、负数和非法输入；重新加载失败时保留原有效配置。
 中制导配置测试覆盖 `seeker_type`、全部 `gimbal.*`、平台候选、预测时域与锚点平滑参数、
 重规划周期与冻结时长、固定关闭的内部末端确认、`handover_ready` 去抖与滞回参数、
 `recovery_vz_deadband_m_s`、`recovery_altitude_tolerance_m` 的默认值与自定义值、
@@ -262,7 +264,8 @@ SITL 使用包内预置端口及清单主机并检查实际监听，串口连接
 INI／PX4 限值来源、两种输出模式、会话重置和错误路径，以及目标更新超时的初始化、运行和边界场景；
 独立日志测试使用可控单调时间、日志捕获与算法门面测试替身，验证 1 Hz 成对日志的 500／1000 ms 边界、
 首次调用、失败立即输出、会话重启和逐 tick 调用数量；真实算法库回归用于验证集成行为。
-末制导单元测试使用可控飞控状态和单调时间，验证当前连接代次、200 ms 状态有效期、同 tick 交班、
+末制导单元测试使用可控飞控状态和单调时间，验证当前连接代次、200 ms 状态有效期、禁止交班时的持续控制与进入沿提示、
+启用交班时的同 tick 交班、
 50 ms `Start` 重试、200 ms 启动确认、1000 ms 状态更新超时，以及清理前缓存的 `NotStarted` 不能确认
 本次 `Stop`。任务停止、替换、接管和异常路径的完整 `Stop/Hold` 顺序由板端集成测试验证。
 `attitude_conversion` 验证四元数归一化与姿态转换。
@@ -506,7 +509,10 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     检查所有地理点的 `latitude`、`longitude`、`height`、`altitude`，
     两种控制指令的全部字段、`yaw_rad=nullopt`、`eta_seconds`、`following`、`terminal_confirmed`、
     `handover_ready`。确认单独的 `handover_ready` 变化不结束 Midcourse、不切换飞控模式且不产生吊舱指令；
-    只有同时收到当前连接中距最后接收不超过 200 ms 的 `ready=true/state=NotStarted` 才交班。
+    只有同时收到当前连接中距最后接收不超过 200 ms 的 `ready=true/state=NotStarted` 才构成完整交班条件。
+    `terminal_guidance.enter_on_handover=false` 时，确认条件满足后仍持续逐 tick 下发中制导控制，不释放设定值发布权、
+    不发送 `Start`、不进入 `TerminalGuidance`，提示日志在连续满足期间只输出一次、退出后再次满足时重新输出；
+    设为 `true` 时才执行交班。两种配置下 Midcourse 启动前均须确认有效 `NotStarted` 状态。
     检查本项目人工编写的日志摘要中的速度、加速度、角度、角速度和 `eta_seconds` 固定显示 2 位小数，四元数固定显示
     4 位小数，`thrust_body` 固定显示 3 位小数；舍入为零的负数显示正零。协议 JSON、原始数据和
     业务计算保持原值及原格式。
@@ -519,7 +525,8 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     在板端使用已部署的真实 ARM64 算法库运行 `config_simulation_test`、`midcourse_controller_test` 和
     `midcourse_controller_log_test`；这些测试使用模拟飞控，
     不向飞控发送控制指令，不能替代实际飞行任务验收。
-11. 检查交班 tick 的日志和 uORB：先下发本周期最后一帧中制导设定值，随后停止 MAVSDK 定时重发并发送首个
+11. 将 `terminal_guidance.enter_on_handover=true` 并重启后，检查交班 tick 的日志和 uORB：
+    先下发本周期最后一帧中制导设定值，随后停止 MAVSDK 定时重发并发送首个
     `Start`；PX4 保持 Offboard，机载和末制导不得持续并发发布控制设定值。
 12. `Start` 每 50 ms 重发，200 ms 内进入 `Striking` 后停止重发；`Striking` 保持任务执行中，
     `Succeeded` 上报任务完成，`Failed` 上报任务失败。进入 `Striking` 后超过 1000 ms 未收到新状态时失败。

@@ -62,6 +62,7 @@ int main() {
         defaults.log_flush_interval_ms != 1000 || defaults.pod_state_report_hz != 0 ||
         defaults.bt_update_rate_hz != 0 || defaults.bt_tick_period_s() != 0.0 ||
         defaults.midcourse_target_timeout_ms != 0 || defaults.midcourse_target_history_size != 0 ||
+        defaults.terminal_guidance_enter_on_handover ||
         defaults.terminal_guidance_status_validity_ms != 200 ||
         defaults.terminal_guidance_start_timeout_ms != 200 ||
         defaults.terminal_guidance_status_timeout_ms != 1000 ||
@@ -130,7 +131,8 @@ int main() {
                     "replan_period_s = 0.75\nreplan_freeze_s = 3.25\n"
                     "recovery_vz_deadband_m_s = 0.25\nrecovery_altitude_tolerance_m = 0.45\n"
                     "control_output_mode = Attitude\nyaw_mode = 0\n"
-                    "[terminal_guidance]\nstatus_validity_ms = 321\nstart_timeout_ms = 322\n"
+                    "[terminal_guidance]\nenter_on_handover = true\n"
+                    "status_validity_ms = 321\nstart_timeout_ms = 322\n"
                     "status_timeout_ms = 1234\nstop_timeout_ms = 323\n", custom_options)) {
         return 4;
     }
@@ -139,6 +141,7 @@ int main() {
     const auto& algorithm = config.midcourse_algorithm;
     if (config.log_flush_interval_ms != 250 || config.midcourse_init_timeout_ms != 12345 ||
         config.midcourse_target_history_size != 30 || config.midcourse_target_timeout_ms != 6500 ||
+        !config.terminal_guidance_enter_on_handover ||
         config.terminal_guidance_status_validity_ms != 321 ||
         config.terminal_guidance_start_timeout_ms != 322 ||
         config.terminal_guidance_status_timeout_ms != 1234 ||
@@ -164,6 +167,25 @@ int main() {
         algorithm.control_output_mode != plane::algorithm::MidcourseControlMode::Attitude ||
         algorithm.yaw_mode != 0) {
         return 6;
+    }
+
+    for (const std::string invalid : {"1", "0", "True", "False", "on", "off", "yes", "abc", ""}) {
+        if (!write_main("[terminal_guidance]\nenter_on_handover = " + invalid + '\n')) return 58;
+        if (plane::core::load_config(path, config, &first) ||
+            !config.terminal_guidance_enter_on_handover || config.terminal_guidance_status_validity_ms != 321 ||
+            config.terminal_guidance_start_timeout_ms != 322 ||
+            config.terminal_guidance_status_timeout_ms != 1234 ||
+            config.terminal_guidance_stop_timeout_ms != 323) {
+            return 59;
+        }
+    }
+    if (!write_main("") || !plane::core::load_config(path, config, &first) ||
+        config.terminal_guidance_enter_on_handover) {
+        return 61;
+    }
+    if (!write_main("[terminal_guidance]\nenter_on_handover = false\n") ||
+        !plane::core::load_config(path, config, &first) || config.terminal_guidance_enter_on_handover) {
+        return 60;
     }
 
     for (const std::string invalid : {"0", "-1", "abc", "5.0", "5000ms", "2147483648", ""}) {
