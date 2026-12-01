@@ -431,6 +431,7 @@ int main(int argc, char** argv) {
     std::atomic<std::uint64_t> vehicle_state_count{0};
     std::atomic<std::uint64_t> task_state_count{0};
     std::atomic<std::uint64_t> pod_state_count{0};
+    std::atomic<std::uint64_t> midcourse_state_count{0};
     std::atomic<std::uint64_t> agent_info_count{0};
     std::atomic<std::uint64_t> radar_datagram_count{0};
     std::atomic<std::uint64_t> radar_valid_scan_count{0};
@@ -510,6 +511,22 @@ int main(int argc, char** argv) {
             }
             pod_state_count.fetch_add(1);
             SPDLOG_INFO("收到 PodState: {}", envelope.payload);
+            return;
+        }
+        if (envelope.type == "MidcourseState") {
+            if (from_broadcast || (!options.plane_id.empty() && envelope.sender_id != options.plane_id)) return;
+            plane::model::MidcourseState state;
+            std::string decode_error;
+            if (!plane::communication::from_payload(envelope.payload, state, decode_error)) {
+                SPDLOG_WARN("MidcourseState 无效: senderId={} {}", envelope.sender_id, decode_error);
+                return;
+            }
+            midcourse_state_count.fetch_add(1);
+            SPDLOG_INFO(
+                "收到 MidcourseState: senderId={} seq={} phase={} handover_feasible={} handover_ready={} "
+                "eta_s={:.2f} trajectory_kind={} trajectory_id={} trajectory_point_count={}",
+                envelope.sender_id, state.seq, state.phase, state.handover_feasible, state.handover_ready,
+                state.eta_s, state.trajectory_kind, state.trajectory_id, state.trajectory_point_count);
             return;
         }
         if (envelope.type == "SelfCheckResult") {
@@ -939,6 +956,7 @@ int main(int argc, char** argv) {
     SPDLOG_INFO("状态统计: vehicle_state_count={} task_state_count={}", vehicle_state_count.load(),
                 task_state_count.load());
     SPDLOG_INFO("收到 PodState 共 {} 条", pod_state_count.load());
+    SPDLOG_INFO("收到 MidcourseState 共 {} 条", midcourse_state_count.load());
     SPDLOG_INFO("信息统计: agent_info_count={}", agent_info_count.load());
     SPDLOG_INFO("雷达统计: UDP数据报={} radar_tracks有效扫描={} 无靶机输出扫描={} 已发布靶机={}",
                 radar_datagram_count.load(), radar_valid_scan_count.load(), radar_no_target_scan_count.load(),

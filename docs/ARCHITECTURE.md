@@ -115,7 +115,7 @@ ZenohTransport 管理原生 queryable 的生命周期和带超时的 get。`Comm
 `queryToAgent/{agentId}/AgentInfo` 查询，校验响应 key、消息类型、发送方和载荷中的 Agent ID。
 查询属于信息接口，回包为标准 `Message`。停止时先释放 queryable，再关闭 Session。
 
-`PodCommand` 使用指定飞机单播，Communication 校验报文并向 Camera 交接指令，设备 I/O 在 Camera 工作线程执行。Communication 读取 Camera 的最新快照，按必填的 `camera.pod_state_report_hz` 配置频率上报 `PodState`。
+`PodCommand` 使用指定飞机单播，Communication 校验报文并向 Camera 交接指令，设备 I/O 在 Camera 工作线程执行。Communication 读取 Camera 与 Task Execution Engine（经 `MidcourseStateProvider`）的最新快照，按必填的 `camera.pod_state_report_hz` 配置频率向 `sendToStation` 分别上报 `PodState` 和中制导阶段的 `MidcourseState`；无吊舱配置时仍可独立上报 `MidcourseState`。
 
 型号驱动只在 `decode` 验证成功后将原始状态帧提交给转发器，因此一次 tick 内的多个有效帧
 会逐帧输出，而非只转发 `PodState` 保留的最新遥测。转发器使用独立工作线程和有界队列；

@@ -489,6 +489,183 @@ bool to_payload(const plane::model::TaskState& value, std::string& out, std::str
     }
 }
 
+bool to_payload(const plane::model::MidcourseState& value, std::string& out, std::string& error) {
+    try {
+        if (value.trajectory_point_count != value.trajectory_points.size()) {
+            error = "MidcourseState.trajectory_point_count 与 trajectory_points 数量不一致";
+            return false;
+        }
+        json points = json::array();
+        for (const auto& point : value.trajectory_points) {
+            points.push_back(
+                json{{"t_s", finite_or_default(point.t_s)},
+                     {"pos_ned_m", json::array({finite_or_default(point.pos_ned_m[0]),
+                                                finite_or_default(point.pos_ned_m[1]),
+                                                finite_or_default(point.pos_ned_m[2])})}});
+        }
+        out = json{{"seq", value.seq},
+                   {"ned_origin", to_json(value.ned_origin)},
+                   {"target_age_s", finite_or_default(value.target_age_s)},
+                   {"phase", value.phase},
+                   {"handover_feasible", value.handover_feasible},
+                   {"handover_geo", to_json(value.handover_geo)},
+                   {"handover_vel_ned_m_s",
+                    json::array({finite_or_default(value.handover_vel_ned_m_s[0]),
+                                 finite_or_default(value.handover_vel_ned_m_s[1]),
+                                 finite_or_default(value.handover_vel_ned_m_s[2])})},
+                   {"handover_t_h_s", finite_or_default(value.handover_t_h_s)},
+                   {"eta_s", finite_or_default(value.eta_s, -1.0)},
+                   {"handover_ready", value.handover_ready},
+                   {"trajectory_kind", value.trajectory_kind},
+                   {"trajectory_id", value.trajectory_id},
+                   {"trajectory_t_s", finite_or_default(value.trajectory_t_s)},
+                   {"trajectory_duration_s", finite_or_default(value.trajectory_duration_s)},
+                   {"trajectory_point_count", value.trajectory_point_count},
+                   {"trajectory_points", std::move(points)}}
+                  .dump();
+        return true;
+    } catch (const json::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
+bool from_payload(const std::string& payload, plane::model::MidcourseState& out, std::string& error) {
+    try {
+        const json in = json::parse(payload);
+        if (!in.is_object()) {
+            error = "MidcourseState 载荷必须为 JSON 对象";
+            return false;
+        }
+        auto read_uint = [&](const char* key, std::uint64_t max_value, std::uint64_t& number) -> bool {
+            const auto& item = in.at(key);
+            if (!item.is_number_integer()) {
+                error = std::string("MidcourseState.") + key + " 必须为非负整数";
+                return false;
+            }
+            if (item.is_number_unsigned()) {
+                const auto v = item.get<std::uint64_t>();
+                if (v > max_value) {
+                    error = std::string("MidcourseState.") + key + " 超出取值范围";
+                    return false;
+                }
+                number = v;
+                return true;
+            }
+            const auto v = item.get<std::int64_t>();
+            if (v < 0 || static_cast<std::uint64_t>(v) > max_value) {
+                error = std::string("MidcourseState.") + key + " 超出取值范围";
+                return false;
+            }
+            number = static_cast<std::uint64_t>(v);
+            return true;
+        };
+        auto read_finite = [&](const json& obj, const char* key, double& number) -> bool {
+            const auto& item = obj.at(key);
+            if (!item.is_number()) {
+                error = std::string("MidcourseState.") + key + " 必须为有限数值";
+                return false;
+            }
+            number = item.get<double>();
+            if (!std::isfinite(number)) {
+                error = std::string("MidcourseState.") + key + " 必须为有限数值";
+                return false;
+            }
+            return true;
+        };
+        auto read_vec3 = [&](const json& item, const char* key, std::array<double, 3>& vec) -> bool {
+            if (!item.is_array() || item.size() != 3) {
+                error = std::string("MidcourseState.") + key + " 必须为 3 元数值数组";
+                return false;
+            }
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (!item[i].is_number()) {
+                    error = std::string("MidcourseState.") + key + " 必须为 3 元有限数值数组";
+                    return false;
+                }
+                const double v = item[i].get<double>();
+                if (!std::isfinite(v)) {
+                    error = std::string("MidcourseState.") + key + " 必须为 3 元有限数值数组";
+                    return false;
+                }
+                vec[i] = v;
+            }
+            return true;
+        };
+
+        plane::model::MidcourseState value;
+        std::uint64_t seq = 0;
+        std::uint64_t trajectory_id = 0;
+        std::uint64_t point_count = 0;
+        if (!read_uint("seq", std::numeric_limits<std::uint32_t>::max(), seq) ||
+            !read_uint("trajectory_id", std::numeric_limits<std::uint32_t>::max(), trajectory_id) ||
+            !read_uint("trajectory_point_count", std::numeric_limits<std::uint16_t>::max(), point_count)) {
+            return false;
+        }
+        value.seq = static_cast<std::uint32_t>(seq);
+        value.trajectory_id = static_cast<std::uint32_t>(trajectory_id);
+        value.trajectory_point_count = static_cast<std::uint16_t>(point_count);
+
+        const auto& ned_origin = in.at("ned_origin");
+        const auto& handover_geo = in.at("handover_geo");
+        if (!ned_origin.is_object() || !handover_geo.is_object()) {
+            error = "MidcourseState.ned_origin 与 handover_geo 必须为对象";
+            return false;
+        }
+        geo_point_from_json(ned_origin, value.ned_origin);
+        geo_point_from_json(handover_geo, value.handover_geo);
+
+        if (!read_finite(in, "target_age_s", value.target_age_s) ||
+            !read_vec3(in.at("handover_vel_ned_m_s"), "handover_vel_ned_m_s", value.handover_vel_ned_m_s) ||
+            !read_finite(in, "handover_t_h_s", value.handover_t_h_s) ||
+            !read_finite(in, "eta_s", value.eta_s) ||
+            !read_finite(in, "trajectory_t_s", value.trajectory_t_s) ||
+            !read_finite(in, "trajectory_duration_s", value.trajectory_duration_s)) {
+            return false;
+        }
+
+        const auto& phase = in.at("phase");
+        const auto& trajectory_kind = in.at("trajectory_kind");
+        const auto& handover_feasible = in.at("handover_feasible");
+        const auto& handover_ready = in.at("handover_ready");
+        if (!phase.is_string() || !trajectory_kind.is_string() || !handover_feasible.is_boolean() ||
+            !handover_ready.is_boolean()) {
+            error = "MidcourseState 枚举或布尔字段类型无效";
+            return false;
+        }
+        value.phase = phase.get<std::string>();
+        value.trajectory_kind = trajectory_kind.get<std::string>();
+        value.handover_feasible = handover_feasible.get<bool>();
+        value.handover_ready = handover_ready.get<bool>();
+
+        const auto& points = in.at("trajectory_points");
+        if (!points.is_array() || points.size() != value.trajectory_point_count) {
+            error = "MidcourseState.trajectory_points 必须为数组且长度与 trajectory_point_count 一致";
+            return false;
+        }
+        value.trajectory_points.reserve(points.size());
+        for (const auto& item : points) {
+            if (!item.is_object()) {
+                error = "MidcourseState.trajectory_points 元素必须为对象";
+                return false;
+            }
+            double t_s = 0.0;
+            std::array<double, 3> pos{};
+            if (!read_finite(item, "t_s", t_s) || !read_vec3(item.at("pos_ned_m"), "pos_ned_m", pos)) {
+                return false;
+            }
+            value.trajectory_points.push_back(plane::model::MidcourseTrajectoryPoint{
+                static_cast<float>(t_s),
+                {static_cast<float>(pos[0]), static_cast<float>(pos[1]), static_cast<float>(pos[2])}});
+        }
+        out = std::move(value);
+        return true;
+    } catch (const json::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
 std::string encode_envelope(const plane::model::Message& message) {
     const json envelope{{"senderId", message.senderId},
                         {"messageId", message.messageId},

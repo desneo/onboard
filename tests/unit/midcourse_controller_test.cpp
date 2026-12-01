@@ -501,6 +501,12 @@ int main() {
         }
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "非法增量量测场景初始化失败: " + error);
+        const auto telemetry_snapshot = controller.latest_state();
+        require(telemetry_snapshot.has_value() && telemetry_snapshot->seq > 0 && !telemetry_snapshot->phase.empty() &&
+                    !telemetry_snapshot->trajectory_kind.empty() &&
+                    telemetry_snapshot->trajectory_point_count == telemetry_snapshot->trajectory_points.size() &&
+                    telemetry_snapshot->trajectory_point_count <= plane::algorithm::kMidcourseTrajectoryMaxPoints,
+                "真实算法库 update 后应生成合法 MidcourseState 快照");
         auto bad_measurement = target("bad-target", 20);
         bad_measurement.geoPos.latitude = std::numeric_limits<double>::quiet_NaN();
         events.publish(plane::communication::events::kGcsTargetReceived, bad_measurement);
@@ -508,9 +514,11 @@ int main() {
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
                     error.rfind("中制导 updateTarget 失败: ", 0) == 0,
                 "updateTarget 拒绝非法量测时应终止中制导: " + error);
+        require(!controller.latest_state().has_value(), "中制导失败后应立即清空 MidcourseState 快照");
         require(flight.velocity_calls == velocity_calls_before_bad_measurement + 1,
                 "新量测应在本 tick 控制下发后处理并从下一 tick 生效");
         controller.stop();
+        require(!controller.latest_state().has_value(), "中制导停止后 MidcourseState 快照必须为空");
     } catch (const std::exception& exception) {
         SPDLOG_ERROR("中制导控制器测试失败: {}", exception.what());
         return 1;

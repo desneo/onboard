@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
         event_bus, config, *flight_control, *state_store, *system_param_store, *target_store);
     auto task_scheduler = std::make_unique<plane::task::TaskScheduler>(event_bus, config, task_engine.get());
     auto communication = std::make_unique<plane::communication::CommunicationModule>(
-        event_bus, config, *state_store, *task_scheduler, camera_control.get());
+        event_bus, config, *state_store, *task_scheduler, camera_control.get(), task_engine.get());
     task_scheduler->set_communication(*communication);
     auto state_monitor = std::make_unique<plane::state::StateMonitor>(event_bus, config, *communication);
 

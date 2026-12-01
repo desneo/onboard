@@ -92,6 +92,40 @@ std::string output_text(const plane::algorithm::MidCourseOutput& output) {
         output.handover_ready);
 }
 
+template <typename Enum>
+std::string enum_name_or(Enum value, const char* fallback) {
+    const auto name = magic_enum::enum_name(value);
+    return name.empty() ? std::string(fallback) : std::string(name);
+}
+
+plane::model::MidcourseState to_midcourse_state(const plane::algorithm::MidcourseTelemetry& raw) {
+    plane::model::MidcourseState state;
+    state.seq = raw.seq;
+    state.ned_origin = raw.ned_origin;
+    state.target_age_s = raw.target_age_s;
+    state.phase = enum_name_or(raw.phase, "Unknown");
+    state.handover_feasible = raw.handover_feasible;
+    state.handover_geo = raw.handover_geo;
+    state.handover_vel_ned_m_s = raw.handover_vel_ned_m_s;
+    state.handover_t_h_s = raw.handover_t_h_s;
+    state.eta_s = raw.eta_s;
+    state.handover_ready = raw.handover_ready;
+    state.trajectory_kind = enum_name_or(raw.trajectory_kind, "None");
+    state.trajectory_id = raw.trajectory_id;
+    state.trajectory_t_s = raw.trajectory_t_s;
+    state.trajectory_duration_s = raw.trajectory_duration_s;
+    const std::size_t count =
+        std::min<std::size_t>(raw.trajectory_point_count, plane::algorithm::kMidcourseTrajectoryMaxPoints);
+    state.trajectory_point_count = static_cast<std::uint16_t>(count);
+    state.trajectory_points.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& src = raw.trajectory_points[index];
+        state.trajectory_points.push_back(
+            plane::model::MidcourseTrajectoryPoint{src.t_s, {src.pos_ned_m[0], src.pos_ned_m[1], src.pos_ned_m[2]}});
+    }
+    return state;
+}
+
 }  // namespace
 
 struct MidcourseController::Impl {
@@ -99,6 +133,7 @@ struct MidcourseController::Impl {
         plane::algorithm::MidcourseAlgorithm algorithm;
         std::optional<std::int64_t> last_update_log_ms;
         std::optional<std::int64_t> last_handover_wait_log_ms;
+        std::optional<std::int64_t> last_telemetry_warn_ms;
         bool handover_disabled_logged = false;
     };
 
@@ -329,12 +364,26 @@ struct MidcourseController::Impl {
         return true;
     }
 
+    void refresh_telemetry_locked(std::int64_t now) {
+        plane::algorithm::MidcourseTelemetry telemetry;
+        std::string telemetry_error;
+        if (session->algorithm.getTelemetry(telemetry, telemetry_error)) {
+            latest_state = to_midcourse_state(telemetry);
+            return;
+        }
+        auto& last_warn_ms = session->last_telemetry_warn_ms;
+        if (!last_warn_ms || now - *last_warn_ms >= kUpdateLogIntervalMs) {
+            SPDLOG_WARN("中制导算法 MidcourseAlgorithm::getTelemetry 失败: error={}", telemetry_error);
+            last_warn_ms = now;
+        }
+    }
+
     plane::core::EventBus& event_bus;
     const plane::core::AppConfig& config;
     plane::flight_control::FlightControlApi& flight_control;
     plane::state::StateStoreApi& state_store;
     plane::target::TargetStoreApi& target_store;
-    std::mutex mutex;
+    mutable std::mutex mutex;
     bool subscribed = false;
     bool initialized = false;
     bool target_update_logged = false;
@@ -347,6 +396,7 @@ struct MidcourseController::Impl {
     std::vector<plane::model::GcsTarget> pending_targets;
     std::optional<plane::algorithm::MidCourseConfig> effective_config;
     std::optional<AlgorithmSession> session;
+    std::optional<plane::model::MidcourseState> latest_state;
 };
 
 MidcourseController::MidcourseController(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
@@ -394,6 +444,7 @@ bool MidcourseController::begin(const std::string& requested_track_id,
     impl_->last_progress_log_ms = impl_->start_ms - kProgressLogIntervalMs;
     impl_->last_measurement_timestamp_ms = 0;
     impl_->effective_config.reset();
+    impl_->latest_state.reset();
     impl_->session.emplace();
     SPDLOG_INFO(
         "中制导会话启动: requested_track_id={} target_history_start_revision={} target_history_size={} "
@@ -450,6 +501,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
 
     const plane::model::VehicleState own = impl_->state_store.own_state();
     if (!std::isfinite(static_cast<double>(own.yaw_deg))) {
+        impl_->latest_state.reset();
         error = "中制导本机实际航向 yaw_deg 必须为有限数";
         return TickResult::Failure;
     }
@@ -457,6 +509,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         own.geoPos, own.startPos, own.vn_m_s, own.ve_m_s, own.vd_m_s,
         static_cast<double>(own.yaw_deg) * kPi / 180.0, std::nullopt};
     if (!impl_->check_target_timeout_locked(error)) {
+        impl_->latest_state.reset();
         return TickResult::Failure;
     }
     plane::algorithm::MidCourseOutput output;
@@ -479,10 +532,12 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         last_update_log_ms = now;
     }
     if (!updated) {
+        impl_->latest_state.reset();
         error = "中制导 update 失败: " + error;
         return TickResult::Failure;
     }
     if (!impl_->check_target_timeout_locked(error)) {
+        impl_->latest_state.reset();
         return TickResult::Failure;
     }
     const auto* velocity = std::get_if<plane::algorithm::VelocityAccelerationCommand>(&output.cmd.value);
@@ -493,14 +548,18 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     } else if (output.cmd.mode == plane::algorithm::MidcourseControlMode::Attitude && attitude) {
         sent = impl_->flight_control.set_attitude(*attitude, error);
     } else {
+        impl_->latest_state.reset();
         error = "中制导算法输出模式与指令类型不一致";
         return TickResult::Failure;
     }
     if (!sent) {
+        impl_->latest_state.reset();
         error = "中制导飞控指令执行失败: " + error;
         return TickResult::Failure;
     }
+    impl_->refresh_telemetry_locked(now);
     if (!impl_->flush_pending_targets_locked(error)) {
+        impl_->latest_state.reset();
         return TickResult::Failure;
     }
     if (output.handover_ready) {
@@ -533,6 +592,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
             return TickResult::Running;
         }
         SPDLOG_INFO("中末制导交班条件满足: handover_ready=true ready=true state=NotStarted");
+        impl_->latest_state.reset();
         impl_->flight_control.release_offboard_setpoints();
         if (!impl_->flight_control.start_terminal_guidance(status->link_generation, error)) {
             error = "末制导 Start 下发失败: " + error;
@@ -557,7 +617,16 @@ void MidcourseController::stop() {
     impl_->pending_targets.clear();
     impl_->last_measurement_timestamp_ms = 0;
     impl_->effective_config.reset();
+    impl_->latest_state.reset();
     impl_->session.reset();
+}
+
+std::optional<plane::model::MidcourseState> MidcourseController::latest_state() const {
+    if (!impl_) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->latest_state;
 }
 
 }  // namespace plane::task

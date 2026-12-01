@@ -76,6 +76,10 @@ void TaskExecutionEngine::stop() { stop_control(true, true); }
 
 void TaskExecutionEngine::release() {}
 
+std::optional<plane::model::MidcourseState> TaskExecutionEngine::midcourse_state() const {
+    return midcourse_controller_.latest_state();
+}
+
 void TaskExecutionEngine::launch_tree(std::uint64_t execution_id, BT::Tree tree, const std::string& tree_name,
                                       const std::string& tree_structure) {
     tree_ = std::move(tree);

@@ -14,6 +14,7 @@ bool to_payload(const plane::model::Command& value, std::string& out, std::strin
 bool to_payload(const plane::model::SelfCheckResult& value, std::string& out, std::string& error);
 bool to_payload(const plane::model::PodCommand& value, std::string& out, std::string& error);
 bool to_payload(const plane::model::PodState& value, std::string& out, std::string& error);
+bool to_payload(const plane::model::MidcourseState& value, std::string& out, std::string& error);
 bool to_payload(const plane::model::SystemParam& value, std::string& out, std::string& error);
 bool to_payload(const plane::model::Alert& value, std::string& out, std::string& error);
 bool to_payload(const plane::model::AgentInfo& value, std::string& out, std::string& error);
@@ -26,6 +27,7 @@ bool from_payload(const std::string& payload, plane::model::Command& out, std::s
 bool from_payload(const std::string& payload, plane::model::SelfCheckResult& out, std::string& error);
 bool from_payload(const std::string& payload, plane::model::PodCommand& out, std::string& error);
 bool from_payload(const std::string& payload, plane::model::PodState& out, std::string& error);
+bool from_payload(const std::string& payload, plane::model::MidcourseState& out, std::string& error);
 bool from_payload(const std::string& payload, plane::model::SystemParam& out, std::string& error);
 bool from_payload(const std::string& payload, plane::model::GcsTarget& out, std::string& error);
 bool from_payload(const std::string& payload, plane::model::Ack& out, std::string& error);

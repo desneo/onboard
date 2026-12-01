@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "flight_control/flight_control_api.h"
 #include "state/state_store_api.h"
 #include "task/command_context.h"
+#include "task/midcourse_state_provider.h"
 #include "task/nodes/midcourse_controller.h"
 #include "task/suicide_task_context.h"
 #include "task/task_execution_engine_api.h"
@@ -25,7 +27,9 @@
 namespace plane::task {
 
 /// 任务执行引擎：taskCode → 内置 BehaviorTree，tick 执行并上报进度/结果（ARCHITECTURE §9）。
-class TaskExecutionEngine final : public plane::core::IModule, public TaskExecutionEngineApi {
+class TaskExecutionEngine final : public plane::core::IModule,
+                                  public TaskExecutionEngineApi,
+                                  public MidcourseStateProvider {
    public:
     TaskExecutionEngine(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
                         plane::flight_control::FlightControlApi& flight_control,
@@ -44,6 +48,7 @@ class TaskExecutionEngine final : public plane::core::IModule, public TaskExecut
                        std::string& error) override;
     bool abort(bool acknowledge_takeover = false) override;
     bool control_can_advance() const override;
+    std::optional<plane::model::MidcourseState> midcourse_state() const override;
 
    private:
     BT::Tree build_command_tree(const std::vector<std::string>& node_names);

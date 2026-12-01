@@ -48,6 +48,23 @@ struct Tasks : plane::task::TaskStateProvider {
     plane::model::TaskState current_task_state() const override { return {}; }
 };
 
+class TestMidcourseProvider final : public plane::task::MidcourseStateProvider {
+   public:
+    void set(std::optional<plane::model::MidcourseState> state) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_ = std::move(state);
+    }
+
+    std::optional<plane::model::MidcourseState> midcourse_state() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return state_;
+    }
+
+   private:
+    mutable std::mutex mutex_;
+    std::optional<plane::model::MidcourseState> state_;
+};
+
 class TestCamera final : public plane::camera::CameraControlApi {
    public:
     TestCamera(std::mutex& mutex, std::condition_variable& changed, plane::model::PodState state)
@@ -79,12 +96,15 @@ int main() {
     using plane::model::AgentType;
     using plane::model::Message;
     using plane::model::MessageType;
+    using plane::model::MidcourseState;
+    using plane::model::MidcourseTrajectoryPoint;
     using plane::model::PodCommand;
     using plane::model::PodCommandType;
     using plane::model::PodState;
     using plane::model::SelfCheckResult;
     static_assert(static_cast<int>(MessageType::VehicleState) == 7, "既有类型序号改变");
     static_assert(static_cast<int>(MessageType::AgentInfo) == 8, "AgentInfo 序号错误");
+    static_assert(static_cast<int>(MessageType::MidcourseState) == 12, "MidcourseState 序号错误");
     char path[] = "/tmp/plane-agent-info-XXXXXX";
     require(mkdtemp(path) != nullptr, "temporary directory failed");
     struct Cleanup {
@@ -131,6 +151,8 @@ int main() {
     std::vector<std::string> ack_ids;
     std::vector<PodState> pod_states;
     std::vector<std::chrono::steady_clock::time_point> pod_report_times;
+    std::vector<MidcourseState> midcourse_states;
+    std::vector<std::chrono::steady_clock::time_point> midcourse_report_times;
     std::vector<SelfCheckResult> self_check_results;
     std::vector<plane::state::GcsLinkState> gcs_links;
     int command_count = 0;
@@ -160,6 +182,7 @@ int main() {
                     std::string error;
                     plane::model::Ack ack;
                     PodState pod_state;
+                    MidcourseState midcourse_state;
                     SelfCheckResult self_check_result;
                     if (!decode_envelope(wire, envelope, error) || envelope.senderId != config.plane_id) return;
                     std::lock_guard<std::mutex> lock(mutex);
@@ -169,6 +192,10 @@ int main() {
                                from_payload(envelope.payload, pod_state, error)) {
                         pod_states.push_back(std::move(pod_state));
                         pod_report_times.push_back(std::chrono::steady_clock::now());
+                    } else if (envelope.type == MessageType::MidcourseState &&
+                               from_payload(envelope.payload, midcourse_state, error)) {
+                        midcourse_states.push_back(std::move(midcourse_state));
+                        midcourse_report_times.push_back(std::chrono::steady_clock::now());
                     } else if (envelope.type == MessageType::SelfCheckResult &&
                                from_payload(envelope.payload, self_check_result, error)) {
                         self_check_results.push_back(std::move(self_check_result));
@@ -527,6 +554,92 @@ int main() {
     }
     module.stop();
     wait_gcs_link(6, false);
+
+    // 验证 MidcourseState 序列化往返、非有限数清洗、非法输入拒绝，以及无吊舱时按 pod_state_report_hz 上报与退出停发。
+    {
+        MidcourseState sample;
+        sample.seq = 12;
+        sample.ned_origin = {39.9, 116.3, 0.0F, 50.0F};
+        sample.target_age_s = 0.2;
+        sample.phase = "TrajectoryTracking";
+        sample.handover_feasible = true;
+        sample.handover_geo = {39.905, 116.302, 80.0F, 130.0F};
+        sample.handover_vel_ned_m_s = {12.5, -3.2, -1.0};
+        sample.handover_t_h_s = 18.4;
+        sample.eta_s = 12.1;
+        sample.handover_ready = false;
+        sample.trajectory_kind = "Handover";
+        sample.trajectory_id = 3;
+        sample.trajectory_t_s = 6.3;
+        sample.trajectory_duration_s = 18.4;
+        sample.trajectory_point_count = 2;
+        sample.trajectory_points = {
+            MidcourseTrajectoryPoint{0.0F, {0.0F, 0.0F, -30.0F}},
+            MidcourseTrajectoryPoint{0.5F, {10.2F, -3.4F, -25.0F}},
+        };
+        std::string encoded;
+        require(to_payload(sample, encoded, error), "MidcourseState 编码失败: " + error);
+        MidcourseState decoded;
+        require(from_payload(encoded, decoded, error), "MidcourseState 解码失败: " + error);
+        require(decoded.seq == 12 && decoded.phase == "TrajectoryTracking" && decoded.handover_feasible &&
+                    !decoded.handover_ready && decoded.trajectory_kind == "Handover" && decoded.trajectory_id == 3 &&
+                    decoded.trajectory_point_count == 2 && decoded.trajectory_points.size() == 2 &&
+                    decoded.trajectory_points[1].t_s == 0.5F &&
+                    decoded.trajectory_points[1].pos_ned_m[0] == 10.2F &&
+                    decoded.trajectory_points[1].pos_ned_m[1] == -3.4F &&
+                    decoded.trajectory_points[1].pos_ned_m[2] == -25.0F,
+                "MidcourseState 往返数据不一致");
+
+        MidcourseState mismatch = sample;
+        mismatch.trajectory_point_count = 3;
+        require(!to_payload(mismatch, encoded, error), "trajectory_point_count 与轨迹点数不一致时应拒绝编码");
+
+        MidcourseState invalid_midcourse;
+        require(!from_payload(R"({"seq":1,"ned_origin":{},"target_age_s":0,"phase":"Unknown","handover_feasible":false,"handover_geo":{},"handover_vel_ned_m_s":[1,2],"handover_t_h_s":0,"eta_s":-1,"handover_ready":false,"trajectory_kind":"None","trajectory_id":0,"trajectory_t_s":0,"trajectory_duration_s":0,"trajectory_point_count":0,"trajectory_points":[]})",
+                              invalid_midcourse, error),
+                "接受非法长度的 handover_vel_ned_m_s");
+
+        TestMidcourseProvider midcourse_provider;
+        plane::communication::CommunicationModule midcourse_only_module(bus, config, store, tasks, nullptr,
+                                                                        &midcourse_provider);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            midcourse_states.clear();
+            midcourse_report_times.clear();
+        }
+        require(midcourse_only_module.init() && midcourse_only_module.start(), "无吊舱通信模块启动失败");
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            require(midcourse_states.empty(), "未进入中制导时不应上报 MidcourseState");
+        }
+        midcourse_provider.set(sample);
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            require(changed.wait_for(lock, std::chrono::seconds(4), [&]() { return midcourse_report_times.size() >= 3; }),
+                    "无吊舱配置下未收到 MidcourseState 上报");
+            const auto span = midcourse_report_times[2] - midcourse_report_times[0];
+            require(span >= std::chrono::milliseconds(330) && span <= std::chrono::milliseconds(480),
+                    "MidcourseState 上报频率与 pod_state_report_hz(5 Hz) 不符");
+            require(midcourse_states.back().seq == 12 && midcourse_states.back().phase == "TrajectoryTracking" &&
+                        midcourse_states.back().trajectory_points.size() == 2,
+                    "收到的 MidcourseState 载荷内容不符");
+        }
+        midcourse_provider.set(std::nullopt);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::size_t count_after_clear = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            count_after_clear = midcourse_states.size();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(450));
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            require(midcourse_states.size() == count_after_clear, "退出中制导清空快照后仍继续上报 MidcourseState");
+        }
+        midcourse_only_module.stop();
+    }
+
     station_a.close();
     station_b.close();
     require(!queryAgent(observer, config.plane_id, reply, error, 100), "停机后查询接口仍然有效");

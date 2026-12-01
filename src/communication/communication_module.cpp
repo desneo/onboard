@@ -71,6 +71,11 @@ struct MessageTypeOf<plane::model::SelfCheckResult> {
     static constexpr auto value = plane::model::MessageType::SelfCheckResult;
 };
 
+template <>
+struct MessageTypeOf<plane::model::MidcourseState> {
+    static constexpr auto value = plane::model::MessageType::MidcourseState;
+};
+
 bool make_message(const std::string& sender_id, const OutgoingMessage& value, plane::model::Message& out,
                   std::string& error) {
     static std::atomic<std::uint64_t> counter{0};
@@ -95,9 +100,10 @@ bool make_message(const std::string& sender_id, const OutgoingMessage& value, pl
 CommunicationModule::CommunicationModule(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
                                          plane::state::StateStoreApi& state_store,
                                          plane::task::TaskStateProvider& task_state_provider,
-                                         plane::camera::CameraControlApi* camera)
+                                         plane::camera::CameraControlApi* camera,
+                                         plane::task::MidcourseStateProvider* midcourse_state_provider)
     : event_bus_(event_bus), config_(config), state_store_(state_store), task_state_provider_(task_state_provider),
-      camera_(camera) {}
+      camera_(camera), midcourse_state_provider_(midcourse_state_provider) {}
 
 CommunicationModule::~CommunicationModule() { stop(); }
 
@@ -330,6 +336,7 @@ void CommunicationModule::worker_loop() {
     using Clock = std::chrono::steady_clock;
     const auto worker_period = std::chrono::milliseconds(kWorkerTickMs);
     const auto pod_period = std::chrono::microseconds(1000000 / std::clamp(config_.pod_state_report_hz, 1, 1000000));
+    const bool has_periodic_station_report = camera_ != nullptr || midcourse_state_provider_ != nullptr;
     auto next_pod_report = Clock::now();
     while (running_) {
         std::deque<IncomingMessage> batch;
@@ -337,7 +344,8 @@ void CommunicationModule::worker_loop() {
         {
             std::unique_lock<std::mutex> lock(rx_mutex_);
             const auto worker_deadline = Clock::now() + worker_period;
-            const auto deadline = camera_ ? std::min(worker_deadline, next_pod_report) : worker_deadline;
+            const auto deadline =
+                has_periodic_station_report ? std::min(worker_deadline, next_pod_report) : worker_deadline;
             rx_cv_.wait_until(lock, deadline,
                               [this]() {
                                   return !rx_queue_.empty() || !alert_queue_.empty() || agent_info_pending_ || !running_;
@@ -373,10 +381,17 @@ void CommunicationModule::worker_loop() {
         }
         report_states();
         const auto now = Clock::now();
-        if (camera_ && now >= next_pod_report) {
+        if (has_periodic_station_report && now >= next_pod_report) {
             next_pod_report = now + pod_period;
-            if (auto state = camera_->pod_state()) {
-                sendToStation(*state);
+            if (camera_) {
+                if (auto state = camera_->pod_state()) {
+                    sendToStation(*state);
+                }
+            }
+            if (midcourse_state_provider_) {
+                if (auto state = midcourse_state_provider_->midcourse_state()) {
+                    sendToStation(*state);
+                }
             }
         }
         check_pending();

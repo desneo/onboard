@@ -18,6 +18,7 @@
 #include "core/event_bus.h"
 #include "core/module.h"
 #include "state/state_store_api.h"
+#include "task/midcourse_state_provider.h"
 #include "task/task_state_provider.h"
 
 namespace plane::camera {
@@ -31,7 +32,8 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
    public:
     CommunicationModule(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
                         plane::state::StateStoreApi& state_store, plane::task::TaskStateProvider& task_state_provider,
-                        plane::camera::CameraControlApi* camera = nullptr);
+                        plane::camera::CameraControlApi* camera = nullptr,
+                        plane::task::MidcourseStateProvider* midcourse_state_provider = nullptr);
     ~CommunicationModule() override;
 
     std::string name() const override;
@@ -83,6 +85,7 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
     plane::state::StateStoreApi& state_store_;
     plane::task::TaskStateProvider& task_state_provider_;
     plane::camera::CameraControlApi* camera_;
+    plane::task::MidcourseStateProvider* midcourse_state_provider_;
     std::int64_t last_report_ms_ = 0;
     ZenohTransport transport_;
     std::mutex presence_mutex_;

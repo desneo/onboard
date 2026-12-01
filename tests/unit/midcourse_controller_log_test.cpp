@@ -23,7 +23,9 @@ struct AlgorithmCalls {
     int init = 0;
     int update = 0;
     int update_target = 0;
+    int get_telemetry = 0;
     bool fail_update = false;
+    bool fail_get_telemetry = false;
     bool omit_yaw = false;
     bool handover_ready = true;
     std::int64_t init_advance_ms = 0;
@@ -215,6 +217,35 @@ bool MidcourseAlgorithm::update(const MidcourseVehicleState&, MidCourseOutput& o
     output.following = true;
     output.terminal_confirmed = false;
     output.handover_ready = algorithm_calls.handover_ready;
+    error.clear();
+    return true;
+}
+
+bool MidcourseAlgorithm::getTelemetry(MidcourseTelemetry& output, std::string& error) {
+    ++algorithm_calls.get_telemetry;
+    if (algorithm_calls.fail_get_telemetry) {
+        error = "测试注入的 getTelemetry 错误";
+        return false;
+    }
+    output = MidcourseTelemetry{};
+    output.seq = static_cast<std::uint32_t>(algorithm_calls.update);
+    output.ned_origin = {39.9, 116.3, 0.0F, 50.0F};
+    output.target_age_s = 0.25;
+    output.phase = MidcoursePhase::TrajectoryTracking;
+    output.handover_feasible = true;
+    output.handover_geo = {39.905, 116.302, 80.0F, 130.0F};
+    output.handover_vel_ned_m_s = {12.5, -3.5, -1.0};
+    output.handover_t_h_s = 18.0;
+    output.eta_s = 11.5;
+    output.handover_ready = algorithm_calls.handover_ready;
+    output.trajectory_kind = MidcourseTrajectoryKind::Handover;
+    output.trajectory_id = 7;
+    output.trajectory_t_s = 6.5;
+    output.trajectory_duration_s = 18.0;
+    output.trajectory_point_count = 2;
+    output.trajectory_points[0] = {0.0F, {0.0F, 0.0F, -30.0F}};
+    output.trajectory_points[1] = {0.5F, {10.2F, -3.4F, -25.0F}};
+    output.trajectory_points[2] = {99.0F, {999.0F, 999.0F, 999.0F}};
     error.clear();
     return true;
 }
@@ -434,6 +465,32 @@ int main() {
         publish_session_history();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "交班条件测试初始化失败: " + error);
+        const auto snapshot = controller.latest_state();
+        require(snapshot.has_value(), "有效 update 后应生成 MidcourseState 快照");
+        require(snapshot->seq == static_cast<std::uint32_t>(algorithm_calls.update) &&
+                    snapshot->phase == "TrajectoryTracking" && snapshot->handover_feasible &&
+                    snapshot->trajectory_kind == "Handover" && snapshot->trajectory_id == 7 &&
+                    snapshot->trajectory_point_count == 2 && snapshot->trajectory_points.size() == 2 &&
+                    snapshot->trajectory_points[1].pos_ned_m[0] == 10.2F,
+                "MidcourseState 快照字段或有效轨迹点数映射错误");
+
+        // getTelemetry 失败不应中断中制导，且告警按 1 Hz 限频。
+        algorithm_calls.fail_get_telemetry = true;
+        const auto warn_before = sink->matching("MidcourseAlgorithm::getTelemetry 失败").size();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "getTelemetry 失败不应终止中制导: " + error);
+        test_now_ms += 500;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "getTelemetry 连续失败不应终止中制导: " + error);
+        require(sink->matching("MidcourseAlgorithm::getTelemetry 失败").size() == warn_before + 1,
+                "getTelemetry 失败告警应按 1 Hz 限频");
+        test_now_ms += 500;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "getTelemetry 跨秒失败不应终止中制导: " + error);
+        require(sink->matching("MidcourseAlgorithm::getTelemetry 失败").size() == warn_before + 2,
+                "getTelemetry 跨 1 秒后应再次记录失败告警");
+        algorithm_calls.fail_get_telemetry = false;
+        test_now_ms = 1'004'000;
         algorithm_calls.handover_ready = true;
         flight.terminal_status.reset();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
@@ -482,6 +539,7 @@ int main() {
         const auto operations_before_handover = flight.operations.size();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Handover,
                 "有效 ready+NotStarted 状态未触发交班: " + error);
+        require(!controller.latest_state().has_value(), "交班后应立即清空 MidcourseState 快照");
         require(flight.release_calls == 1 && flight.start_terminal_calls == 1 &&
                     flight.last_start_link_generation == 1,
                 "交班未释放中制导设定值发布权或未下发 Start");

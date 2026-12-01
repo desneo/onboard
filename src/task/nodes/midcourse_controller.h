@@ -2,11 +2,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "core/config.h"
 #include "core/event_bus.h"
 #include "flight_control/flight_control_api.h"
+#include "message.h"
 #include "state/state_store_api.h"
 #include "target/target_store_api.h"
 
@@ -27,6 +29,7 @@ class MidcourseController {
                std::string& error);
     TickResult tick(std::string& error);
     void stop();
+    std::optional<plane::model::MidcourseState> latest_state() const;
 
    private:
     struct Impl;

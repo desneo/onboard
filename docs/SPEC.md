@@ -212,8 +212,9 @@
   不重复附加会话号、调用号或更新号。输出完整记录 `eta_seconds`、`following`、
   `terminal_confirmed` 和 `handover_ready`；
   每个 BT tick 将飞控实际航向由度转换为弧度传给算法，先调用 `update` 并下发控制，
-  再按时间顺序用全部新雷达测量调用 `updateTarget`，使新估计在下一 tick 生效；
-  机载不调用 `getTelemetry()`；
+  随后调用 `getTelemetry()` 刷新中制导展示遥测快照，再按时间顺序用全部新雷达测量调用 `updateTarget`，使新估计在下一 tick 生效；
+  `getTelemetry()` 失败时仅限频记录 `[warn]`，不中断中制导控制；
+  中制导阶段按 `camera.pod_state_report_hz` 周期向 `sendToStation` 上报 `MidcourseState`（飞机 ID 取信封 `senderId`，保留算法原字段名，`phase` 与 `trajectory_kind` 使用枚举名字符串，`trajectory_points` 仅含前 `trajectory_point_count` 个有效采样点）；交班、失败、中止、人工接管或关闭退出中制导后立即清空快照并停止上报；
 - 默认的 `VelocityAcceleration` 档下发 NED 速度、加速度前馈及航向，算法未提供期望航向时保持当前航向。
   `Attitude` 档下发由四元数和推力换算得到的姿态及推力设定值；
 - 使用 PX4 限值时缓存未就绪，或配置校验、算法调用、输出校验或飞控下发错误时，
@@ -304,6 +305,7 @@
 
 - 本机状态；
 - 当前任务状态；
+- 中制导阶段算法遥测状态（`MidcourseState`）；
 - 系统告警；
 - 任务接收确认。
 
