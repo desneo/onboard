@@ -1050,6 +1050,21 @@ class FleetCtlTest(unittest.TestCase):
         self.assertEqual(args.target_track_id, "")
         self.assertFalse(args.manual_task)
 
+    def test_midcourse_start_and_stop_use_distinct_control_senders(self):
+        run_id = "20261201-120000"
+        self.assertEqual(
+            fleetctl.midcourse_control_sender(run_id, "start"),
+            "fleet-midcourse-start-20261201-120000",
+        )
+        self.assertEqual(
+            fleetctl.midcourse_control_sender(run_id, "stop"),
+            "fleet-midcourse-stop-20261201-120000",
+        )
+        self.assertNotEqual(
+            fleetctl.midcourse_control_sender(run_id, "start"),
+            fleetctl.midcourse_control_sender(run_id, "stop"),
+        )
+
     def midcourse_update_logs(self, interval_ms=500, count=12, target_updates=True):
         start = fleetctl.dt.datetime(2026, 11, 20, 12, 0, 0)
         lines = []

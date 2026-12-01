@@ -1778,6 +1778,11 @@ def midcourse_timeout_evidence(text: str, track_id: str, timeout_ms: int) -> dic
     return evidence
 
 
+def midcourse_control_sender(run_id: str, action: str) -> str:
+    """为中制导自动验收中的一次性控制进程生成唯一 senderId。"""
+    return f"fleet-midcourse-{action}-{run_id}"
+
+
 def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
     """部署一号板，连接用户手动启动的 SITL，并等待外部雷达数据完成验收。"""
     planes = selected_planes(config, args.count)
@@ -2079,7 +2084,8 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         passed("任务启动前已确认指定或唯一雷达目标；任务启动前旧缓存不会参与本次中制导初始化")
 
         task_args = [
-            test_dir + "/gcs_sim", "--plane-id", plane.plane_id, "--sender-id", "GCS",
+            test_dir + "/gcs_sim", "--plane-id", plane.plane_id,
+            "--sender-id", midcourse_control_sender(run_id, "start"),
             "--anti-uav", "--task-id", task_id,
         ]
         if target_id:
@@ -2139,7 +2145,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
                 "--plane-id",
                 plane.plane_id,
                 "--sender-id",
-                "GCS",
+                midcourse_control_sender(run_id, "stop"),
                 "--stop-task",
                 "--task-id",
                 task_id,
