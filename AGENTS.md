@@ -8,15 +8,16 @@
 | `docs/SPEC.md` | 产品需求、系统边界和目标行为 | 新增功能或修改业务行为 |
 | [地面站与机载交互流程](../common/docs/groundstation-onboard-flow.md) | 跨端业务的触发条件、报文和回执 | 修改或联调地面站与机载交互 |
 | [机载与 PX4 末制导协议](../common/docs/onboard-px4-terminal-guidance.md) | 末制导 uORB、MAVLink 负载和状态机 | 修改或联调中末制导交班 |
-| `docs/ARCHITECTURE.md` | 架构、目录、编码、依赖、交付和 Git 规范 | 修改代码、结构、依赖或构建系统 |
+| `docs/ARCHITECTURE.md` | 架构、目录、编码、依赖和交付规范 | 修改代码、结构、依赖或构建系统 |
 | `docs/TESTING.md` | 测试环境、场景、方法和通过标准 | 测试、仿真、多机启动与验证、板端联调和验收 |
 
 ## Git 规范
 
-- 创建 Git 提交时，提交信息必须使用中文。
-- onboard 每次向主仓库 `origin` 成功 push 后，必须立即将完整代码同步 push 到
-  `https://github.com/desneo/onboard`，保持完整目录结构、对应分支和提交历史，并同步本次推送涉及的标签；
-  不得仅上传变更文件或补丁。
+- 创建 Git 提交时，提交信息必须使用中文，明确说明本次变更内容，避免只写“修改”“更新”“修复”等泛词。
+- 未经用户明确要求，不主动提交、推送、合并或改写 Git 历史；不回退、不覆盖任务范围外的用户改动。
+- onboard 每次向主仓库 `origin` 成功 push 后，必须立即使用 SSH 地址 `git@github.com:desneo/onboard.git`
+  （对应 `https://github.com/desneo/onboard`）同步推送完整代码，不要使用 HTTPS 以免触发交互式凭据输入；
+  保持完整目录结构、对应分支和提交历史，并同步本次推送涉及的标签，不得仅上传变更文件或补丁。
 - GitHub 同步属于该次推送的必要后续步骤，无需重复确认。同步失败时必须明确报告原因和未完成状态，
   不得将主仓库推送成功报告为全部推送完成。
 
