@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "algorithm/midcourse_alg.h"
+#include "core/log_value.h"
 #include "core/time_utils.h"
 #include "flight_control/attitude_conversion.h"
 #include "flight_control/flight_control_events.h"
@@ -20,6 +21,7 @@
 namespace plane::flight_control {
 
 using plane::core::now_ms;
+using plane::core::normalize_log_zero;
 
 namespace {
 
@@ -1027,8 +1029,9 @@ bool FlightControlModule::upload_and_start_mission(const std::vector<plane::mode
         report_command_failed(error);
         return false;
     }
-    SPDLOG_INFO("下发飞控指令成功: 上传任务（UploadMission） points.size={} fc_route_speed_m_s={:.1f} fly_through={}",
-                points.size(), config_.fc_route_speed_m_s, fly_through ? "true" : "false");
+    SPDLOG_INFO("下发飞控指令成功: 上传任务（UploadMission） points.size={} fc_route_speed_m_s={:.2f} fly_through={}",
+                points.size(), normalize_log_zero(config_.fc_route_speed_m_s, 2),
+                fly_through ? "true" : "false");
     {
         std::lock_guard<std::mutex> lock(cache_mutex_);
         cache_.mission_current = 0;
@@ -1145,14 +1148,17 @@ bool FlightControlModule::set_velocity_setpoint(mavsdk::Offboard::VelocityNedYaw
     if (acceleration) {
         SPDLOG_INFO(
             "下发飞控指令成功: Offboard 速度及加速度启动（north_m_s={:.2f} east_m_s={:.2f} "
-            "down_m_s={:.2f} north_m_s2={:.2f} east_m_s2={:.2f} down_m_s2={:.2f} yaw_deg={:.1f}）",
-            velocity.north_m_s, velocity.east_m_s, velocity.down_m_s, acceleration->north_m_s2,
-            acceleration->east_m_s2, acceleration->down_m_s2, velocity.yaw_deg);
+            "down_m_s={:.2f} north_m_s2={:.2f} east_m_s2={:.2f} down_m_s2={:.2f} yaw_deg={:.2f}）",
+            normalize_log_zero(velocity.north_m_s, 2), normalize_log_zero(velocity.east_m_s, 2),
+            normalize_log_zero(velocity.down_m_s, 2), normalize_log_zero(acceleration->north_m_s2, 2),
+            normalize_log_zero(acceleration->east_m_s2, 2), normalize_log_zero(acceleration->down_m_s2, 2),
+            normalize_log_zero(velocity.yaw_deg, 2));
     } else {
         SPDLOG_INFO(
             "下发飞控指令成功: Offboard 速度启动（north_m_s={:.2f} east_m_s={:.2f} "
-            "down_m_s={:.2f} yaw_deg={:.1f}）",
-            velocity.north_m_s, velocity.east_m_s, velocity.down_m_s, velocity.yaw_deg);
+            "down_m_s={:.2f} yaw_deg={:.2f}）",
+            normalize_log_zero(velocity.north_m_s, 2), normalize_log_zero(velocity.east_m_s, 2),
+            normalize_log_zero(velocity.down_m_s, 2), normalize_log_zero(velocity.yaw_deg, 2));
     }
     return true;
 }
@@ -1215,8 +1221,9 @@ bool FlightControlModule::set_attitude(const AttitudeSetpoint& command, std::str
     SPDLOG_INFO(
         "下发飞控指令成功: Offboard 姿态{}（roll_deg={:.2f} pitch_deg={:.2f} "
         "yaw_deg={:.2f} thrust_value={:.3f}）",
-        restarting ? "重新启动" : "启动", attitude_setpoint_.roll_deg, attitude_setpoint_.pitch_deg,
-        attitude_setpoint_.yaw_deg, attitude_setpoint_.thrust_value);
+        restarting ? "重新启动" : "启动", normalize_log_zero(attitude_setpoint_.roll_deg, 2),
+        normalize_log_zero(attitude_setpoint_.pitch_deg, 2), normalize_log_zero(attitude_setpoint_.yaw_deg, 2),
+        normalize_log_zero(attitude_setpoint_.thrust_value, 3));
     return true;
 }
 

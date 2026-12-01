@@ -492,6 +492,9 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     检查所有地理点的 `latitude`、`longitude`、`height`、`altitude`，
     两种控制指令的全部字段、`yaw_rad=nullopt`、`eta_seconds`、`following`、`terminal_confirmed`、
     `handover_ready`。确认 `handover_ready` 变化不结束任务、不切换飞控模式且不产生吊舱指令。
+    检查本项目人工编写的日志摘要中的速度、加速度、角度、角速度和 `eta_seconds` 固定显示 2 位小数，四元数固定显示
+    4 位小数，`thrust_body` 固定显示 3 位小数；舍入为零的负数显示正零。协议 JSON、原始数据和
+    业务计算保持原值及原格式。
     `init/updateTarget` 每次调用均记录；`update` 输入输出成对按 1 Hz 记录，会话首次调用和调用失败立即记录，
     可控时间验证首拍立即记录、500 ms 不增加日志、1000 ms 增加一对日志；不足 1000 ms 时发生 `update` 失败也立即记录，
     stop／begin 后重新首拍记录。算法调用及控制下发仍逐 tick 执行，并通过调用计数核对。

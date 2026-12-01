@@ -28,6 +28,7 @@
 #include "communication/plane_query.h"
 #include "communication/serialization.h"
 #include "communication/zenoh_transport.h"
+#include "core/log_value.h"
 #include "core/log_pattern.h"
 #include "message.h"
 #include "radar_target_filter.h"
@@ -780,7 +781,8 @@ int main(int argc, char** argv) {
             try {
                 if (action.pod.type == plane::model::PodCommandType::SetRate) {
                     SPDLOG_INFO("开始发送吊舱速度: pitchRate_deg_s={:.2f} yawRate_deg_s={:.2f}",
-                                action.pod.pitchRate_deg_s, action.pod.yawRate_deg_s);
+                                plane::core::normalize_log_zero(action.pod.pitchRate_deg_s, 2),
+                                plane::core::normalize_log_zero(action.pod.yawRate_deg_s, 2));
                     auto next = std::chrono::steady_clock::now();
                     const auto end = next + action.pod_rate_duration;
                     do {

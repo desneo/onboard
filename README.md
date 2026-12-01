@@ -210,7 +210,9 @@ tail -f logs/plane.log
 输入包含实际航向的本机状态，规划-only 模式下 `quat_body_to_ned=nullopt`；算法调用及控制下发仍按每个 BT tick 执行。
 `update` 还记录有效的速度加速度指令或姿态四元数与推力，以及 `eta_seconds`、`following` 和
 `terminal_confirmed`、`handover_ready`；`yaw_rad` 为空时显示 `nullopt`，调用失败时显示无有效输出。
-位置和算法字段保持公共接口原名。
+本项目中制导适配层日志摘要中的速度、加速度、角度、角速度和 `eta_seconds` 固定显示 2 位小数，四元数固定显示
+4 位小数，`thrust_body` 固定显示 3 位小数；显示时舍入，舍入为零时不保留负号。
+位置和算法字段保持公共接口原名，协议 JSON、原始数据和业务计算不进行显示舍入。
 机载控制闭环不调用 `getTelemetry()`、`updateGimbal()` 或 `notifyHandoverConfirmed()`；
 `handover_ready` 只供日志观察，不触发任务完成、飞控模式切换或吊舱动作。
 每个被接受的 GCS 目标都立即打印，包含 `trackId`、`timestamp_ms`、`history_size`、`revision` 和完整

@@ -16,6 +16,7 @@
 
 #include "algorithm/midcourse_alg.h"
 #include "communication/communication_events.h"
+#include "core/log_value.h"
 #include "core/time_utils.h"
 
 namespace plane::task {
@@ -46,28 +47,48 @@ std::string history_text(const std::vector<plane::algorithm::TargetMeasurement>&
 std::string command_text(const plane::algorithm::MidcourseCommand& command) {
     if (const auto* value = std::get_if<plane::algorithm::VelocityAccelerationCommand>(&command.value)) {
         return fmt::format(
-            "VelocityAccelerationCommand{{vn_m_s={} ve_m_s={} vd_m_s={} an_m_s2={} ae_m_s2={} ad_m_s2={} yaw_rad={}}}",
-            value->vn_m_s, value->ve_m_s, value->vd_m_s, value->an_m_s2, value->ae_m_s2, value->ad_m_s2,
-            value->yaw_rad ? fmt::format("{}", *value->yaw_rad) : "nullopt");
+            "VelocityAccelerationCommand{{vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} an_m_s2={:.2f} "
+            "ae_m_s2={:.2f} ad_m_s2={:.2f} yaw_rad={}}}",
+            plane::core::normalize_log_zero(value->vn_m_s, 2),
+            plane::core::normalize_log_zero(value->ve_m_s, 2),
+            plane::core::normalize_log_zero(value->vd_m_s, 2),
+            plane::core::normalize_log_zero(value->an_m_s2, 2),
+            plane::core::normalize_log_zero(value->ae_m_s2, 2),
+            plane::core::normalize_log_zero(value->ad_m_s2, 2),
+            value->yaw_rad
+                ? fmt::format("{:.2f}", plane::core::normalize_log_zero(*value->yaw_rad, 2))
+                : "nullopt");
     }
     if (const auto* value = std::get_if<plane::algorithm::AttitudeCommand>(&command.value)) {
-        return fmt::format("AttitudeCommand{{quat_body_to_ned=[{}, {}, {}, {}] thrust_body=[{}, {}, {}]}}",
-                           value->quat_body_to_ned[0], value->quat_body_to_ned[1], value->quat_body_to_ned[2],
-                           value->quat_body_to_ned[3], value->thrust_body[0], value->thrust_body[1], value->thrust_body[2]);
+        return fmt::format(
+            "AttitudeCommand{{quat_body_to_ned=[{:.4f}, {:.4f}, {:.4f}, {:.4f}] "
+            "thrust_body=[{:.3f}, {:.3f}, {:.3f}]}}",
+            plane::core::normalize_log_zero(value->quat_body_to_ned[0], 4),
+            plane::core::normalize_log_zero(value->quat_body_to_ned[1], 4),
+            plane::core::normalize_log_zero(value->quat_body_to_ned[2], 4),
+            plane::core::normalize_log_zero(value->quat_body_to_ned[3], 4),
+            plane::core::normalize_log_zero(value->thrust_body[0], 3),
+            plane::core::normalize_log_zero(value->thrust_body[1], 3),
+            plane::core::normalize_log_zero(value->thrust_body[2], 3));
     }
     return "<无指令>";
 }
 
 std::string quaternion_text(const std::optional<std::array<double, 4>>& value) {
     if (!value) return "nullopt";
-    return fmt::format("[{}, {}, {}, {}]", (*value)[0], (*value)[1], (*value)[2], (*value)[3]);
+    return fmt::format("[{:.4f}, {:.4f}, {:.4f}, {:.4f}]",
+                       plane::core::normalize_log_zero((*value)[0], 4),
+                       plane::core::normalize_log_zero((*value)[1], 4),
+                       plane::core::normalize_log_zero((*value)[2], 4),
+                       plane::core::normalize_log_zero((*value)[3], 4));
 }
 
 std::string output_text(const plane::algorithm::MidCourseOutput& output) {
     return fmt::format(
-        "{{cmd={{mode={} value={}}} eta_seconds={} following={} terminal_confirmed={} handover_ready={}}}",
-        magic_enum::enum_name(output.cmd.mode), command_text(output.cmd), output.eta_seconds, output.following,
-        output.terminal_confirmed, output.handover_ready);
+        "{{cmd={{mode={} value={}}} eta_seconds={:.2f} following={} terminal_confirmed={} handover_ready={}}}",
+        magic_enum::enum_name(output.cmd.mode), command_text(output.cmd),
+        plane::core::normalize_log_zero(output.eta_seconds, 2), output.following, output.terminal_confirmed,
+        output.handover_ready);
 }
 
 }  // namespace
@@ -214,51 +235,66 @@ struct MidcourseController::Impl {
         }
         SPDLOG_INFO(
             "中制导算法 MidcourseAlgorithm::init 输入: history={} ned_ref={} trackId={} use_px4_limits={} "
-            "max_horizontal_speed_m_s={} max_climb_speed_m_s={} max_descent_speed_m_s={} "
-            "vehicle_mass_kg={} max_thrust_n={} cmd_accel_max_m_s2={} update_dt_s={} "
+            "max_horizontal_speed_m_s={:.2f} max_climb_speed_m_s={:.2f} max_descent_speed_m_s={:.2f} "
+            "vehicle_mass_kg={} max_thrust_n={} cmd_accel_max_m_s2={:.2f} update_dt_s={} "
             "target_invalid_grace_s={} control_output_mode={} "
-            "hover_brake_accel_m_s2={} yaw_mode={} yaw_rate_max_deg_s={} enable_internal_terminal_confirmation={} "
-            "seeker_type={} gimbal.mount_yaw_rad={} gimbal.mount_pitch_rad={} "
-            "gimbal.az_min_rad={} gimbal.az_max_rad={} gimbal.el_min_rad={} gimbal.el_max_rad={} "
-            "gimbal.az_rate_max_rad_s={} gimbal.el_rate_max_rad_s={} gimbal.state_timeout_s={} "
-            "half_fov_deg={} r_capture_min_m={} r_capture_max_m={} r_capture_nominal_m={} capture_discount={} "
-            "sigma_dot_max_deg_s={} speed_ratio={} tol_pos_m={} tol_vel_m={} tol_accel_m_s2={} min_altitude_m={} "
+            "hover_brake_accel_m_s2={:.2f} yaw_mode={} yaw_rate_max_deg_s={:.2f} "
+            "enable_internal_terminal_confirmation={} "
+            "seeker_type={} gimbal.mount_yaw_rad={:.2f} gimbal.mount_pitch_rad={:.2f} "
+            "gimbal.az_min_rad={:.2f} gimbal.az_max_rad={:.2f} gimbal.el_min_rad={:.2f} "
+            "gimbal.el_max_rad={:.2f} gimbal.az_rate_max_rad_s={:.2f} gimbal.el_rate_max_rad_s={:.2f} "
+            "gimbal.state_timeout_s={} "
+            "half_fov_deg={:.2f} r_capture_min_m={} r_capture_max_m={} r_capture_nominal_m={} capture_discount={} "
+            "sigma_dot_max_deg_s={:.2f} speed_ratio={} tol_pos_m={} tol_vel_m={:.2f} "
+            "tol_accel_m_s2={:.2f} min_altitude_m={} "
             "use_cost_search={} w_time={} w_speed={} w_accel={} platform_direction_count={} "
             "handover_terminal_weight={} replan_period_s={} replan_freeze_s={} mode_hysteresis={} "
             "mode_dwell_s={} anchor_smooth_max_m={} anchor_smooth_speed_k={} "
-            "track_gain_k={} track_gain_d={} track_max_corr={} recovery_gain_k={} recovery_margin_m={} "
-            "recovery_exit_hold_s={} recovery_vz_deadband_m_s={} recovery_altitude_tolerance_m={} "
+            "track_gain_k={} track_gain_d={} track_max_corr={:.2f} recovery_gain_k={} recovery_margin_m={} "
+            "recovery_exit_hold_s={} recovery_vz_deadband_m_s={:.2f} recovery_altitude_tolerance_m={} "
             "follow_gain_k={} follow_filter_a={} follow_vel_tau_s={} "
-            "confirm_boresight_deg={} confirm_rate_deg_s={} confirm_hold_s={} "
+            "confirm_boresight_deg={:.2f} confirm_rate_deg_s={:.2f} confirm_hold_s={} "
             "handover_ready_hold_s={} handover_ready_exit_scale={}",
             history_text(measurements), geo_text(own.startPos), locked_track_id, config.midcourse_use_px4_limits,
-            algorithm_config.max_horizontal_speed_m_s, algorithm_config.max_climb_speed_m_s,
-            algorithm_config.max_descent_speed_m_s, algorithm_config.vehicle_mass_kg, algorithm_config.max_thrust_n,
-            algorithm_config.cmd_accel_max_m_s2, algorithm_config.update_dt_s,
+            plane::core::normalize_log_zero(algorithm_config.max_horizontal_speed_m_s, 2),
+            plane::core::normalize_log_zero(algorithm_config.max_climb_speed_m_s, 2),
+            plane::core::normalize_log_zero(algorithm_config.max_descent_speed_m_s, 2),
+            algorithm_config.vehicle_mass_kg, algorithm_config.max_thrust_n,
+            plane::core::normalize_log_zero(algorithm_config.cmd_accel_max_m_s2, 2), algorithm_config.update_dt_s,
             algorithm_config.target_invalid_grace_s, static_cast<int>(algorithm_config.control_output_mode),
-            algorithm_config.hover_brake_accel_m_s2, algorithm_config.yaw_mode,
-            algorithm_config.yaw_rate_max_deg_s, algorithm_config.enable_internal_terminal_confirmation,
-            magic_enum::enum_name(algorithm_config.seeker_type), algorithm_config.gimbal.mount_yaw_rad,
-            algorithm_config.gimbal.mount_pitch_rad, algorithm_config.gimbal.az_min_rad,
-            algorithm_config.gimbal.az_max_rad, algorithm_config.gimbal.el_min_rad,
-            algorithm_config.gimbal.el_max_rad, algorithm_config.gimbal.az_rate_max_rad_s,
-            algorithm_config.gimbal.el_rate_max_rad_s, algorithm_config.gimbal.state_timeout_s,
-            algorithm_config.half_fov_deg, algorithm_config.r_capture_min_m, algorithm_config.r_capture_max_m,
+            plane::core::normalize_log_zero(algorithm_config.hover_brake_accel_m_s2, 2), algorithm_config.yaw_mode,
+            plane::core::normalize_log_zero(algorithm_config.yaw_rate_max_deg_s, 2),
+            algorithm_config.enable_internal_terminal_confirmation, magic_enum::enum_name(algorithm_config.seeker_type),
+            plane::core::normalize_log_zero(algorithm_config.gimbal.mount_yaw_rad, 2),
+            plane::core::normalize_log_zero(algorithm_config.gimbal.mount_pitch_rad, 2),
+            plane::core::normalize_log_zero(algorithm_config.gimbal.az_min_rad, 2),
+            plane::core::normalize_log_zero(algorithm_config.gimbal.az_max_rad, 2),
+            plane::core::normalize_log_zero(algorithm_config.gimbal.el_min_rad, 2),
+            plane::core::normalize_log_zero(algorithm_config.gimbal.el_max_rad, 2),
+            plane::core::normalize_log_zero(algorithm_config.gimbal.az_rate_max_rad_s, 2),
+            plane::core::normalize_log_zero(algorithm_config.gimbal.el_rate_max_rad_s, 2),
+            algorithm_config.gimbal.state_timeout_s,
+            plane::core::normalize_log_zero(algorithm_config.half_fov_deg, 2),
+            algorithm_config.r_capture_min_m, algorithm_config.r_capture_max_m,
             algorithm_config.r_capture_nominal_m, algorithm_config.capture_discount,
-            algorithm_config.sigma_dot_max_deg_s, algorithm_config.speed_ratio, algorithm_config.tol_pos_m,
-            algorithm_config.tol_vel_m, algorithm_config.tol_accel_m_s2, algorithm_config.min_altitude_m,
+            plane::core::normalize_log_zero(algorithm_config.sigma_dot_max_deg_s, 2), algorithm_config.speed_ratio,
+            algorithm_config.tol_pos_m, plane::core::normalize_log_zero(algorithm_config.tol_vel_m, 2),
+            plane::core::normalize_log_zero(algorithm_config.tol_accel_m_s2, 2), algorithm_config.min_altitude_m,
             algorithm_config.use_cost_search, algorithm_config.w_time, algorithm_config.w_speed,
             algorithm_config.w_accel, algorithm_config.platform_direction_count,
             algorithm_config.handover_terminal_weight, algorithm_config.replan_period_s,
             algorithm_config.replan_freeze_s, algorithm_config.mode_hysteresis, algorithm_config.mode_dwell_s,
             algorithm_config.anchor_smooth_max_m, algorithm_config.anchor_smooth_speed_k,
-            algorithm_config.track_gain_k, algorithm_config.track_gain_d, algorithm_config.track_max_corr,
+            algorithm_config.track_gain_k, algorithm_config.track_gain_d,
+            plane::core::normalize_log_zero(algorithm_config.track_max_corr, 2),
             algorithm_config.recovery_gain_k, algorithm_config.recovery_margin_m,
-            algorithm_config.recovery_exit_hold_s, algorithm_config.recovery_vz_deadband_m_s,
+            algorithm_config.recovery_exit_hold_s,
+            plane::core::normalize_log_zero(algorithm_config.recovery_vz_deadband_m_s, 2),
             algorithm_config.recovery_altitude_tolerance_m,
             algorithm_config.follow_gain_k, algorithm_config.follow_filter_a,
-            algorithm_config.follow_vel_tau_s, algorithm_config.confirm_boresight_deg,
-            algorithm_config.confirm_rate_deg_s, algorithm_config.confirm_hold_s,
+            algorithm_config.follow_vel_tau_s,
+            plane::core::normalize_log_zero(algorithm_config.confirm_boresight_deg, 2),
+            plane::core::normalize_log_zero(algorithm_config.confirm_rate_deg_s, 2), algorithm_config.confirm_hold_s,
             algorithm_config.handover_ready_hold_s, algorithm_config.handover_ready_exit_scale);
         error.clear();
         const bool initialized_algorithm = session->algorithm.init(measurements, own.startPos, algorithm_config, error);
@@ -412,10 +448,13 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     if (!updated || !last_update_log_ms || now - *last_update_log_ms >= kUpdateLogIntervalMs) {
         SPDLOG_INFO(
             "中制导算法 MidcourseAlgorithm::update 输入: "
-            "vehicle={{geoPos={} startPos={} vn_m_s={} ve_m_s={} vd_m_s={} yaw_rad={} "
+            "vehicle={{geoPos={} startPos={} vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} yaw_rad={:.2f} "
             "quat_body_to_ned={}}}",
-            geo_text(vehicle.geoPos), geo_text(vehicle.startPos), vehicle.vn_m_s, vehicle.ve_m_s, vehicle.vd_m_s,
-            *vehicle.yaw_rad, quaternion_text(vehicle.quat_body_to_ned));
+            geo_text(vehicle.geoPos), geo_text(vehicle.startPos),
+            plane::core::normalize_log_zero(vehicle.vn_m_s, 2),
+            plane::core::normalize_log_zero(vehicle.ve_m_s, 2),
+            plane::core::normalize_log_zero(vehicle.vd_m_s, 2),
+            plane::core::normalize_log_zero(*vehicle.yaw_rad, 2), quaternion_text(vehicle.quat_body_to_ned));
         SPDLOG_INFO("中制导算法 MidcourseAlgorithm::update 输出: 返回值={} output={} error={}", updated,
                     updated ? output_text(output) : "<无有效输出>", error);
         last_update_log_ms = now;

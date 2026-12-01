@@ -115,7 +115,7 @@ plane::model::GcsTarget target(int index) {
 
 void require_fields(const std::string& text, const std::vector<std::string>& fields) {
     for (const auto& field : fields) {
-        require(text.find(field) != std::string::npos, "算法日志缺少字段或原始值: " + field);
+        require(text.find(field) != std::string::npos, "算法日志缺少字段或期望值: " + field);
     }
 }
 
@@ -178,15 +178,18 @@ bool MidcourseAlgorithm::update(const MidcourseVehicleState&, MidCourseOutput& o
     }
     output.cmd.mode = impl_->mode;
     if (impl_->mode == MidcourseControlMode::VelocityAcceleration) {
-        VelocityAccelerationCommand command{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, std::nullopt};
-        if (!algorithm_calls.omit_yaw) command.yaw_rad = 0.7;
+        VelocityAccelerationCommand command{0.009278524384440798, 0.27982782173076415,
+                                            0.013101633880611299, 0.006265106536505695,
+                                            0.4904096053615025, -0.0014927602889805757, std::nullopt};
+        if (!algorithm_calls.omit_yaw) command.yaw_rad = 1.5376504939768798;
         output.cmd.value = command;
     } else {
         AttitudeCommand command;
-        command.thrust_body[2] = 0.3;
+        command.quat_body_to_ned = {0.70710678, -0.00001, 0.0, 0.70710678};
+        command.thrust_body = {-0.0001, 0.0, 0.34567};
         output.cmd.value = command;
     }
-    output.eta_seconds = 12.5;
+    output.eta_seconds = 41.447048715550814;
     output.following = true;
     output.terminal_confirmed = false;
     output.handover_ready = true;
@@ -210,7 +213,12 @@ int main() {
         config.midcourse_algorithm.update_dt_s = config.bt_tick_period_s();
         config.midcourse_algorithm.seeker_type = plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
         config.midcourse_algorithm.enable_internal_terminal_confirmation = false;
-        config.midcourse_algorithm.gimbal.mount_yaw_rad = 0.1;
+        config.midcourse_algorithm.max_horizontal_speed_m_s = 30.126;
+        config.midcourse_algorithm.max_climb_speed_m_s = 5.004;
+        config.midcourse_algorithm.max_descent_speed_m_s = 5.006;
+        config.midcourse_algorithm.cmd_accel_max_m_s2 = 5.126;
+        config.midcourse_algorithm.yaw_rate_max_deg_s = 30.126;
+        config.midcourse_algorithm.gimbal.mount_yaw_rad = -0.001;
         config.midcourse_algorithm.gimbal.mount_pitch_rad = 1.2;
         config.midcourse_algorithm.gimbal.az_min_rad = -1.1;
         config.midcourse_algorithm.gimbal.az_max_rad = 1.1;
@@ -232,9 +240,9 @@ int main() {
         state.value.geoPos = target(0).geoPos;
         state.value.geoPos.latitude = -30.12345678;
         state.value.startPos = target(1).geoPos;
-        state.value.vn_m_s = 7.0;
-        state.value.ve_m_s = 8.0;
-        state.value.vd_m_s = 9.0;
+        state.value.vn_m_s = 7.124F;
+        state.value.ve_m_s = -0.001F;
+        state.value.vd_m_s = 9.996F;
         state.value.yaw_deg = 42.0F;
         plane::target::TargetStore store(events, config);
         require(store.start(), "日志测试目标缓存启动失败");
@@ -279,21 +287,25 @@ int main() {
                     sink->matching("::updateTarget 输出:").size() == 2,
                 "updateTarget 日志不应跟随 update 降频");
         const auto velocity_output = sink->matching("::update 输出:").front().text;
-        require_fields(velocity_output, {"mode=VelocityAcceleration", "VelocityAccelerationCommand{", "vn_m_s=1",
-                                        "ve_m_s=2", "vd_m_s=3", "an_m_s2=4", "ae_m_s2=5", "ad_m_s2=6",
-                                        "yaw_rad=0.7", "eta_seconds=12.5", "following=true",
+        require_fields(velocity_output, {"mode=VelocityAcceleration", "VelocityAccelerationCommand{", "vn_m_s=0.01",
+                                        "ve_m_s=0.28", "vd_m_s=0.01", "an_m_s2=0.01", "ae_m_s2=0.49", "ad_m_s2=0.00",
+                                        "yaw_rad=1.54", "eta_seconds=41.45", "following=true",
                                         "terminal_confirmed=false", "handover_ready=true", "返回值=true", "error="});
+        require(velocity_output.find("-0.00") == std::string::npos, "两位小数日志不应保留负零");
         require_fields(sink->matching("::update 输入:").front().text,
                        {"geoPos={latitude=-30.123457 longitude=120.000000 height=20.0 altitude=300.0}", "startPos={latitude=",
-                        "vn_m_s=7", "ve_m_s=8", "vd_m_s=9", "yaw_rad=", "quat_body_to_ned=nullopt"});
+                        "vn_m_s=7.12", "ve_m_s=0.00", "vd_m_s=10.00", "yaw_rad=0.73",
+                        "quat_body_to_ned=nullopt"});
         const auto init_input = sink->matching("::init 输入:").front().text;
         require_fields(init_input,
                        {"history=[", "timestamp_ms=1800000020000", "timestamp_ms=1800000039000", "ned_ref={",
-                        "max_horizontal_speed_m_s=", "update_dt_s=", "recovery_vz_deadband_m_s=0.1",
+                        "max_horizontal_speed_m_s=30.13", "max_climb_speed_m_s=5.00",
+                        "max_descent_speed_m_s=5.01", "cmd_accel_max_m_s2=5.13", "update_dt_s=",
+                        "yaw_rate_max_deg_s=30.13", "recovery_vz_deadband_m_s=0.10",
                         "recovery_altitude_tolerance_m=0.3", "confirm_hold_s=", "seeker_type=TwoAxisGimbal",
-                        "gimbal.mount_yaw_rad=0.1", "gimbal.mount_pitch_rad=1.2", "gimbal.az_min_rad=-1.1",
-                        "gimbal.az_max_rad=1.1", "gimbal.el_min_rad=-1.2", "gimbal.el_max_rad=0.4",
-                        "gimbal.az_rate_max_rad_s=0.8", "gimbal.el_rate_max_rad_s=0.7",
+                        "gimbal.mount_yaw_rad=0.00", "gimbal.mount_pitch_rad=1.20", "gimbal.az_min_rad=-1.10",
+                        "gimbal.az_max_rad=1.10", "gimbal.el_min_rad=-1.20", "gimbal.el_max_rad=0.40",
+                        "gimbal.az_rate_max_rad_s=0.80", "gimbal.el_rate_max_rad_s=0.70",
                         "gimbal.state_timeout_s=0.25", "platform_direction_count=12",
                         "handover_terminal_weight=2.5", "mode_hysteresis=1.8", "mode_dwell_s=4",
                         "anchor_smooth_max_m=17", "anchor_smooth_speed_k=1.5",
@@ -316,8 +328,9 @@ int main() {
                     sink->matching("::init 输出:").size() == 2,
                 "每次 init 调用都应记录完整输入输出");
         require_fields(sink->matching("::update 输出:").back().text,
-                       {"mode=Attitude", "AttitudeCommand{", "quat_body_to_ned=[1, 0, 0, 0]",
-                        "thrust_body=[0, 0, 0.3]", "返回值=true"});
+                       {"mode=Attitude", "AttitudeCommand{",
+                        "quat_body_to_ned=[0.7071, 0.0000, 0.0000, 0.7071]",
+                        "thrust_body=[0.000, 0.000, 0.346]", "返回值=true"});
 
         // 上次记录后仅经过 1 毫秒，update 失败仍须立即成对记录原始错误。
         algorithm_calls.fail_update = true;
