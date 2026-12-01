@@ -61,9 +61,10 @@ Camera Control 管理吊舱生命周期和命令调度，按 `pod_model` 选择 
 直接链接 `libmidcourse_alg.so`，不通过 Plugin Management 或 Pluma 加载。构建及运行不依赖
 OpenCV、RGA、Pluma 或 RKNN。
 默认 `TwoAxisGimbal` 策略只使用 D75 静态能力做交班候选规划；Midcourse Controller 不依赖 Camera Control，
-不调用 `updateGimbal()` 或 `notifyHandoverConfirmed()`。算法输出的 `handover_ready` 只进入结构化日志。
+不调用 `updateGimbal()` 或 `notifyHandoverConfirmed()`。算法输出的 `handover_ready` 与飞控末制导准备状态共同触发交班。
 通用 Plugin Management 模块保留在 `src/plugin`，当前为空实现，仅接入模块生命周期，供后续插件扩展。
-`AntiUav` 只编排 Arm／Takeoff／WaitTarget／Midcourse，不包含视觉或末制导；独立飞行指令保持可用。
+`AntiUav` 编排 Arm／Takeoff／WaitTarget／Midcourse／TerminalGuidance，不包含本地视觉或飞控内部末制导算法；
+独立飞行指令保持可用。
 
 | 模块 | 主要职责 |
 | --- | --- |
@@ -72,11 +73,12 @@ OpenCV、RGA、Pluma 或 RKNN。
 | Communication | Zenoh 收发、报文序列化、确认重试和状态上报 |
 | UAV State Management | 本机、友机和地面站链路的最新状态 |
 | StateMonitor | 安全状态监测和告警 |
-| Flight Control | PX4/MAVSDK 连接、遥测、连接后参数预读缓存、飞行动作和 NED 速度加速度／Attitude Offboard 下发 |
+| Flight Control | PX4/MAVSDK 连接、遥测、连接后参数预读缓存、飞行动作、Offboard 下发及末制导 MAVLink 状态／命令适配 |
 | Task Scheduler | Task 与独立 Command 的唯一仲裁者 |
 | Task Execution Engine | 创建并运行任务树和指令树 |
 | Target Management | 雷达／地面站目标的最新值与按配置保留的严格递增历史 |
 | Midcourse Controller | 会话内持有聚合门面 `MidcourseAlgorithm`，完成初始化、输入量测、读取飞控指令和记录规划状态，不控制吊舱 |
+| TerminalGuidance 节点 | 依据飞控打击状态完成启动确认、运行监测、任务终态映射和清理，不实现末制导算法 |
 | Camera Control | 相机链路、状态和控制能力 |
 | Geographic Tool | 地理距离和方位计算 |
 
@@ -254,12 +256,25 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
   单调接收时间；重复或乱序数据不递增 revision。`TargetStoreApi::gcs_target_updates_after` 返回反无任务 revision
   快照后的锁定航迹数据和最后接收时刻。
   `[midcourse].target_timeout_ms` 必填正整数，单位为毫秒。`WaitTarget` 在 Midcourse 前只使用 revision
-  快照后的数据等待首帧，并按最后接收时间检查新鲜度；零帧或只有陈旧帧时不创建中制导会话。
+  快照后的数据等待首帧，并按最后接收时间判断数据是否仍在有效期内；零帧或只有已超时帧时不创建中制导会话。
   随后每帧被本次任务接受的锁定航迹数据刷新计时；
   重复、乱序和其他航迹既不进入本次初始化数据集，也不刷新计时。
   严格超过阈值时由 BT tick 返回失败，沿用执行引擎清理、取消目标需求和 `Failed` 上报链路。
   收齐本次任务 N 帧后才调用算法初始化并启动 Offboard；30 秒初始化上限从进入 Midcourse 起独立生效。
   这些检查覆盖初始化等待，不扩展到 Arm／Takeoff；目标管理的 2 秒接收提示和算法预测宽限期保持各自职责。
+- Flight Control 使用标准 MAVLink `TUNNEL` 适配飞控末制导 uORB。状态应用负载为 `ready/state`，命令应用负载为
+  `desired_state`；完整契约见
+  [`../../common/docs/onboard-px4-terminal-guidance.md`](../../common/docs/onboard-px4-terminal-guidance.md)。状态使用
+  `payload_type=32768` 和 2 字节 `[ready,state]`，命令使用 `payload_type=32769`
+  和 1 字节 `[desired_state]`。`state` 依次定义 `NotStarted/Striking/Succeeded/Failed`，`desired_state`
+  定义 `Stop/Start`。状态缓存绑定飞控连接代次并记录本机单调接收时间，连接变化立即使旧状态失效。
+- 中末制导交班在一个 BT tick 内完成最后一帧中制导下发、停止 MAVSDK 设定值重发和首个 `Start`，保持 PX4
+  Offboard 供飞控末制导接管。`TerminalGuidance` 负责 50 ms 命令重试，按 `[terminal_guidance]` 配置判断状态有效期、
+  启动确认、运行状态更新和停止清理超时，并映射 `Succeeded/Failed` 任务终态。所有退出路径先发 `Stop`，
+  再清理机载设定值；普通停止进入 Hold，人工接管保留飞控实际模式。只有首次 `Stop` 后收到的
+  `NotStarted` 才构成停止确认。Midcourse 初始化
+  前若已经缓存 `NotStarted`，则持续重发满清理窗口，除非状态先变化再恢复。Midcourse 初始化算法和启动
+  Offboard 前还须确认当前有效状态为 `NotStarted`，防止上一任务未停止的末制导与新中制导并发写入。
 - Task Execution Engine 在成功创建 `AntiUav` 任务树后、启动执行线程前声明目标需求，
   在停止、替换、接管、失败、完成及退出时取消需求；取消必须先于等待执行线程退出。
   `TargetStoreApi::set_required_gcs_target` 以 `nullopt` 取消、空字符串表示自动模式、非空字符串指定航迹。
@@ -370,7 +385,8 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 | GCS 目标历史 | 按 `midcourse.target_history_size` 为每个目标全局保留最近 N 条；Midcourse 初始化仅使用本次会话进入后重新收到的 N 条 |
 | 中制导集成 | 引用 `common_include/algorithm/midcourse_alg.h`，直连带 SONAME 的 `libmidcourse_alg.so`，不使用 Pluma |
 | 中制导输出 | 读取 `MidCourseOutput`，按指令类型使用 NED 速度和加速度前馈或 Attitude Offboard；飞控层转换单位及 MAVSDK 设定值格式，先发设定值再启动 Offboard |
-| 平台式规划边界 | `TwoAxisGimbal` 只消费 D75 静态能力并记录 `handover_ready`；不读取云台状态、不下发云台指令、不确认末制导交班 |
+| 平台式规划边界 | `TwoAxisGimbal` 只消费 D75 静态能力并输出 `handover_ready`；不读取云台状态或下发云台指令，交班还须取得当前连接内有效的飞控准备状态 |
+| 末制导交互 | 标准 MAVLink `TUNNEL` 承载最小状态和命令；飞控算法通过专用 uORB 解耦，SITL 模拟模块使用相同契约 |
 | 雷达友机过滤 | 友机状态来自 Zenoh；只过滤门限内实际匹配航迹，友机未出现在雷达帧中不阻塞靶机 |
 
 重大决策变化时应在本节补充背景、选择、替代方案和影响，不得只修改代码。

@@ -14,10 +14,15 @@ bool MidcourseNode::dispatch(std::string& error) {
 
 BT::NodeStatus MidcourseNode::checkFinish() {
     std::string error;
-    if (controller_->tick(error) == MidcourseController::TickResult::Failure) {
+    const auto result = controller_->tick(error);
+    if (result == MidcourseController::TickResult::Failure) {
         SPDLOG_ERROR("中段制导失败: {}", error);
         record_failure(error);
         return BT::NodeStatus::FAILURE;
+    }
+    if (result == MidcourseController::TickResult::Handover) {
+        controller_->stop();
+        return BT::NodeStatus::SUCCESS;
     }
     return BT::NodeStatus::RUNNING;
 }
@@ -25,7 +30,6 @@ BT::NodeStatus MidcourseNode::checkFinish() {
 void MidcourseNode::onHalted() {
     FlightActionNode::onHalted();
     controller_->stop();
-    flight_control_->clear_offboard();
 }
 
 bool MidcourseNode::timeout_enabled() const { return false; }

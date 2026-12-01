@@ -177,10 +177,12 @@
 
 ## 5. 反无人机任务
 
-本版本恢复 `AntiUav` 的中制导阶段，不恢复本地视觉和末制导：
+`AntiUav` 编排中制导与飞控末制导交班，不恢复本地视觉处理。末制导开始条件和控制算法由飞控负责，
+机载负责交班条件组合、命令下发和打击状态跟踪：
 
 - 已在空中时先执行 `WaitTarget`，未在空中则按解锁状态执行 Arm／Takeoff 后执行 `WaitTarget`；
-  只有收到任务启动 revision 之后且未超时的有效首帧，才进入 Midcourse；
+  只有收到任务启动 revision 之后且未超时的有效首帧，才进入 Midcourse；Midcourse 完成交班后进入
+  `TerminalGuidance`；
 - 指定 `targetTrackId` 时锁定该航迹；未指定时只允许自动锁定唯一候选，多个候选必须失败；
 - `[midcourse].target_history_size` 配置每航迹目标历史缓存帧数，同时作为中制导初始化所需的本次任务有效帧数 N。
   必须填写 5～30 的整数。执行引擎在反无任务启动时记录目标版本，任务启动前缓存不参与中制导算法初始化；
@@ -198,7 +200,7 @@
   设置 `use_px4_limits = true` 时使用 Flight Control 在连接后读取的 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、
   `MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 缓存值。断连时缓存失效，重连后重新读取；
 - 随包配置使用 `seeker_type = TwoAxisGimbal`，以 D75 的安装角、机械角限位和角速度能力约束交班候选。
-  该模式只验证中制导规划和飞行控制输出：机载不调用 `updateGimbal()`，不从 Camera Control 读取云台状态，
+  该模式不接入吊舱闭环：机载不调用 `updateGimbal()`，不从 Camera Control 读取云台状态，
   不下发吊舱角度指令；`gimbal.state_timeout_s` 保留为公共配置但不参与当前控制闭环；
 - `update_dt_s` 须与行为树 tick 周期的秒值一致。省略时使用行为树 tick 周期；
 - 中制导应用 INI 或 PX4 限值后提前校验实际使用的 `MidCourseConfig`；本次任务的 N 帧数据就绪后调用聚合门面初始化，
@@ -223,10 +225,27 @@
   `AntiUav` 任务失败，停止 Offboard、清空设定值、
   重置中制导会话、取消目标需求并上报 `TaskState::Failed`；恢复收到目标数据不会恢复旧任务。
   30 秒初始化数据收集上限继续生效，目标更新超时可提前结束等待；
-- 算法内部末端确认保持关闭，机载不调用 `notifyHandoverConfirmed()`。`handover_ready` 只作为平台式规划状态
-  写入日志，不触发任务完成、飞控模式切换或吊舱动作。机载持续执行中制导任务，直到目标更新超时、
-  任务失败、Task Stop、新控制内容、人工接管或进程退出；
-- Stop、任务替换、人工接管及异常退出必须停止 Offboard 下发、清空设定值并重置中制导会话。人工接管时保留飞控实际模式。
+- 算法内部末端确认保持关闭，机载不调用 `notifyHandoverConfirmed()`。只有本 tick 中制导输出
+  `handover_ready=true`，且飞控末制导状态属于当前连接、距最后接收不超过
+  `terminal_guidance.status_validity_ms`（随包 200 ms）、
+  `ready=true/state=NotStarted` 时才允许交班；
+- 交班 tick 必须先下发本周期最后一帧中制导设定值，再停止机载设定值定时重发并发送 `Start`，但不主动退出
+  PX4 Offboard。任务随后进入 `TerminalGuidance`，不得让中制导和末制导持续并发写入控制设定值；
+- 飞控通过标准 MAVLink `TUNNEL` 周期上报 `ready/state`，应用负载只包含这两个字段；机载通过同一通道下发
+  只包含 `desired_state` 的 `Start/Stop`。命令为幂等期望状态，不增加业务序号或独立 ACK；
+- 打击状态包括 `NotStarted`、`Striking`、`Succeeded` 和 `Failed`。机载每 50 ms 重发 `Start`，超过
+  `terminal_guidance.start_timeout_ms`（随包 200 ms）未进入 `Striking` 则失败；`Striking` 保持任务执行中，
+  `Succeeded` 完成任务，`Failed` 或状态超过 `terminal_guidance.status_timeout_ms`（随包 1000 ms）未更新使任务失败；
+- 飞控连接代次变化时旧打击状态立即失效。飞控只有收到新的末制导 uORB 状态后才允许按
+  `DYT_TG_STAT_HZ` 限频上报，不得用缓存状态掩盖算法停发；该参数默认 20 Hz，是本功能唯一新增的 PX4 参数；
+- Stop、任务替换及异常退出必须先幂等发送 `Stop`，再执行 Offboard 清理并进入 Hold；人工接管同样发送
+  `Stop` 和清理机载设定值，但保留飞控实际模式，不得主动进入 Hold。`Stop` 每 50 ms
+  重发，最长 `terminal_guidance.stop_timeout_ms`（随包 200 ms）或收到首次 `Stop` 之后发布的 `NotStarted`，
+  不得把清理前缓存的 `NotStarted` 当作确认；清理前已经为 `NotStarted` 时仍须在整个清理窗口重发，除非
+  先观察到非 `NotStarted` 再恢复为 `NotStarted`。下一任务启动中制导前必须再次确认当前有效状态为
+  `NotStarted`，否则任务失败且不得启动 Offboard。中制导会话和设定值缓存同步清理；
+- 末制导算法未交付时，PX4 SITL 使用 `dyt_tg_sim` 按正式 uORB 契约模拟成功、失败、启动超时和状态更新超时。
+  模拟模块不进入实机启动配置，也不作为生产降级能力。
 
 ## 6. 图像职责边界与目标管理
 
@@ -363,7 +382,7 @@
 - 任务优先级、暂停恢复、队列或并行执行；
 - 历史任务查询；
 - 雷达坐标转换、目标轨迹平滑或视觉目标地理定位；
-- 中制导对吊舱的闭环角度控制和末制导交班；
+- 中制导对吊舱的闭环角度控制，以及飞控内部的末制导开始条件和控制算法；
 - 盘旋半径、电子围栏和禁飞区；
 - 电量百分比；
 - 固定 CPU、内存、延迟或吞吐量指标。

@@ -2,6 +2,7 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -24,6 +25,7 @@ struct AlgorithmCalls {
     int update_target = 0;
     bool fail_update = false;
     bool omit_yaw = false;
+    bool handover_ready = true;
     std::int64_t init_advance_ms = 0;
     std::int64_t update_advance_ms = 0;
 } algorithm_calls;
@@ -63,6 +65,11 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
    public:
     int velocity_calls = 0;
     int attitude_calls = 0;
+    int release_calls = 0;
+    int start_terminal_calls = 0;
+    std::uint64_t last_start_link_generation = 0;
+    std::vector<std::string> operations;
+    std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_status;
     bool arm(std::string&) override { return true; }
     bool disarm(std::string&) override { return true; }
     bool takeoff(float, std::string&) override { return true; }
@@ -76,14 +83,29 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
                                        std::string&) override {
         ++velocity_calls;
+        operations.emplace_back("setpoint");
         return true;
     }
     bool set_attitude(const plane::flight_control::AttitudeSetpoint&, std::string&) override {
         ++attitude_calls;
+        operations.emplace_back("setpoint");
         return true;
     }
     bool get_cached_flight_control_params(plane::flight_control::FlightControlParams&, std::string&) const override {
         return false;
+    }
+    std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_guidance_status() const override {
+        return terminal_status;
+    }
+    bool start_terminal_guidance(std::uint64_t expected_link_generation, std::string&) override {
+        ++start_terminal_calls;
+        last_start_link_generation = expected_link_generation;
+        operations.emplace_back("start");
+        return true;
+    }
+    void release_offboard_setpoints() override {
+        ++release_calls;
+        operations.emplace_back("release");
     }
     void clear_offboard() override {}
     std::string link_state() const override { return "connected"; }
@@ -192,7 +214,7 @@ bool MidcourseAlgorithm::update(const MidcourseVehicleState&, MidCourseOutput& o
     output.eta_seconds = 41.447048715550814;
     output.following = true;
     output.terminal_confirmed = false;
-    output.handover_ready = true;
+    output.handover_ready = algorithm_calls.handover_ready;
     error.clear();
     return true;
 }
@@ -236,6 +258,9 @@ int main() {
         config.midcourse_algorithm.handover_ready_hold_s = 0.75;
         config.midcourse_algorithm.handover_ready_exit_scale = 1.2;
         FakeFlightControl flight;
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
         FakeStateStore state;
         state.value.geoPos = target(0).geoPos;
         state.value.geoPos.latitude = -30.12345678;
@@ -393,6 +418,64 @@ int main() {
                 "update 耗时跨过阈值后仍下发控制");
         require_update_pairs(*sink,
                              {1'000'000, 1'001'000, 1'001'001, 1'001'002, 1'001'003, 1'003'011});
+        controller.stop();
+
+        // handover_ready 只表示中制导侧允许交班；飞控状态必须有效、ready 且为 NotStarted。
+        algorithm_calls.update_advance_ms = 0;
+        algorithm_calls.omit_yaw = false;
+        algorithm_calls.handover_ready = false;
+        config.midcourse_target_timeout_ms = 5000;
+        config.midcourse_algorithm.control_output_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
+        test_now_ms = 1'004'000;
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
+        require(controller.begin("log-target", store.gcs_target_revision(), error), "交班条件测试会话启动失败");
+        publish_session_history();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "交班条件测试初始化失败: " + error);
+        algorithm_calls.handover_ready = true;
+        flight.terminal_status.reset();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "没有飞控末制导状态时不得交班");
+
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            true, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now() -
+                std::chrono::milliseconds(config.terminal_guidance_status_validity_ms + 1)};
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "超过有效期的飞控末制导状态不得交班");
+
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1, std::chrono::steady_clock::now()};
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "ready=false 时不得交班");
+
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            true, plane::flight_control::TerminalGuidanceState::NotStarted, 1, std::chrono::steady_clock::now()};
+        const auto operations_before_handover = flight.operations.size();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Handover,
+                "有效 ready+NotStarted 状态未触发交班: " + error);
+        require(flight.release_calls == 1 && flight.start_terminal_calls == 1 &&
+                    flight.last_start_link_generation == 1,
+                "交班未释放中制导设定值发布权或未下发 Start");
+        require(flight.operations.size() == operations_before_handover + 3 &&
+                    flight.operations[operations_before_handover] == "setpoint" &&
+                    flight.operations[operations_before_handover + 1] == "release" &&
+                    flight.operations[operations_before_handover + 2] == "start",
+                "交班顺序必须为最后设定值、release、Start");
+        controller.stop();
+
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            false, plane::flight_control::TerminalGuidanceState::Striking, 1, std::chrono::steady_clock::now()};
+        require(controller.begin("log-target", store.gcs_target_revision(), error), "未复位场景会话启动失败");
+        publish_session_history();
+        const int setpoint_calls_before_unreset = flight.velocity_calls + flight.attitude_calls;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
+                    error.find("尚未复位") != std::string::npos,
+                "上一任务仍为 Striking 时应拒绝启动中制导: " + error);
+        require(flight.velocity_calls + flight.attitude_calls == setpoint_calls_before_unreset,
+                "末制导未复位时不得下发中制导设定值");
         controller.stop();
     } catch (const std::exception& exception) {
         spdlog::set_default_logger(spdlog::stderr_color_mt("中制导日志测试错误"));

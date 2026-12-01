@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <magic_enum/magic_enum.hpp>
@@ -97,6 +98,7 @@ struct MidcourseController::Impl {
     struct AlgorithmSession {
         plane::algorithm::MidcourseAlgorithm algorithm;
         std::optional<std::int64_t> last_update_log_ms;
+        std::optional<std::int64_t> last_handover_wait_log_ms;
     };
 
     Impl(plane::core::EventBus& event_bus_value, const plane::core::AppConfig& config_value,
@@ -213,6 +215,22 @@ struct MidcourseController::Impl {
             target_store.gcs_target_updates_after(locked_track_id, target_revision).history;
         const auto required_history_size = static_cast<std::size_t>(config.midcourse_target_history_size);
         if (history.size() < required_history_size) {
+            return false;
+        }
+        const auto terminal_status = flight_control.terminal_guidance_status();
+        const auto terminal_status_now = std::chrono::steady_clock::now();
+        const bool terminal_status_valid = terminal_status &&
+                                           terminal_status->received_at != std::chrono::steady_clock::time_point{} &&
+                                           terminal_status->received_at <= terminal_status_now &&
+                                           terminal_status_now - terminal_status->received_at <=
+                                               std::chrono::milliseconds(config.terminal_guidance_status_validity_ms);
+        if (!terminal_status_valid) {
+            error = "飞控末制导状态未就绪，中制导不得启动 Offboard";
+            return false;
+        }
+        if (terminal_status->state != plane::flight_control::TerminalGuidanceState::NotStarted) {
+            error = "飞控末制导尚未复位: state=" +
+                    std::string(magic_enum::enum_name(terminal_status->state));
             return false;
         }
         const auto first = history.end() - static_cast<std::ptrdiff_t>(required_history_size);
@@ -483,6 +501,35 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     }
     if (!impl_->flush_pending_targets_locked(error)) {
         return TickResult::Failure;
+    }
+    if (output.handover_ready) {
+        const auto status = impl_->flight_control.terminal_guidance_status();
+        const auto received_now = std::chrono::steady_clock::now();
+        const bool status_in_effect = status &&
+                                      status->received_at != std::chrono::steady_clock::time_point{} &&
+                                      status->received_at <= received_now &&
+                                      received_now - status->received_at <=
+                                          std::chrono::milliseconds(impl_->config.terminal_guidance_status_validity_ms);
+        const bool terminal_ready = status_in_effect && status->ready &&
+                                    status->state == plane::flight_control::TerminalGuidanceState::NotStarted;
+        if (!terminal_ready) {
+            auto& last_log_ms = impl_->session->last_handover_wait_log_ms;
+            if (!last_log_ms || now - *last_log_ms >= kUpdateLogIntervalMs) {
+                SPDLOG_INFO("中制导已允许交班，等待飞控末制导条件: 状态在有效期内={} ready={} state={}",
+                            status_in_effect, status ? status->ready : false,
+                            status ? std::string(magic_enum::enum_name(status->state)) : "<无状态>");
+                last_log_ms = now;
+            }
+            return TickResult::Running;
+        }
+        SPDLOG_INFO("中末制导交班条件满足: handover_ready=true ready=true state=NotStarted");
+        impl_->flight_control.release_offboard_setpoints();
+        if (!impl_->flight_control.start_terminal_guidance(status->link_generation, error)) {
+            error = "末制导 Start 下发失败: " + error;
+            return TickResult::Failure;
+        }
+        SPDLOG_INFO("末制导 Start 已首次下发");
+        return TickResult::Handover;
     }
     return TickResult::Running;
 }

@@ -66,7 +66,7 @@ SITL UDP 端口取包内预置，主机统一使用 `192.168.1.56`。
 再终止二号机进程以验证异常退出及恢复。初始和结束各观察 10 秒，检查重复上下线和位置更新日志。
 报告及各阶段原始日志保存在 `logs/fleet/<run_id>/`，成功后双机保持运行。
 
-用户按包内预置手动启动 `192.168.1.56` 的 PX4 SITL（默认一号机端口为 `14280`）后，部署一号机并验证中制导：
+用户按包内预置手动启动 `192.168.1.56` 的 PX4 SITL（默认一号机端口为 `14280`）后，部署一号机并验证中末制导：
 
 ```bash
 python3 tools/fleetctl.py test-midcourse --count 1 --target-track-id <track_id>
@@ -85,11 +85,11 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 ```
 
 该模式全量部署 uav1 到 `/home/firefly/plane`，使用既有 SITL 并核对飞控连接、实际遥测、通信和日志采集。
-该命令只预检运行包中的飞控 UDP 端口；当前 TwoAxisGimbal 为规划-only，不要求吊舱控制或状态转发端口监听。
+该命令只预检运行包中的飞控 UDP 端口；当前 TwoAxisGimbal 不要求吊舱控制或状态转发端口监听。
 观测 GCS 不接管雷达 UDP 输入，不发布目标，也不发送 Task、Command 或 Task Stop。
 确认“环境已就绪，可以开始下发反无任务。”后，由用户保持目标雷达更新并下发任务，
-按实际 `taskId` 和目标航迹验证初始化、Offboard 持续控制，并采集至少 5 秒稳定的 1 Hz 日志及持续目标更新。
-正常阶段通过后提示用户暂停该目标更新，验证严格超过配置阈值后的失败日志、Offboard 停止、
+按实际 `taskId` 和目标航迹验证初始化、Offboard 持续控制、中末制导交班和打击状态，并采集至少 5 秒稳定的
+1 Hz 中制导日志及持续目标更新。正常阶段通过后提示用户暂停该目标更新，验证严格超过配置阈值后的失败日志、Offboard 停止、
 会话清理和 `TaskState::Failed`；恢复目标数据后旧任务不得重启。报告及原始证据保存在
 `logs/fleet/<run_id>/`。部署就绪只表示具备发令条件，任务验收结果以实际执行证据为准。
 
@@ -240,6 +240,8 @@ cd build/plane
 状态帧转发配置测试覆盖缺省关闭、显式关闭、UDP 和串口目的地址、不同飞机节匹配，以及非法布尔值、
 启用时地址缺失、非法 IP／端口／设备／波特率。加载失败必须保留原有效配置，切换预置时不得残留旧转发地址。
 配置加载失败必须保留原有效配置，切换预置时不得残留另一种飞控连接的信息。
+末制导配置测试覆盖 `terminal_guidance.status_validity_ms`、`start_timeout_ms`、`status_timeout_ms` 和
+`stop_timeout_ms` 的默认值、自定义正整数，以及零、负数和非法输入；重新加载失败时保留原有效配置。
 中制导配置测试覆盖 `seeker_type`、全部 `gimbal.*`、平台候选、预测时域与锚点平滑参数、
 重规划周期与冻结时长、固定关闭的内部末端确认、`handover_ready` 去抖与滞回参数、
 `recovery_vz_deadband_m_s`、`recovery_altitude_tolerance_m` 的默认值与自定义值、
@@ -260,6 +262,9 @@ SITL 使用包内预置端口及清单主机并检查实际监听，串口连接
 INI／PX4 限值来源、两种输出模式、会话重置和错误路径，以及目标更新超时的初始化、运行和边界场景；
 独立日志测试使用可控单调时间、日志捕获与算法门面测试替身，验证 1 Hz 成对日志的 500／1000 ms 边界、
 首次调用、失败立即输出、会话重启和逐 tick 调用数量；真实算法库回归用于验证集成行为。
+末制导单元测试使用可控飞控状态和单调时间，验证当前连接代次、200 ms 状态有效期、同 tick 交班、
+50 ms `Start` 重试、200 ms 启动确认、1000 ms 状态更新超时，以及清理前缓存的 `NotStarted` 不能确认
+本次 `Stop`。任务停止、替换、接管和异常路径的完整 `Stop/Hold` 顺序由板端集成测试验证。
 `attitude_conversion` 验证四元数归一化与姿态转换。
 按板端 `logs/plane.log` 的时间顺序检查聚合门面初始化、Offboard 启动和首次增量更新。
 生效配置应在等待目标历史前完成校验，初始化调用日志记录限值来源和传入的全部字段。
@@ -453,13 +458,14 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
 | 队列上限 | 接收队列满时丢弃最旧消息，进程保持可用 |
 | 确认重试 | 可靠消息超时后按配置重试，超过次数产生明确错误 |
 
-## 8. 中制导验收
+## 8. 中末制导验收
 
 自动化和板端联调必须共同覆盖：
 
 1. `ldd build/plane/plane` 包含 `libmidcourse_alg.so`，不包含 Pluma；算法库可由 `$ORIGIN/lib` 解析。
-2. `AntiUav` 根据飞行状态选择 WaitTarget → Midcourse、Takeoff → WaitTarget → Midcourse 或
-   Arm → Takeoff → WaitTarget → Midcourse。任务启动后零帧或只有陈旧帧时停留在 WaitTarget，
+2. `AntiUav` 根据飞行状态选择 WaitTarget → Midcourse → TerminalGuidance、
+   Takeoff → WaitTarget → Midcourse → TerminalGuidance 或
+   Arm → Takeoff → WaitTarget → Midcourse → TerminalGuidance。任务启动后零帧或只有已超时帧时停留在 WaitTarget，
    超时失败且不得出现“中制导会话启动”、算法调用或 Offboard 设定值。
 3. 指定 ID 时锁定该目标；未指定时只允许唯一候选，不得在多个目标间自动跳换。
 4. `[midcourse].target_history_size` 必填，范围 5～30，同时决定每航迹缓存深度和初始化所需帧数 N。
@@ -496,7 +502,8 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     `MidcourseAlgorithm::updateTarget` 的 `measurement`、返回值和原始 `error`。
     检查所有地理点的 `latitude`、`longitude`、`height`、`altitude`，
     两种控制指令的全部字段、`yaw_rad=nullopt`、`eta_seconds`、`following`、`terminal_confirmed`、
-    `handover_ready`。确认 `handover_ready` 变化不结束任务、不切换飞控模式且不产生吊舱指令。
+    `handover_ready`。确认单独的 `handover_ready` 变化不结束 Midcourse、不切换飞控模式且不产生吊舱指令；
+    只有同时收到当前连接中距最后接收不超过 200 ms 的 `ready=true/state=NotStarted` 才交班。
     检查本项目人工编写的日志摘要中的速度、加速度、角度、角速度和 `eta_seconds` 固定显示 2 位小数，四元数固定显示
     4 位小数，`thrust_body` 固定显示 3 位小数；舍入为零的负数显示正零。协议 JSON、原始数据和
     业务计算保持原值及原格式。
@@ -509,6 +516,30 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     在板端使用已部署的真实 ARM64 算法库运行 `config_simulation_test`、`midcourse_controller_test` 和
     `midcourse_controller_log_test`；这些测试使用模拟飞控，
     不向飞控发送控制指令，不能替代实际飞行任务验收。
+11. 检查交班 tick 的日志和 uORB：先下发本周期最后一帧中制导设定值，随后停止 MAVSDK 定时重发并发送首个
+    `Start`；PX4 保持 Offboard，机载和末制导不得持续并发发布控制设定值。
+12. `Start` 每 50 ms 重发，200 ms 内进入 `Striking` 后停止重发；`Striking` 保持任务执行中，
+    `Succeeded` 上报任务完成，`Failed` 上报任务失败。进入 `Striking` 后超过 1000 ms 未收到新状态时失败。
+13. Task Stop、任务替换、异常和断连均先发送 `Stop`，再执行 Offboard 清理并进入 Hold；人工接管发送
+    `Stop` 并清理机载设定值，但须保留飞控实际模式。`Stop` 每 50 ms
+    重发，最多 200 ms 或收到首次 `Stop` 后发布的 `NotStarted`；清理前缓存的 `NotStarted` 不得提前结束重试。
+    清理前已经为 `NotStarted` 且没有观察到中间状态变化时，须重发满 200 ms，覆盖尚未被飞控处理的在途 `Start`。
+    断连重连后不得使用旧连接缓存的 `ready/state`。模拟上一任务仍为 `Striking` 时，新任务必须在 Midcourse
+    初始化阶段失败，且不得下发任何中制导设定值。
+14. PX4 `DYT_TG_STAT_HZ` 默认值为 20 Hz、范围为 10～50 Hz。状态桥只在收到新的末制导 uORB 样本后发送；
+    停止 uORB 发布后，机载必须观察到状态更新超时，不能被重复缓存报文维持。
+15. 真实算法不可用时，在 `192.168.1.56` 的 PX4 SITL 控制台分别执行：
+
+    ```bash
+    dyt_tg_sim start -m success
+    dyt_tg_sim start -m failed
+    dyt_tg_sim start -m start_timeout
+    dyt_tg_sim start -m status_timeout
+    ```
+
+    每次场景前停止上一个模拟实例。`success` 验证完成，`failed` 验证飞控失败，`start_timeout` 验证 200 ms
+    启动超时，`status_timeout` 验证 1000 ms 状态更新超时。模拟模块使用正式 uORB/MAVLink 契约，进入
+    `Striking` 后以 100 Hz 接管交班前最后一帧姿态设定值，不发送模式切换命令，也不进入实机启动配置。
 
 板端验收只有在用户确认 SITL 已启动后才允许发送控制；网络、权限或仿真环境缺失时必须报告阻塞。
 报告保存在 `logs/fleet/<run_id>/midcourse-report.json`，并保留各阶段 GCS 和机载原始日志。

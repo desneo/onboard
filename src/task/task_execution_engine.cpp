@@ -2,6 +2,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <magic_enum/magic_enum.hpp>
@@ -22,6 +23,7 @@
 #include "task/nodes/self_check_node.h"
 #include "task/nodes/stop_motor_node.h"
 #include "task/nodes/takeoff_node.h"
+#include "task/nodes/terminal_guidance_node.h"
 #include "task/nodes/wait_target_node.h"
 #include "task/task_events.h"
 
@@ -111,7 +113,7 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::model::
     target_store_.set_required_gcs_target(task.targetTrackId);
     target_requirement_active_ = true;
     launch_tree(execution_id, std::move(tree), "AntiUav", sequence_structure(node_names));
-    SPDLOG_INFO("AntiUav 中制导任务已创建: taskId={} targetTrackId={}", task.taskId,
+    SPDLOG_INFO("AntiUav 任务已创建: taskId={} targetTrackId={}", task.taskId,
                 task.targetTrackId.empty() ? "<自动>" : task.targetTrackId);
     return true;
 }
@@ -200,6 +202,7 @@ BT::Tree TaskExecutionEngine::build_task_tree(const std::vector<std::string>& no
                                              &target_store_);
     factory.registerNodeType<MidcourseNode>("Midcourse", &flight_control_, &state_store_, &config_, &task_context_,
                                             &midcourse_controller_);
+    factory.registerNodeType<TerminalGuidanceNode>("TerminalGuidance", &flight_control_, &state_store_, &config_);
 
     auto subtree = std::make_shared<BT::Tree::Subtree>();
     subtree->blackboard = BT::Blackboard::create();
@@ -373,6 +376,56 @@ void TaskExecutionEngine::finish(plane::model::TaskStatus status, const std::str
 }
 
 void TaskExecutionEngine::cleanup_control() {
+    if (is_task_tree_) {
+        std::string error;
+        const auto status_before_stop = flight_control_.terminal_guidance_status();
+        const bool initial_state_was_not_started =
+            status_before_stop &&
+            status_before_stop->state == plane::flight_control::TerminalGuidanceState::NotStarted;
+        const bool first_stop_sent = flight_control_.stop_terminal_guidance(error);
+        std::optional<std::chrono::steady_clock::time_point> stop_sent_at;
+        if (first_stop_sent) stop_sent_at = std::chrono::steady_clock::now();
+        if (first_stop_sent) {
+            SPDLOG_INFO("末制导 Stop 已下发，开始清理自动控制");
+        } else if (!error.empty()) {
+            SPDLOG_WARN("末制导 Stop 首次下发失败: {}", error);
+        }
+        midcourse_controller_.stop();
+        flight_control_.clear_offboard();
+
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(config_.terminal_guidance_stop_timeout_ms);
+        bool saw_non_not_started_after_stop = false;
+        while (true) {
+            const auto status = flight_control_.terminal_guidance_status();
+            if (stop_sent_at && status && status->received_at >= *stop_sent_at &&
+                status->state != plane::flight_control::TerminalGuidanceState::NotStarted) {
+                saw_non_not_started_after_stop = true;
+            }
+            if (stop_sent_at && plane::flight_control::terminal_guidance_stop_confirmed(
+                                    status, *stop_sent_at, initial_state_was_not_started,
+                                    saw_non_not_started_after_stop)) {
+                SPDLOG_INFO("末制导清理完成: state=NotStarted");
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                break;
+            }
+            std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(50)));
+            std::string retry_error;
+            if (flight_control_.stop_terminal_guidance(retry_error) && !stop_sent_at) {
+                stop_sent_at = std::chrono::steady_clock::now();
+            }
+        }
+        if (initial_state_was_not_started && !saw_non_not_started_after_stop && stop_sent_at) {
+            SPDLOG_INFO("末制导 Stop 重发窗口完成: stop_timeout_ms={}",
+                        config_.terminal_guidance_stop_timeout_ms);
+        } else {
+            SPDLOG_WARN("末制导 Stop 确认超时: stop_timeout_ms={}", config_.terminal_guidance_stop_timeout_ms);
+        }
+        return;
+    }
     midcourse_controller_.stop();
     flight_control_.clear_offboard();
 }

@@ -17,6 +17,7 @@
 #include "core/time_utils.h"
 #include "flight_control/attitude_conversion.h"
 #include "flight_control/flight_control_events.h"
+#include "flight_control/terminal_guidance_protocol.h"
 
 namespace plane::flight_control {
 
@@ -90,6 +91,20 @@ bool is_flight_output(const mavlink_message_t& message) {
         default:
             return false;
     }
+}
+
+const char* terminal_guidance_state_text(TerminalGuidanceState state) {
+    switch (state) {
+        case TerminalGuidanceState::NotStarted:
+            return "NotStarted";
+        case TerminalGuidanceState::Striking:
+            return "Striking";
+        case TerminalGuidanceState::Succeeded:
+            return "Succeeded";
+        case TerminalGuidanceState::Failed:
+            return "Failed";
+    }
+    return "Unknown";
 }
 
 }  // namespace
@@ -336,11 +351,74 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     }
     param_ = std::make_unique<mavsdk::Param>(system_);
     auto self_check_link = std::make_shared<mavsdk::MavlinkPassthrough>(system_);
+    const std::uint8_t target_system_id = self_check_link->get_target_sysid();
+    const std::uint8_t target_component_id = self_check_link->get_target_compid();
+    const std::uint8_t own_system_id = self_check_link->get_our_sysid();
+    const std::uint8_t own_component_id = self_check_link->get_our_compid();
+    const auto terminal_guidance_handle = self_check_link->subscribe_message(
+        MAVLINK_MSG_ID_TUNNEL,
+        [this, generation, target_system_id, target_component_id, own_system_id,
+         own_component_id](const mavlink_message_t& message) {
+            if (message.sysid != target_system_id || message.compid != target_component_id) {
+                return;
+            }
+            mavlink_tunnel_t tunnel{};
+            mavlink_msg_tunnel_decode(&message, &tunnel);
+            if (tunnel.payload_type != terminal_protocol::kStatusPayloadType) return;
+
+            std::uint64_t observed_link_generation = 0;
+            {
+                std::lock_guard<std::mutex> lock(cache_mutex_);
+                if (!connected_ || connection_generation_ != generation) return;
+                observed_link_generation = link_generation_;
+            }
+            const auto decoded = terminal_protocol::decode_status(message, target_system_id, target_component_id,
+                                                                  own_system_id, own_component_id);
+            if (!decoded) {
+                const auto now = std::chrono::steady_clock::now();
+                bool should_log = false;
+                {
+                    std::lock_guard<std::mutex> lock(cache_mutex_);
+                    if (connected_ && connection_generation_ == generation &&
+                        link_generation_ == observed_link_generation &&
+                        (last_terminal_guidance_invalid_log_ == std::chrono::steady_clock::time_point{} ||
+                         now - last_terminal_guidance_invalid_log_ >= std::chrono::seconds(1))) {
+                        last_terminal_guidance_invalid_log_ = now;
+                        should_log = true;
+                    }
+                }
+                if (should_log) SPDLOG_WARN("忽略非法末制导状态 TUNNEL 报文");
+                return;
+            }
+
+            TerminalGuidanceStatus status;
+            status.ready = decoded->ready;
+            status.state = decoded->state;
+            status.link_generation = observed_link_generation;
+            status.received_at = std::chrono::steady_clock::now();
+            bool changed = false;
+            {
+                std::lock_guard<std::mutex> lock(cache_mutex_);
+                if (!connected_ || connection_generation_ != generation ||
+                    link_generation_ != observed_link_generation) {
+                    return;
+                }
+                changed = !terminal_guidance_status_ || terminal_guidance_status_->ready != status.ready ||
+                          terminal_guidance_status_->state != status.state;
+                terminal_guidance_status_ = status;
+            }
+            if (changed) {
+                SPDLOG_INFO("末制导状态变化: ready={} state={}", status.ready,
+                            terminal_guidance_state_text(status.state));
+            }
+        });
     const bool connected = system_->is_connected();
     std::optional<plane::model::Alert> link_alert;
     {
         std::lock_guard<std::mutex> lock(cache_mutex_);
         self_check_link_ = std::move(self_check_link);
+        terminal_guidance_message_handle_ = terminal_guidance_handle;
+        terminal_guidance_status_.reset();
         link_alert = update_link_state_locked(connected);
     }
     publish_diagnostic(link_alert);
@@ -512,12 +590,14 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     });
 
     SPDLOG_INFO("飞控系统已接入: system_id={} connected={}", system_->get_system_id(), connected_ ? "true" : "false");
+    SPDLOG_INFO("末制导状态订阅已建立: payload_type={}", terminal_protocol::kStatusPayloadType);
     request_landed_state_stream_if_needed();
     refresh_flight_control_params_cache_if_needed();
 }
 
 void FlightControlModule::detach_system() {
     std::shared_ptr<mavsdk::MavlinkPassthrough> self_check_link;
+    mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_handle;
     std::optional<plane::model::Alert> link_alert;
     {
         std::lock_guard<std::mutex> lock(control_mutex_);
@@ -526,6 +606,9 @@ void FlightControlModule::detach_system() {
             std::lock_guard<std::mutex> cache_lock(cache_mutex_);
             link_alert = update_link_state_locked(false);
             self_check_link = std::move(self_check_link_);
+            terminal_guidance_handle = terminal_guidance_message_handle_;
+            terminal_guidance_message_handle_ = {};
+            terminal_guidance_status_.reset();
         }
         if (const auto deadline = manual_takeover_.deadline()) {
             apply_takeover_result_locked(manual_takeover_.update({}, *deadline));
@@ -534,9 +617,13 @@ void FlightControlModule::detach_system() {
         apply_takeover_result_locked({});
     }
     publish_diagnostic(link_alert);
+    if (self_check_link && terminal_guidance_handle.valid()) {
+        self_check_link->unsubscribe_message(MAVLINK_MSG_ID_TUNNEL, terminal_guidance_handle);
+    }
     {
         std::lock_guard<std::mutex> lock(offboard_mutex_);
         offboard_active_ = false;
+        offboard_handover_ = false;
         offboard_setpoint_kind_ = OffboardSetpointKind::None;
         acceleration_setpoint_.reset();
         last_offboard_start_ms_ = 0;
@@ -568,6 +655,9 @@ std::optional<plane::model::Alert> FlightControlModule::update_link_state_locked
         return diagnostic;
     }
     connected_ = connected;
+    if (!connected) {
+        terminal_guidance_status_.reset();
+    }
     ++link_generation_;
     cache_.landed_state = mavsdk::Telemetry::LandedState::Unknown;
     cache_.armed_updated = {};
@@ -862,6 +952,10 @@ std::string FlightControlModule::self_check_action_error_locked(const SelfCheckA
 }
 
 bool FlightControlModule::allow_outgoing_message(const mavlink_message_t& message) {
+    if (const auto command = terminal_protocol::decode_command(message)) {
+        return *command == terminal_protocol::kStop ||
+               (*command == terminal_protocol::kStart && control_can_advance());
+    }
     std::optional<float> arm_param;
     if (message.msgid == MAVLINK_MSG_ID_COMMAND_LONG &&
         mavlink_msg_command_long_get_command(&message) == MAV_CMD_COMPONENT_ARM_DISARM) {
@@ -1237,9 +1331,82 @@ bool FlightControlModule::get_cached_flight_control_params(FlightControlParams& 
     return true;
 }
 
+std::optional<TerminalGuidanceStatus> FlightControlModule::terminal_guidance_status() const {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    if (!connected_ || !terminal_guidance_status_ ||
+        !terminal_guidance_status_belongs_to_link(*terminal_guidance_status_, link_generation_)) {
+        return std::nullopt;
+    }
+    return terminal_guidance_status_;
+}
+
+bool FlightControlModule::send_terminal_guidance_command(
+    std::uint8_t desired_state, std::optional<std::uint64_t> expected_link_generation, std::string& error) {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    if (!connected_ || !self_check_link_) {
+        error = "飞控未连接";
+        return false;
+    }
+    if (expected_link_generation && *expected_link_generation != link_generation_) {
+        error = "飞控连接已变化，拒绝使用旧连接状态下发末制导 Start";
+        return false;
+    }
+    const std::uint8_t target_system_id = self_check_link_->get_target_sysid();
+    const std::uint8_t target_component_id = self_check_link_->get_target_compid();
+    const auto result = self_check_link_->queue_message(
+        [target_system_id, target_component_id, desired_state](MavlinkAddress address, std::uint8_t channel) {
+            return terminal_protocol::make_command(address, channel, target_system_id, target_component_id,
+                                                   desired_state);
+        });
+    if (result != mavsdk::MavlinkPassthrough::Result::Success) {
+        error = "末制导命令下发失败: " + result_text(result);
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+bool FlightControlModule::start_terminal_guidance(std::uint64_t expected_link_generation, std::string& error) {
+    if (!control_can_advance()) {
+        error = "当前执行因飞控模式切换已中止";
+        return false;
+    }
+    return send_terminal_guidance_command(terminal_protocol::kStart, expected_link_generation, error);
+}
+
+bool FlightControlModule::stop_terminal_guidance(std::string& error) {
+    return send_terminal_guidance_command(terminal_protocol::kStop, std::nullopt, error);
+}
+
+void FlightControlModule::release_offboard_setpoints() {
+    std::lock_guard<std::mutex> lock(offboard_mutex_);
+    offboard_setpoint_kind_ = OffboardSetpointKind::None;
+    acceleration_setpoint_.reset();
+    last_offboard_start_ms_ = 0;
+    offboard_active_ = false;
+    offboard_handover_ = true;
+    // 析构 MAVSDK Offboard 插件只停止插件内部的设定值重发，不发送模式切换命令。
+    offboard_.reset();
+    if (connected_ && system_) {
+        offboard_ = std::make_unique<mavsdk::Offboard>(system_);
+    }
+    SPDLOG_INFO("中制导设定值重发已停止，保持飞控当前 Offboard 模式等待末制导接管");
+}
+
 void FlightControlModule::clear_offboard() {
     std::string error;
     wait_for_control(error);
+    bool handover_cleanup = false;
+    {
+        std::lock_guard<std::mutex> lock(offboard_mutex_);
+        handover_cleanup = offboard_handover_;
+        offboard_handover_ = false;
+    }
+    if (handover_cleanup) {
+        diagnostics_.clear_offboard();
+        static_cast<void>(hold(error));
+        return;
+    }
     std::lock_guard<std::mutex> lock(offboard_mutex_);
     diagnostics_.clear_offboard();
     offboard_setpoint_kind_ = OffboardSetpointKind::None;

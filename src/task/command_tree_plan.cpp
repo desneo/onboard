@@ -47,6 +47,7 @@ std::vector<std::string> anti_uav_node_names(const plane::flight_control::Flight
     }
     nodes.emplace_back("WaitTarget");
     nodes.emplace_back("Midcourse");
+    nodes.emplace_back("TerminalGuidance");
     return nodes;
 }
 

@@ -15,7 +15,7 @@ namespace plane::task {
 /// 中制导会话：管理聚合算法门面及雷达更新与行为树 tick 的并发。
 class MidcourseController {
    public:
-    enum class TickResult { Running, Failure };
+    enum class TickResult { Running, Handover, Failure };
 
     MidcourseController(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
                         plane::flight_control::FlightControlApi& flight_control,

@@ -62,6 +62,10 @@ int main() {
         defaults.log_flush_interval_ms != 1000 || defaults.pod_state_report_hz != 0 ||
         defaults.bt_update_rate_hz != 0 || defaults.bt_tick_period_s() != 0.0 ||
         defaults.midcourse_target_timeout_ms != 0 || defaults.midcourse_target_history_size != 0 ||
+        defaults.terminal_guidance_status_validity_ms != 200 ||
+        defaults.terminal_guidance_start_timeout_ms != 200 ||
+        defaults.terminal_guidance_status_timeout_ms != 1000 ||
+        defaults.terminal_guidance_stop_timeout_ms != 200 ||
         defaults.midcourse_algorithm.replan_period_s != 1.0 ||
         defaults.midcourse_algorithm.replan_freeze_s != 2.5 ||
         defaults.midcourse_algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
@@ -125,7 +129,9 @@ int main() {
                     "handover_ready_hold_s = 0.8\nhandover_ready_exit_scale = 1.25\n"
                     "replan_period_s = 0.75\nreplan_freeze_s = 3.25\n"
                     "recovery_vz_deadband_m_s = 0.25\nrecovery_altitude_tolerance_m = 0.45\n"
-                    "control_output_mode = Attitude\nyaw_mode = 0\n", custom_options)) {
+                    "control_output_mode = Attitude\nyaw_mode = 0\n"
+                    "[terminal_guidance]\nstatus_validity_ms = 321\nstart_timeout_ms = 322\n"
+                    "status_timeout_ms = 1234\nstop_timeout_ms = 323\n", custom_options)) {
         return 4;
     }
     plane::core::AppConfig config;
@@ -133,6 +139,10 @@ int main() {
     const auto& algorithm = config.midcourse_algorithm;
     if (config.log_flush_interval_ms != 250 || config.midcourse_init_timeout_ms != 12345 ||
         config.midcourse_target_history_size != 30 || config.midcourse_target_timeout_ms != 6500 ||
+        config.terminal_guidance_status_validity_ms != 321 ||
+        config.terminal_guidance_start_timeout_ms != 322 ||
+        config.terminal_guidance_status_timeout_ms != 1234 ||
+        config.terminal_guidance_stop_timeout_ms != 323 ||
         !config.midcourse_use_px4_limits ||
         algorithm.max_horizontal_speed_m_s != 30.0 || algorithm.max_climb_speed_m_s != 8.0 ||
         algorithm.max_descent_speed_m_s != 4.0 || algorithm.cmd_accel_max_m_s2 != 7.0 ||
@@ -183,6 +193,18 @@ int main() {
         if (plane::core::load_config(path, config, &first) || config.log_flush_interval_ms != 250 ||
             config.midcourse_target_timeout_ms != 6500 || config.plane_id != previous_plane_id) {
             return 43;
+        }
+    }
+    for (const char* key : {"status_validity_ms", "start_timeout_ms", "status_timeout_ms", "stop_timeout_ms"}) {
+        for (const std::string invalid : {"0", "-1", "abc", "1.5", "200ms", "2147483648", ""}) {
+            if (!write_main(std::string("[terminal_guidance]\n") + key + " = " + invalid + '\n')) return 56;
+            if (plane::core::load_config(path, config, &first) ||
+                config.terminal_guidance_status_validity_ms != 321 ||
+                config.terminal_guidance_start_timeout_ms != 322 ||
+                config.terminal_guidance_status_timeout_ms != 1234 ||
+                config.terminal_guidance_stop_timeout_ms != 323) {
+                return 57;
+            }
         }
     }
     RequiredOptions minimum_history_options;

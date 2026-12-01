@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,33 @@ struct FlightControlParams {
 /// 中制导 Attitude 输出；四元数为机体到 NED，推力为机体系归一化值。
 using AttitudeSetpoint = plane::algorithm::AttitudeCommand;
 
+enum class TerminalGuidanceState : std::uint8_t {
+    NotStarted = 0,
+    Striking = 1,
+    Succeeded = 2,
+    Failed = 3,
+};
+
+struct TerminalGuidanceStatus {
+    bool ready = false;
+    TerminalGuidanceState state = TerminalGuidanceState::NotStarted;
+    std::uint64_t link_generation = 0;
+    std::chrono::steady_clock::time_point received_at{};
+};
+
+inline bool terminal_guidance_stop_confirmed(const std::optional<TerminalGuidanceStatus>& status,
+                                             std::chrono::steady_clock::time_point stop_sent_at,
+                                             bool initial_state_was_not_started = false,
+                                             bool saw_non_not_started_after_stop = false) {
+    return status && status->received_at >= stop_sent_at && status->state == TerminalGuidanceState::NotStarted &&
+           (!initial_state_was_not_started || saw_non_not_started_after_stop);
+}
+
+inline bool terminal_guidance_status_belongs_to_link(const TerminalGuidanceStatus& status,
+                                                     std::uint64_t link_generation) {
+    return status.link_generation == link_generation;
+}
+
 /// Flight Control 对外稳定能力接口（ARCHITECTURE §13）。
 class FlightControlApi {
    public:
@@ -98,6 +126,14 @@ class FlightControlApi {
     virtual bool set_attitude(const AttitudeSetpoint& setpoint, std::string& error) = 0;
     /// 返回飞控连接建立后预先读取的 PX4 飞控系统参数；本调用不访问 PX4。
     virtual bool get_cached_flight_control_params(FlightControlParams& params, std::string& error) const = 0;
+    virtual std::optional<TerminalGuidanceStatus> terminal_guidance_status() const { return std::nullopt; }
+    virtual bool start_terminal_guidance(std::uint64_t, std::string& error) {
+        error = "飞控不支持末制导启动";
+        return false;
+    }
+    virtual bool stop_terminal_guidance(std::string&) { return false; }
+    /// 停止机载 Offboard 设定值定时重发，但保持 PX4 当前飞行模式，供末制导接管。
+    virtual void release_offboard_setpoints() {}
     virtual void clear_offboard() = 0;
     virtual void clear_ned_velocity() { clear_offboard(); }
 

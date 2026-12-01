@@ -435,6 +435,10 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"midcourse.target_history_size", "midcourse_target_history_size"},
         {"midcourse.target_timeout_ms", "midcourse_target_timeout_ms"},
         {"midcourse.target_invalid_grace_s", "midcourse_target_invalid_grace_s"},
+        {"terminal_guidance.status_validity_ms", "terminal_guidance_status_validity_ms"},
+        {"terminal_guidance.start_timeout_ms", "terminal_guidance_start_timeout_ms"},
+        {"terminal_guidance.status_timeout_ms", "terminal_guidance_status_timeout_ms"},
+        {"terminal_guidance.stop_timeout_ms", "terminal_guidance_stop_timeout_ms"},
     };
     const std::string qualified = section + "." + key;
     const auto it = keys.find(qualified);
@@ -572,6 +576,26 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             out.midcourse_target_timeout_ms = timeout_ms;
         } else if (key == "midcourse_target_invalid_grace_s") {
             load_midcourse_algorithm_option(raw_key, value, out);
+        } else if (key == "terminal_guidance_status_validity_ms") {
+            out.terminal_guidance_status_validity_ms = parse_positive_int(value);
+            if (out.terminal_guidance_status_validity_ms == 0) {
+                throw std::invalid_argument("terminal_guidance.status_validity_ms 必须为正整数");
+            }
+        } else if (key == "terminal_guidance_start_timeout_ms") {
+            out.terminal_guidance_start_timeout_ms = parse_positive_int(value);
+            if (out.terminal_guidance_start_timeout_ms == 0) {
+                throw std::invalid_argument("terminal_guidance.start_timeout_ms 必须为正整数");
+            }
+        } else if (key == "terminal_guidance_status_timeout_ms") {
+            out.terminal_guidance_status_timeout_ms = parse_positive_int(value);
+            if (out.terminal_guidance_status_timeout_ms == 0) {
+                throw std::invalid_argument("terminal_guidance.status_timeout_ms 必须为正整数");
+            }
+        } else if (key == "terminal_guidance_stop_timeout_ms") {
+            out.terminal_guidance_stop_timeout_ms = parse_positive_int(value);
+            if (out.terminal_guidance_stop_timeout_ms == 0) {
+                throw std::invalid_argument("terminal_guidance.stop_timeout_ms 必须为正整数");
+            }
         } else {
             SPDLOG_WARN("未知配置项: {}.{}", section, raw_key);
         }

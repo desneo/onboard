@@ -61,6 +61,10 @@ struct AppConfig {
     int midcourse_target_history_size = 0;
     int midcourse_target_timeout_ms = 0;
     bool midcourse_use_px4_limits = false;
+    int terminal_guidance_status_validity_ms = 200;
+    int terminal_guidance_start_timeout_ms = 200;
+    int terminal_guidance_status_timeout_ms = 1000;
+    int terminal_guidance_stop_timeout_ms = 200;
     plane::algorithm::MidCourseConfig midcourse_algorithm = [](double tick_period_s) {
         plane::algorithm::MidCourseConfig config;
         config.max_horizontal_speed_m_s = 60.0;

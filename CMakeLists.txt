@@ -72,6 +72,7 @@ add_executable(plane
   src/task/nodes/wait_target_node.cpp
   src/task/nodes/midcourse_controller.cpp
   src/task/nodes/midcourse_node.cpp
+  src/task/nodes/terminal_guidance_node.cpp
   src/task/task_execution_engine.cpp
   src/target/target_store.cpp
 )
@@ -281,6 +282,23 @@ if(BUILD_TESTING)
   target_compile_options(self_check_node_test PRIVATE -Wall -Wextra)
   target_link_libraries(self_check_node_test PRIVATE plane::common_include plane::behaviortree spdlog::spdlog)
   add_test(NAME self_check_node COMMAND self_check_node_test)
+
+  add_executable(terminal_guidance_node_test
+    tests/unit/terminal_guidance_node_test.cpp
+    src/core/time_utils.cpp
+    src/task/nodes/terminal_guidance_node.cpp
+  )
+  target_include_directories(terminal_guidance_node_test PRIVATE src)
+  target_compile_options(terminal_guidance_node_test PRIVATE -Wall -Wextra)
+  target_link_libraries(terminal_guidance_node_test PRIVATE
+    plane::common_include plane::behaviortree plane::magic_enum spdlog::spdlog)
+  add_test(NAME terminal_guidance_node COMMAND terminal_guidance_node_test)
+
+  add_executable(terminal_guidance_protocol_test tests/unit/terminal_guidance_protocol_test.cpp)
+  target_include_directories(terminal_guidance_protocol_test PRIVATE src)
+  target_compile_options(terminal_guidance_protocol_test PRIVATE -Wall -Wextra)
+  target_link_libraries(terminal_guidance_protocol_test PRIVATE plane::common_include MAVSDK::mavsdk)
+  add_test(NAME terminal_guidance_protocol COMMAND terminal_guidance_protocol_test)
 
   add_executable(route_preflight_test
     tests/unit/route_preflight_test.cpp

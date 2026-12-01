@@ -63,6 +63,10 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
                                        double current_yaw_deg, std::string& error) override;
     bool set_attitude(const AttitudeSetpoint& setpoint, std::string& error) override;
     bool get_cached_flight_control_params(FlightControlParams& params, std::string& error) const override;
+    std::optional<TerminalGuidanceStatus> terminal_guidance_status() const override;
+    bool start_terminal_guidance(std::uint64_t expected_link_generation, std::string& error) override;
+    bool stop_terminal_guidance(std::string& error) override;
+    void release_offboard_setpoints() override;
     void clear_offboard() override;
 
     std::string link_state() const override;
@@ -143,6 +147,8 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void report_offboard_error(const std::string& operation, const std::string& error, bool invalid_input = false);
     void report_offboard_result(const std::string& operation, mavsdk::Offboard::Result result);
     void report_error(const std::string& detail) const;
+    bool send_terminal_guidance_command(std::uint8_t desired_state,
+                                        std::optional<std::uint64_t> expected_link_generation, std::string& error);
 
     plane::core::EventBus& event_bus_;
     const plane::core::AppConfig& config_;
@@ -160,6 +166,9 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     mutable std::mutex cache_mutex_;
     TelemetryCache cache_;
     std::shared_ptr<mavsdk::MavlinkPassthrough> self_check_link_;
+    mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_message_handle_;
+    std::optional<TerminalGuidanceStatus> terminal_guidance_status_;
+    std::chrono::steady_clock::time_point last_terminal_guidance_invalid_log_{};
     std::uint64_t link_generation_ = 0;
     ManualTakeover::Clock::time_point last_landed_state_stream_request_{};
     std::optional<SelfCheckAction> self_check_action_;
@@ -189,6 +198,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     mavsdk::Offboard::Attitude attitude_setpoint_;
     OffboardSetpointKind offboard_setpoint_kind_ = OffboardSetpointKind::None;
     bool offboard_active_ = false;
+    bool offboard_handover_ = false;
     std::int64_t last_offboard_start_ms_ = 0;
 
     std::thread monitor_thread_;

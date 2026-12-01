@@ -190,6 +190,11 @@ class BlockedFlightControl final : public plane::flight_control::FlightControlAp
     bool get_cached_flight_control_params(plane::flight_control::FlightControlParams&, std::string&) const override {
         return false;
     }
+    std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_guidance_status() const override {
+        return plane::flight_control::TerminalGuidanceStatus{
+            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
+    }
     void clear_offboard() override { ++clear_calls; }
     std::string link_state() const override { return "connected"; }
     plane::flight_control::FlightStatus flight_status() const override {

@@ -2,6 +2,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -73,6 +74,11 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
         value.mpc_z_vel_max_dn = 5.0;
         value.mpc_acc_hor_max = 6.0;
         return true;
+    }
+    std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_guidance_status() const override {
+        return plane::flight_control::TerminalGuidanceStatus{
+            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
     }
     void clear_offboard() override { ++clear_calls; }
     std::string link_state() const override { return "connected"; }
