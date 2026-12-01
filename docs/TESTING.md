@@ -128,6 +128,8 @@ ARM64 运行包和测试程序在代码机交叉编译，在 uav1 执行；每�
 `verify --run-id` 将当前板端日志采集到指定的本地证据目录，不用于读取板端历史运行。
 普通 `[info]` 日志默认每 1000 ms 刷新，周期由 `[logging].flush_interval_ms` 配置；
 `[warn]`、`[error]` 和任务、指令、自检结束摘要立即刷新。前台和 `--no-console` 模式规则相同。
+`[logging].level` 默认取 `info`，运行中保存 `config/plane.ini` 后自动作用于日志文件和前台控制台；
+合法值为 `trace`、`debug`、`info`、`warn`、`error`、`critical` 和 `off`，非法值保留当前级别。
 
 ### 2.2 软件出包
 
@@ -268,14 +270,17 @@ ctest --test-dir build --output-on-failure
 python3 tests/unit/test_fleetctl.py
 ```
 
-#### 日志刷新验证
+#### 日志级别与刷新验证
 
 ```bash
-ctest --test-dir build -R '^(logging_flush|config_simulation|task_scheduler_takeover|midcourse_controller_log)$' --output-on-failure
+ctest --test-dir build -R '^(logging_flush|logging_level|config_simulation|task_scheduler_takeover|midcourse_controller_log)$' --output-on-failure
 ```
 
-- `config_simulation` 覆盖 `logging.flush_interval_ms` 的默认值 1000、自定义正整数、零、负数及非法输入；
-  加载失败保留原有效配置。
+- `logging_level` 覆盖 `logging.level` 的默认值、全部合法值和非法输入；`config_simulation` 覆盖
+  `logging.flush_interval_ms` 的默认值 1000、自定义正整数、零、负数及非法输入；加载失败保留原有效配置。
+- 动态日志级别测试覆盖直接保存和临时文件原子替换两种 `plane.ini` 更新方式，验证
+  `info → debug → info` 后 debug 日志只出现在中间阶段；文件删除、不可读或级别非法时保留当前级别，
+  恢复合法配置后继续生效，重复保存相同级别不重复切换。
 - `config_simulation` 验证 `camera.pod_state_report_hz`、`behavior_tree.tree_update_rate_hz`、
   `midcourse.target_history_size` 和 `midcourse.target_timeout_ms` 的必填校验。缺失或非法值在首次加载和重新加载时均使加载失败，
   保留原配置。合法值可加载，行为树频率正确换算为 tick 周期。

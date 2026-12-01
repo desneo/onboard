@@ -417,6 +417,7 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"system.safe_height_m", "safe_height_m"},
         {"system.log_dir", "log_dir"},
         {"logging.flush_interval_ms", "log_flush_interval_ms"},
+        {"logging.level", "log_level"},
         {"camera.pod_state_report_hz", "pod_state_report_hz"},
         {"system.state_report_period_ms", "state_report_period_ms"},
         {"communication.zenoh_config_file", "zenoh_config_file"},
@@ -463,6 +464,7 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
     std::string profile;
     bool profile_configured = false;
     bool midcourse_update_dt_configured = false;
+    bool log_level_configured = false;
     std::string line;
     std::string section;
     while (std::getline(file, line)) {
@@ -510,6 +512,16 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
                 throw std::invalid_argument("logging.flush_interval_ms 必须为正整数");
             }
             out.log_flush_interval_ms = interval_ms;
+        } else if (key == "log_level") {
+            if (log_level_configured) {
+                throw std::invalid_argument("logging.level 重复");
+            }
+            spdlog::level::level_enum level;
+            if (!parse_log_level(value, level)) {
+                throw std::invalid_argument("logging.level 非法: " + value);
+            }
+            out.log_level = level;
+            log_level_configured = true;
         } else if (key == "state_report_period_ms") {
             out.state_report_period_ms = std::stoi(value);
         } else if (key == "pod_state_report_hz") {
@@ -596,6 +608,7 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
 bool load_config(const std::string& path, AppConfig& out, const std::vector<std::string>* local_ipv4_addresses) {
     AppConfig loaded = out;
     loaded.log_flush_interval_ms = kDefaultLogFlushIntervalMs;
+    loaded.log_level = spdlog::level::info;
     loaded.pod_state_report_hz = 0;
     loaded.bt_update_rate_hz = 0;
     loaded.midcourse_target_history_size = 0;
@@ -614,6 +627,60 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
     }
     loaded.is_sim = detect_is_simulation(loaded);
     out = std::move(loaded);
+    return true;
+}
+
+bool load_log_level(const std::string& path, spdlog::level::level_enum& out, std::string& error) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        error = "无法打开文件";
+        return false;
+    }
+
+    auto loaded = spdlog::level::info;
+    bool configured = false;
+    std::string section;
+    std::string line;
+    int line_number = 0;
+    while (std::getline(file, line)) {
+        ++line_number;
+        line = trim(line);
+        if (line.empty() || line.front() == '#' || line.front() == ';') {
+            continue;
+        }
+        if (line.front() == '[') {
+            section = section_name(line);
+            if (section.empty()) {
+                error = "无法解析配置节，行号=" + std::to_string(line_number);
+                return false;
+            }
+            continue;
+        }
+        const auto separator = line.find('=');
+        if (separator == std::string::npos || section.empty()) {
+            error = "无法解析配置项，行号=" + std::to_string(line_number);
+            return false;
+        }
+        if (section != "logging" || trim(line.substr(0, separator)) != "level") {
+            continue;
+        }
+        if (configured) {
+            error = "logging.level 重复";
+            return false;
+        }
+        const std::string value = trim(line.substr(separator + 1));
+        if (!parse_log_level(value, loaded)) {
+            error = "logging.level 非法: " + value;
+            return false;
+        }
+        configured = true;
+    }
+    if (file.bad()) {
+        error = "读取文件失败";
+        return false;
+    }
+    out = loaded;
+    error.clear();
     return true;
 }
 

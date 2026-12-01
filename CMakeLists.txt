@@ -47,6 +47,7 @@ add_executable(plane
   src/core/config.cpp
   src/core/deps_check.cpp
   src/core/log.cpp
+  src/core/log_level_watcher.cpp
   src/core/runtime.cpp
   src/core/system_param_store.cpp
   src/core/time_utils.cpp
@@ -106,6 +107,18 @@ if(BUILD_TESTING)
   target_link_libraries(logging_flush_test PRIVATE plane::nlohmann_json spdlog::spdlog)
   add_test(NAME logging_flush COMMAND logging_flush_test)
   set_tests_properties(logging_flush PROPERTIES TIMEOUT 15)
+
+  add_executable(logging_level_test
+    tests/unit/logging_level_test.cpp
+    src/core/config.cpp
+    src/core/log.cpp
+    src/core/log_level_watcher.cpp
+  )
+  target_include_directories(logging_level_test PRIVATE src)
+  target_compile_options(logging_level_test PRIVATE -Wall -Wextra)
+  target_link_libraries(logging_level_test PRIVATE plane::common_include spdlog::spdlog)
+  add_test(NAME logging_level COMMAND logging_level_test)
+  set_tests_properties(logging_level PROPERTIES TIMEOUT 20)
 
   add_executable(flight_control_diagnostics_test tests/unit/flight_control_diagnostics_test.cpp)
   target_include_directories(flight_control_diagnostics_test PRIVATE src)

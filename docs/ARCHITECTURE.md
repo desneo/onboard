@@ -228,6 +228,11 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
   `AppConfig` 保留模块需要的有效配置字段，身份和连接信息仅由预置填充；配置加载失败时不替换原配置。
 - Runtime 按注册顺序执行 `init/start`，按逆序执行 `stop/release`。
 - 日志保留同步写入和线程安全 sink，由 spdlog 内置的一个周期线程批量刷新普通日志。
+  `[logging].level` 对应 `AppConfig::log_level` 和 `LogOptions::level`，默认 `info`；支持
+  `trace`、`debug`、`info`、`warn`、`error`、`critical` 和 `off`。Core 通过 Linux `inotify`
+  监控 `config/` 目录，只在 `plane.ini` 完成直接写入或原子替换时重新读取级别，并通过 logger 的
+  原子级别切换同时作用于文件和控制台，不重建 logger、sink 或刷新线程。非法配置保留当前有效级别；
+  其他运行配置不热加载。
   `[logging].flush_interval_ms` 对应 `AppConfig::log_flush_interval_ms` 和 `LogOptions::flush_interval_ms`，
   默认 1000 ms，必须为正整数；前台与 `--no-console` 使用相同策略。
   `[warn]`、`[error]` 自动立即刷新，`TaskScheduler::report_finished` 在统一结束摘要后主动刷新，

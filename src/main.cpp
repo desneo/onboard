@@ -5,7 +5,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 #include "camera/camera_control_module.h"
@@ -16,6 +15,7 @@
 #include "core/deps_check.h"
 #include "core/event_bus.h"
 #include "core/log.h"
+#include "core/log_level_watcher.h"
 #include "core/log_pattern.h"
 #include "core/runtime.h"
 #include "core/system_param_store.h"
@@ -37,6 +37,7 @@ void handle_stop_signal(int) { g_stop_requested = 1; }
 }  // namespace
 
 int main(int argc, char** argv) {
+    const std::string config_path = "config/plane.ini";
     plane::core::set_project_log_pattern();
     plane::core::LogOptions log_options;
     for (int i = 1; i < argc; ++i) {
@@ -52,14 +53,16 @@ int main(int argc, char** argv) {
     plane::core::AppConfig config;
     plane::core::init_logging(log_options);
 
-    if (!plane::core::load_config("config/plane.ini", config)) {
+    if (!plane::core::load_config(config_path, config)) {
         plane::core::shutdown_logging();
         return 1;
     }
     const std::string log_dir = config.log_dir.empty() ? log_options.log_dir : config.log_dir;
-    if (log_dir != log_options.log_dir || config.log_flush_interval_ms != log_options.flush_interval_ms) {
+    if (log_dir != log_options.log_dir || config.log_flush_interval_ms != log_options.flush_interval_ms ||
+        config.log_level != log_options.level) {
         log_options.log_dir = log_dir;
         log_options.flush_interval_ms = config.log_flush_interval_ms;
+        log_options.level = config.log_level;
         plane::core::shutdown_logging();
         plane::core::init_logging(log_options);
     }
@@ -67,9 +70,12 @@ int main(int argc, char** argv) {
     const plane::core::BuildInfo build_info = plane::core::current_build_info();
     SPDLOG_INFO("plane 程序启动: version={} git_hash={} build_type={}", build_info.version, build_info.git_hash,
                 build_info.build_type);
-    SPDLOG_INFO("运行配置: safeHeight_m={:.1f} state_report_period_ms={} is_sim={} flush_interval_ms={}",
+    SPDLOG_INFO("运行配置: safeHeight_m={:.1f} state_report_period_ms={} is_sim={} flush_interval_ms={} log_level={}",
                 config.system_param.safeHeight_m, config.state_report_period_ms, config.is_sim ? "true" : "false",
-                config.log_flush_interval_ms);
+                config.log_flush_interval_ms, plane::core::log_level_name(config.log_level));
+
+    plane::core::LogLevelWatcher log_level_watcher(config_path);
+    log_level_watcher.start();
 
     plane::core::EventBus event_bus;
     event_bus.subscribe<plane::communication::CommunicationError>(
@@ -101,6 +107,7 @@ int main(int argc, char** argv) {
     runtime.add_module(std::move(communication));
     runtime.add_module(std::move(state_monitor));
     if (!runtime.run()) {
+        log_level_watcher.stop();
         plane::core::shutdown_logging();
         return 1;
     }
@@ -109,7 +116,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_stop_signal);
     SPDLOG_INFO("系统运行中，Ctrl+C 退出");
     while (g_stop_requested == 0 && !plane::core::fatal_requested()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        log_level_watcher.wait_for_change(std::chrono::milliseconds(100));
     }
 
     int exit_code = 0;
@@ -120,6 +127,7 @@ int main(int argc, char** argv) {
         SPDLOG_INFO("收到退出信号，开始关闭");
     }
 
+    log_level_watcher.stop();
     runtime.shutdown();
 
     plane::core::shutdown_logging();

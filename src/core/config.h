@@ -17,6 +17,7 @@ struct AppConfig {
     plane::model::SystemParam system_param;
     std::string log_dir = "logs";
     int log_flush_interval_ms = kDefaultLogFlushIntervalMs;
+    spdlog::level::level_enum log_level = spdlog::level::info;
     int state_report_period_ms = 1000;
 
     std::string board_ip;
@@ -89,5 +90,9 @@ struct AppConfig {
 /// 未提供地址列表时，从本机网卡获取地址以匹配预置中的唯一飞机。
 bool load_config(const std::string& path, AppConfig& out,
                  const std::vector<std::string>* local_ipv4_addresses = nullptr);
+
+/// 仅加载运行时可热更新的 logging.level；缺少该配置时返回默认 Info。
+/// 加载失败时不修改 out，并通过 error 返回中文原因。
+bool load_log_level(const std::string& path, spdlog::level::level_enum& out, std::string& error);
 
 }  // namespace plane::core

@@ -192,6 +192,9 @@ tail -f logs/plane.log
 
 主日志固定写入 `logs/plane.log`，重启后追加；单文件达到 50 MB 后按
 `plane.1.log`、`plane.2.log` 至 `plane.5.log` 轮转（序号越小越新，超过 5 份淘汰最旧文件）。
+全局日志级别由 `[logging].level` 配置，默认 `info`，支持 `trace`、`debug`、`info`、`warn`、
+`error`、`critical` 和 `off`。程序运行中保存 `config/plane.ini` 后自动应用新级别，日志文件和
+前台控制台同步生效；非法配置保留当前级别。其他配置仍须重启程序生效。
 普通 `[info]` 日志按 `[logging].flush_interval_ms` 批量刷新，默认 1000 ms，必须为正整数；
 即使没有后续日志，周期刷新也会使已有内容可被 `tail -f` 读取。
 `[warn]`、`[error]` 以及任务、指令和自检的成功、失败、中止结束摘要立即刷新。
@@ -342,6 +345,7 @@ uORB 遥测主题；艾晟和捷联的 104 字节帧发布为 `dyt_aisheng_telem
 | --- | --- |
 | `system.safe_height_m` | 未指定起飞高度时使用的安全高度 |
 | `system.log_dir` | 日志目录 |
+| `logging.level` | 全局日志级别，默认 `info`；支持 `trace`、`debug`、`info`、`warn`、`error`、`critical`、`off`，运行中修改后自动生效 |
 | `logging.flush_interval_ms` | 普通日志批量刷新周期，默认 1000 ms，必须为正整数；警告、错误和任务／指令／自检结束摘要立即刷新 |
 | `camera.pod_state_report_hz` | `PodState` 上报频率，必填正整数，随包配置为 5 Hz |
 | `system.state_report_period_ms` | 状态上报周期 |
@@ -411,7 +415,8 @@ GCS 预检；串口和其他 UDP 连接仍以 `CompanionComputer` 身份接入�
 | --- | --- |
 | `safety.alert_voltage_threshold_v` | 实机低电压告警阈值 |
 
-配置文件修改后重启程序生效；`SystemParam` 消息可在运行中更新安全高度。
+除 `logging.level` 外，配置文件修改后重启程序生效；`logging.level` 保存后由程序自动热加载，
+`SystemParam` 消息可在运行中更新安全高度。
 
 ## AgentInfo 上报与查询
 
