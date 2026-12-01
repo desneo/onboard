@@ -111,7 +111,7 @@
 - 必须按可配置周期向地面站和其他无人机发送本机状态。
 - 必须向地面站上报当前任务状态、行为树和执行节点。
 - 无任务时上报无任务；独立 Command 不产生 Task 状态。
-- 必须依据最近收到地面站报文的时间维护地面站链路状态，超时阈值可配置。
+- 必须以 `station/liveliness/{stationId}` 存活标记作为地面站链路状态的唯一依据：任一地面站上线时连接，最后一个地面站下线时断开；业务报文不续期。
 
 ## 4. Command 与 Task
 
@@ -300,7 +300,7 @@
 ### 7.2 节点信息与主动查询
 
 - 飞机和地面站以公共 `AgentInfo` 广播节点信息。机载填写 `agentId = planeId` 和 `agentType = Vehicle`，从配置读取 IP 和视频地址，从仿真判定读取 `isSim`。
-- 机载先订阅 `sendToAll` 并注册查询接口，再声明 `plane/liveliness/{planeId}`。通信启动和发现其他节点上线或重连时，机载向 `sendToAll` 发布本机 `AgentInfo`，按存活标记去重。
+- 机载先订阅 `sendToAll`、`plane/liveliness/*` 和 `station/liveliness/*` 并注册查询接口，再声明 `plane/liveliness/{planeId}`。通信启动和发现其他节点上线或重连时，机载向 `sendToAll` 发布本机 `AgentInfo`，按存活标记去重。
 - 机载接收并校验其他节点的 `AgentInfo`，要求 `agentId` 与信封的 `senderId` 一致。
 - 支持 Zenoh 原生 get/queryable 查询 `queryToAgent/{agentId}/AgentInfo`，返回标准 `Message` 信封。查询失败时返回错误。
 - 查询读取节点元数据，视频地址用于下游播放。

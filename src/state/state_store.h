@@ -1,10 +1,7 @@
 #pragma once
 
-#include <atomic>
-#include <cstdint>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -35,20 +32,15 @@ class StateStore final : public plane::core::IModule, public StateStoreApi {
 
     void update_own_state(const plane::model::VehicleState& state) override;
     void update_peer_state(const plane::model::VehicleState& state) override;
-    void notify_station_seen() override;
+    void set_gcs_link_connected(bool connected) override;
 
    private:
-    void tick_loop();
-
     plane::core::EventBus& event_bus_;
-    const plane::core::AppConfig& config_;
+    std::mutex gcs_transition_mutex_;
     mutable std::mutex mutex_;
     plane::model::VehicleState own_;
     std::unordered_map<std::string, plane::model::VehicleState> peers_;
     bool gcs_connected_ = false;
-    std::int64_t gcs_last_seen_ms_ = 0;
-    std::thread tick_;
-    std::atomic<bool> running_{false};
 };
 
 }  // namespace plane::state

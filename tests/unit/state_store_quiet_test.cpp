@@ -29,5 +29,26 @@ int main() {
     if (updates != 100 || !store.peer_state(state.planeId, latest) || latest.airspeed_m_s != 99.0F) return 1;
     logger->flush();
     if (!output.str().empty()) return 2;
+
+    int link_updates = 0;
+    bool latest_connected = false;
+    event_bus.subscribe<plane::state::GcsLinkState>(
+        plane::state::events::kGcsLinkChanged,
+        [&](const plane::state::GcsLinkState& link) {
+            ++link_updates;
+            latest_connected = link.connected;
+        });
+    store.set_gcs_link_connected(true);
+    store.set_gcs_link_connected(true);
+    if (!store.gcs_link().connected || link_updates != 1 || !latest_connected) return 3;
+    store.set_gcs_link_connected(false);
+    store.set_gcs_link_connected(false);
+    if (store.gcs_link().connected || link_updates != 2 || latest_connected) return 4;
+    logger->flush();
+    const std::string logs = output.str();
+    if (logs.find("地面站链路状态: 已连接") == std::string::npos ||
+        logs.find("地面站链路状态: 已断开") == std::string::npos) {
+        return 5;
+    }
     return 0;
 }

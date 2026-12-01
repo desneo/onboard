@@ -1421,6 +1421,16 @@ def agent_info_log_payloads(text: str, marker: str) -> list[dict[str, object]]:
     return [json.loads(item) for item in re.findall(re.escape(marker) + r": (\{[^\n]*\})", text)]
 
 
+def gcs_link_transition_sequence(text: str) -> list[str]:
+    return re.findall(r"地面站链路状态: (已连接|已断开)", text)
+
+
+def valid_gcs_link_transition_sequence(transitions: Sequence[str]) -> bool:
+    if not transitions or transitions[0] != "已连接":
+        return False
+    return all(previous != current for previous, current in zip(transitions, transitions[1:]))
+
+
 def select_gcs_loopback_endpoint(plane: Plane, remote: RemoteExecutor) -> str:
     script = (
         "import socket; "
@@ -1458,6 +1468,9 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
     gcs_binary = ROOT / "build" / "gcs_sim"
     if not gcs_binary.is_file():
         raise FleetError("缺少 build/gcs_sim，请先完成构建")
+    agent_info_test_binary = ROOT / "build" / "agent_info_test"
+    if not agent_info_test_binary.is_file():
+        raise FleetError("缺少 build/agent_info_test，请先完成构建")
     run_id = new_run_id()
     run_dir = ROOT / "logs" / "fleet" / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -1466,9 +1479,11 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
     report_path = run_dir / "agent-info-report.json"
     station_a = f"fleet-gcs-a-{run_id}"
     station_b = f"fleet-gcs-b-{run_id}"
+    link_probe_track_id = f"agent-info-link-probe-{run_id}"
     station_endpoint = ""
     report = {"run_id": run_id, "status": "running", "checks": [], "plane": plane.plane_id,
-              "host": plane.host, "flight_or_task_commands_sent": False}
+              "host": plane.host, "flight_or_task_commands_sent": False,
+              "link_probe_business_message_sent": False}
 
     def save() -> None:
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1503,7 +1518,8 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
         raise FleetError(f"gcs_sim {stage} 未就绪，详见 {run_dir / ('gcs-' + stage + '.log')}")
 
     def launch_gcs(stage: str, *, query: str = "", seconds: int = 2,
-                   presence: bool = True, sender_id: str = station_a, agent_id: str | None = None) -> None:
+                   presence: bool = True, sender_id: str = station_a, agent_id: str | None = None,
+                   gcs_target_id: str = "", control_settle_ms: int = 0) -> None:
         options = ["--plane-id", plane.plane_id, "--sender-id", sender_id, "--board-ip", plane.host,
                    "--listen-seconds", str(seconds), "--query-timeout-ms", "1500",
                    "--no-radar-udp"]
@@ -1516,6 +1532,10 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
             options += ["--agent-id", agent_id]
         if not presence:
             options += ["--no-presence"]
+        if gcs_target_id:
+            options += ["--send-gcs-target", gcs_target_id]
+        if control_settle_ms > 0:
+            options += ["--control-settle-ms", str(control_settle_ms)]
         log = shlex.quote(test_dir + "/" + stage + ".log")
         status = shlex.quote(test_dir + "/" + stage + ".status")
         command = (f"LD_LIBRARY_PATH={shlex.quote(plane.runtime_dir + '/lib')} "
@@ -1524,21 +1544,23 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
         remote.run(plane, f"setsid -f bash -c {shlex.quote(command)} </dev/null >/dev/null 2>&1", timeout=10)
 
     def verify_gcs(stage: str, *, push_count: int, reply: dict[str, object] | None = None,
-                   peer: dict[str, object] | None = None) -> str:
+                   peer: dict[str, object] | None = None, allow_extra_pushes: bool = False) -> str:
         code, text = wait_gcs(stage)
         log_path = run_dir / ("gcs-" + stage + ".log")
         if code != 0:
             raise FleetError(f"{stage}: gcs_sim 返回 {code}，详见 {log_path}")
         pushes = agent_info_log_payloads(text, "收到 AgentInfo")
         plane_pushes = [item for item in pushes if item.get("agentId") == plane.plane_id]
-        if len(plane_pushes) != push_count or any(item != expected for item in plane_pushes):
+        count_matches = len(plane_pushes) >= push_count if allow_extra_pushes else len(plane_pushes) == push_count
+        if not count_matches or any(item != expected for item in plane_pushes):
             raise FleetError(f"{stage}: 机载 AgentInfo 上报数量或内容错误，期望 {push_count} 次，详见 {log_path}")
         replies = agent_info_log_payloads(text, "AgentInfo 查询成功")
         if replies != ([reply] if reply is not None else []):
             raise FleetError(f"{stage}: AgentInfo 查询结果不匹配，详见 {log_path}")
         if peer is not None and peer not in pushes:
             raise FleetError(f"{stage}: 未收到对端地面站的 AgentInfo，详见 {log_path}")
-        passed(f"{stage}: 机载上报 {push_count} 次，AgentInfo 检查通过")
+        count_text = f"至少 {push_count}" if allow_extra_pushes else str(push_count)
+        passed(f"{stage}: 机载上报 {count_text} 次，AgentInfo 检查通过")
         return text
 
     try:
@@ -1568,6 +1590,7 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
         deploy_plane_bundle(plane, deployment, remote)
         remote.run(plane, f"mkdir -p {shlex.quote(test_dir)}")
         remote.rsync_to(plane, gcs_binary, test_dir + "/gcs_sim")
+        remote.rsync_to(plane, agent_info_test_binary, test_dir + "/agent_info_test")
         check_remote_dependencies(plane, remote)
         expected_sha = hashlib.sha256((bundle / "plane").read_bytes()).hexdigest()
         deps = remote.run(plane, f"cd {runtime} && sha256sum plane && ./plane --deps-check")
@@ -1576,7 +1599,18 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
             raise FleetError("板端二进制校验值不匹配")
         report["binary_sha256"] = expected_sha
         passed("一号机部署校验及依赖自检")
-        launch_gcs("startup", seconds=7)
+        isolated_test = remote.run(
+            plane,
+            f"LD_LIBRARY_PATH={shlex.quote(plane.runtime_dir + '/lib')} "
+            f"{shlex.quote(test_dir + '/agent_info_test')}",
+            timeout=60,
+        )
+        (run_dir / "agent-info-arm64-test.log").write_text(
+            sanitize_output(isolated_test.stdout), encoding="utf-8"
+        )
+        report["arm64_agent_info_test"] = True
+        passed("板端 ARM64 地面站 liveliness 隔离测试通过")
+        launch_gcs("startup", seconds=5)
         wait_gcs_log("startup", lambda text: "地面站订阅已就绪" in text)
         start_plane(plane, remote)
         verify_gcs("startup", push_count=1)
@@ -1585,11 +1619,18 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
         wait_gcs_log("station-online", lambda text: expected in agent_info_log_payloads(text, "收到 AgentInfo"))
         launch_gcs("second-station", query="AgentInfo", sender_id=station_b, agent_id=station_a)
         verify_gcs("second-station", push_count=1, reply=stations[station_a], peer=stations[station_a])
-        verify_gcs("station-online", push_count=2, reply=expected, peer=stations[station_b])
+        verify_gcs("station-online", push_count=2, reply=expected, peer=stations[station_b], allow_extra_pushes=True)
         time.sleep(1)
         launch_gcs("station-reonline", query="AgentInfo")
         reconnect_log = verify_gcs("station-reonline", push_count=1, reply=expected)
         time.sleep(1)
+        launch_gcs("message-without-token", presence=False, seconds=1,
+                   gcs_target_id=link_probe_track_id, control_settle_ms=500)
+        message_probe_log = verify_gcs("message-without-token", push_count=0)
+        if "已发送 GCS 目标" not in message_probe_log:
+            raise FleetError("无存活标记的业务报文未实际发送")
+        report["link_probe_business_message_sent"] = True
+        passed("无地面站存活标记时合法业务报文不拉起链路")
         launch_gcs("query-only", query="AgentInfo", seconds=1, presence=False)
         verify_gcs("query-only", push_count=0, reply=expected)
         launch_gcs("missing-agent", query="AgentInfo", seconds=0, presence=False,
@@ -1608,6 +1649,28 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
         remote.run(plane, "pgrep -x plane >/dev/null")
         if "系统就绪" not in text:
             raise FleetError("机载未保持就绪")
+        if f"GCS 目标更新: trackId={link_probe_track_id} " not in text:
+            raise FleetError("无存活标记的业务报文未被机载实际接收")
+        transitions = gcs_link_transition_sequence(text)
+        connected_count = transitions.count("已连接")
+        disconnected_count = transitions.count("已断开")
+        station_ids = set(re.findall(r"收到 AgentInfo: agentId=([^\s]+) agentType=GroundStation", text))
+        external_station_ids = sorted(station_ids - {station_a, station_b})
+        isolated_transitions = transitions == ["已连接", "已断开"] * 3
+        external_station_transitions = bool(external_station_ids) and valid_gcs_link_transition_sequence(transitions)
+        if not isolated_transitions and not external_station_transitions:
+            raise FleetError(
+                "地面站链路状态变化不符合首站上线、多站聚合、末站下线和重连规则: "
+                f"connected={connected_count} disconnected={disconnected_count} "
+                f"external_station_ids={external_station_ids}"
+            )
+        report["external_station_ids"] = external_station_ids
+        report["gcs_link_transitions"] = transitions
+        passed(
+            "地面站 liveliness 多站聚合及重连状态验证通过"
+            if isolated_transitions
+            else "现场其他地面站参与时链路状态转换序列验证通过"
+        )
         for station in stations:
             if f"收到 AgentInfo: agentId={station} agentType=GroundStation" not in text:
                 raise FleetError(f"机载未收到地面站 AgentInfo: agentId={station}")

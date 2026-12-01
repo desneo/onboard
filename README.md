@@ -346,12 +346,11 @@ uORB 遥测主题；艾晟和捷联的 104 字节帧发布为 `dyt_aisheng_telem
 | `communication.zenoh_config_file` | Zenoh 原生配置文件，默认 `config/zenoh.json5` |
 | `communication.ack_timeout_ms` / `ack_max_retries` | 可靠消息确认超时和重试次数 |
 | `communication.rx_queue_max` | 通信接收队列容量，满时丢弃最旧消息 |
-| `communication.gcs_link_timeout_ms` | 地面站链路超时阈值 |
 | `communication.debug_log` | 是否记录 Zenoh 消息目标端点 |
 
 Zenoh 使用 peer 模式。机群预置通过 TCP 单播建链，组播发现和 gossip 由 Zenoh 原生配置控制，默认开启。
 `config/zenoh.json5` 将 `transport/unicast/open_timeout` 设为 `2000` 毫秒，限制每次主动建链的等待时间；
-连接失败后仍按默认策略重试。该值不修改已建立连接的在线判定或业务消息确认超时。
+连接失败后仍按默认策略重试。该值不改变基于 `station/liveliness` 的地面站链路状态或业务消息确认超时。
 从运行目录根部启动时加载此文件；清空 `zenoh_config_file` 则使用 Zenoh 库的默认配置。
 SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.168.1.56`）。
 测试部署使用包内预置的 SITL UDP 端口，主机统一为清单中的仿真主机；启动前核对对应端口实际监听，
@@ -417,6 +416,8 @@ GCS 预检；串口和其他 UDP 连接仍以 `CompanionComputer` 身份接入�
 机载和地面站通过 `sendToAll` 发布 `AgentInfo`。节点启动、发现其他节点上线或重连时上报，
 重复上线通知按存活标记去重。各节点在同一 Zenoh 网络中使用唯一的 `agentId`。
 字段、枚举和通信地址见 [`message.h`](../common/common_include/message.h) 与[跨端流程](../common/docs/groundstation-onboard-flow.md)。
+机载以 `station/liveliness/{stationId}` 作为地面站链路状态的唯一依据：任一地面站存活标记上线时为已连接，
+最后一个标记下线时为已断开。`TaskInfo`、`Command`、`SystemParam`、`GcsTarget` 和 `PodCommand` 等业务报文不改变该状态。
 
 机载的 `agentType = "Vehicle"`，`isSim` 沿用飞控仿真判定。`gcs_sim` 上报 `agentType = "GroundStation"` 和
 `isSim = true`，默认 `agentId = "gcs-sim"`。多实例联调时分别用 `--sender-id` 设置唯一 ID，通信 IP 由 `--board-ip` 指定。

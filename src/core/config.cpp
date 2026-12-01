@@ -424,7 +424,6 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"communication.ack_timeout_ms", "comm_ack_timeout_ms"},
         {"communication.ack_max_retries", "comm_ack_max_retries"},
         {"communication.rx_queue_max", "comm_rx_queue_max"},
-        {"communication.gcs_link_timeout_ms", "gcs_link_timeout_ms"},
         {"flight_control.heartbeat_timeout_ms", "fc_heartbeat_timeout_ms"},
         {"flight_control.route_speed_m_s", "fc_route_speed_m_s"},
         {"behavior_tree.tree_update_rate_hz", "bt_update_rate_hz"},
@@ -529,8 +528,6 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             out.comm_ack_max_retries = std::stoi(value);
         } else if (key == "comm_rx_queue_max") {
             out.comm_rx_queue_max = std::stoi(value);
-        } else if (key == "gcs_link_timeout_ms") {
-            out.gcs_link_timeout_ms = std::stoi(value);
         } else if (key == "fc_heartbeat_timeout_ms") {
             out.fc_heartbeat_timeout_ms = std::stoi(value);
         } else if (key == "fc_route_speed_m_s") {

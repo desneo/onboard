@@ -98,9 +98,10 @@ OpenCV、RGA、Pluma 或 RKNN。
 
 ### 3.2 通信边界
 
-Communication 通过 ZenohTransport 声明 `plane/liveliness/<plane_id>` 并订阅 `plane/liveliness/*`，
-开启 history 以发现先上线的节点。仅记录其他飞机的上下线变化；重复通知不重复打印。
-存活性判断由 Zenoh 负责，状态更新日志不作为在线心跳。所有参与此发现机制的飞机均需声明存活标记。
+Communication 通过 ZenohTransport 声明 `plane/liveliness/<plane_id>`，并订阅
+`plane/liveliness/*` 和 `station/liveliness/*`，开启 history 以发现先上线的节点。
+其他飞机的上下线变化按存活标记去重记录。任一地面站标记在线时地面站链路为已连接，
+最后一个标记下线时为已断开。存活性判断由 Zenoh 负责，业务报文和状态更新日志不作为在线心跳。
 
 `message.h` 定义 `AgentInfo`、`AgentType`、查询地址与两类存活标记。Communication 先订阅报文、
 存活标记并声明查询服务，再声明自身标记，由工作线程向 `sendToAll` 发布 `AgentInfo`。
@@ -110,7 +111,6 @@ IP、视频地址与仿真判定结果。
 ZenohTransport 管理原生 queryable 的生命周期和带超时的 get。`CommunicationApi::queryAgent` 通过
 `queryToAgent/{agentId}/AgentInfo` 查询，校验响应 key、消息类型、发送方和载荷中的 Agent ID。
 查询属于信息接口，回包为标准 `Message`。停止时先释放 queryable，再关闭 Session。
-成功解码 TaskInfo、Command、SystemParam 或 GcsTarget 时更新地面站链路活跃时间。
 
 `PodCommand` 使用指定飞机单播，Communication 校验报文并向 Camera 交接指令，设备 I/O 在 Camera 工作线程执行。Communication 读取 Camera 的最新快照，按必填的 `camera.pod_state_report_hz` 配置频率上报 `PodState`。
 

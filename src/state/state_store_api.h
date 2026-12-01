@@ -20,7 +20,7 @@ class StateStoreApi {
 
     virtual void update_own_state(const plane::model::VehicleState& state) = 0;
     virtual void update_peer_state(const plane::model::VehicleState& state) = 0;
-    virtual void notify_station_seen() = 0;
+    virtual void set_gcs_link_connected(bool connected) = 0;
 };
 
 }  // namespace plane::state

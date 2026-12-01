@@ -64,8 +64,8 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
     void enqueue_wire(std::string raw, bool unicast);
     bool enqueue_alert(const plane::model::Alert& alert);
     plane::model::AgentInfo agent_info() const;
-    bool update_agent_liveliness(const std::string& key_expr, bool online);
     void on_peer_liveliness(const std::string& key_expr, bool online);
+    void on_station_liveliness(const std::string& key_expr, bool online);
     void worker_loop();
     void on_wire_message(const IncomingMessage& incoming);
     void handle_envelope(const plane::model::Message& envelope, const IncomingMessage& incoming);
@@ -87,7 +87,8 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
     ZenohTransport transport_;
     std::mutex presence_mutex_;
     bool presence_active_ = false;
-    std::unordered_set<std::string> online_agents_;
+    std::unordered_set<std::string> online_planes_;
+    std::unordered_set<std::string> online_stations_;
     std::atomic<bool> agent_info_pending_{false};
     std::mutex rx_mutex_;
     std::condition_variable rx_cv_;

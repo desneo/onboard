@@ -149,7 +149,8 @@ bool CommunicationModule::start() {
     {
         std::lock_guard<std::mutex> lock(presence_mutex_);
         presence_active_ = true;
-        online_agents_.clear();
+        online_planes_.clear();
+        online_stations_.clear();
         agent_info_pending_ = true;
     }
     if (!transport_.subscribe_liveliness(
@@ -158,7 +159,7 @@ bool CommunicationModule::start() {
             error) ||
         !transport_.subscribe_liveliness(
             station_liveliness_key("*"),
-            [this](const std::string& key_expr, bool online) { update_agent_liveliness(key_expr, online); },
+            [this](const std::string& key_expr, bool online) { on_station_liveliness(key_expr, online); },
             error) ||
         !transport_.declare_queryable(
             query_key,
@@ -196,8 +197,10 @@ void CommunicationModule::stop() {
     {
         std::lock_guard<std::mutex> lock(presence_mutex_);
         presence_active_ = false;
-        online_agents_.clear();
+        online_planes_.clear();
+        online_stations_.clear();
         agent_info_pending_ = false;
+        state_store_.set_gcs_link_connected(false);
     }
     if (worker_.joinable()) {
         worker_.join();
@@ -237,18 +240,6 @@ bool CommunicationModule::queryAgent(const std::string& agent_id, plane::model::
 
 plane::model::AgentInfo CommunicationModule::agent_info() const {
     return {config_.plane_id, plane::model::AgentType::Vehicle, config_.board_ip, config_.pod_video_url, config_.is_sim};
-}
-
-bool CommunicationModule::update_agent_liveliness(const std::string& key_expr, bool online) {
-    std::lock_guard<std::mutex> lock(presence_mutex_);
-    if (!presence_active_) return false;
-    if (!online) {
-        return online_agents_.erase(key_expr) != 0;
-    }
-    if (!online_agents_.insert(key_expr).second) return false;
-    agent_info_pending_ = true;
-    rx_cv_.notify_one();
-    return true;
 }
 
 void CommunicationModule::enqueue_wire(std::string raw, bool unicast) {
@@ -291,14 +282,46 @@ void CommunicationModule::on_peer_liveliness(const std::string& key_expr, bool o
         return;
     }
     const std::string plane_id = key_expr.substr(prefix.size());
-    if (plane_id.empty() || plane_id == config_.plane_id) {
+    if (!is_valid_agent_id(plane_id) || plane_id == config_.plane_id) {
         return;
     }
-    if (update_agent_liveliness(key_expr, online)) {
-        if (online) {
-            SPDLOG_INFO("他机上线: {}", plane_id);
-        } else {
-            SPDLOG_INFO("他机下线: {}", plane_id);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(presence_mutex_);
+        if (!presence_active_) return;
+        changed = online ? online_planes_.insert(plane_id).second : online_planes_.erase(plane_id) != 0;
+        if (changed && online) {
+            agent_info_pending_ = true;
+        }
+    }
+    if (!changed) return;
+    if (online) {
+        SPDLOG_INFO("他机上线: {}", plane_id);
+    } else {
+        SPDLOG_INFO("他机下线: {}", plane_id);
+    }
+}
+
+void CommunicationModule::on_station_liveliness(const std::string& key_expr, bool online) {
+    static const std::string prefix = station_liveliness_key("");
+    if (key_expr.compare(0, prefix.size(), prefix) != 0) {
+        return;
+    }
+    const std::string station_id = key_expr.substr(prefix.size());
+    if (!is_valid_agent_id(station_id)) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(presence_mutex_);
+        if (!presence_active_) return;
+        const bool changed =
+            online ? online_stations_.insert(station_id).second : online_stations_.erase(station_id) != 0;
+        if (changed && online) {
+            agent_info_pending_ = true;
+        }
+        if (changed) {
+            state_store_.set_gcs_link_connected(!online_stations_.empty());
         }
     }
 }
@@ -392,7 +415,6 @@ void CommunicationModule::handle_pod_command(const plane::model::Message& envelo
         report_error("PodCommand 解码失败: " + error);
         return;
     }
-    state_store_.notify_station_seen();
     if (command.type == plane::model::PodCommandType::SetRate) {
         if (camera_) {
             camera_->submit_command(command, incoming.received_at);
@@ -433,7 +455,6 @@ void CommunicationModule::handle_envelope(const plane::model::Message& envelope,
                 report_error("TaskInfo 解码失败: " + error);
                 return;
             }
-            state_store_.notify_station_seen();
             if (remember_flight_control(envelope)) {
                 event_bus_.publish(events::kTaskInfoReceived,
                                    ReceivedControl<plane::model::TaskInfo>{std::move(value), incoming.received_at});
@@ -451,7 +472,6 @@ void CommunicationModule::handle_envelope(const plane::model::Message& envelope,
                 (!incoming.unicast || !is_valid_agent_id(envelope.senderId) || envelope.messageId.empty())) {
                 return;
             }
-            state_store_.notify_station_seen();
             if (remember_flight_control(envelope)) {
                 event_bus_.publish(events::kCommandReceived,
                                    ReceivedControl<plane::model::Command>{std::move(value), incoming.received_at});
@@ -465,7 +485,6 @@ void CommunicationModule::handle_envelope(const plane::model::Message& envelope,
                 report_error("SystemParam 解码失败: " + error);
                 return;
             }
-            state_store_.notify_station_seen();
             event_bus_.publish(events::kSystemParamReceived, value);
             break;
         }
@@ -475,7 +494,6 @@ void CommunicationModule::handle_envelope(const plane::model::Message& envelope,
                 report_error("GcsTarget 解码失败: " + error);
                 return;
             }
-            state_store_.notify_station_seen();
             event_bus_.publish(events::kGcsTargetReceived, value);
             break;
         }

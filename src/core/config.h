@@ -36,7 +36,6 @@ struct AppConfig {
     int comm_ack_timeout_ms = 500;
     int comm_ack_max_retries = 3;
     int comm_rx_queue_max = 1024;
-    int gcs_link_timeout_ms = 2000;
 
     std::string fc_link_type;
     std::string fc_udp_url;

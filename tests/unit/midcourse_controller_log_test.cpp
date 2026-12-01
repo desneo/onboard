@@ -99,7 +99,7 @@ class FakeStateStore final : public plane::state::StateStoreApi {
     plane::state::GcsLinkState gcs_link() const override { return {}; }
     void update_own_state(const plane::model::VehicleState& state) override { value = state; }
     void update_peer_state(const plane::model::VehicleState&) override {}
-    void notify_station_seen() override {}
+    void set_gcs_link_connected(bool) override {}
 };
 
 plane::model::GcsTarget target(int index) {

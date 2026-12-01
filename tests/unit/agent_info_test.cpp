@@ -22,6 +22,7 @@
 #include "communication/plane_query.h"
 #include "communication/serialization.h"
 #include "core/config.h"
+#include "state/state_events.h"
 #include "state/state_store.h"
 
 namespace {
@@ -131,6 +132,7 @@ int main() {
     std::vector<PodState> pod_states;
     std::vector<std::chrono::steady_clock::time_point> pod_report_times;
     std::vector<SelfCheckResult> self_check_results;
+    std::vector<plane::state::GcsLinkState> gcs_links;
     int command_count = 0;
     int self_check_count = 0;
     int task_count = 0;
@@ -234,6 +236,19 @@ int main() {
         expected_task_received = task.taskId == "task-1" && task.taskAction == plane::model::TaskAction::Stop;
         ++task_count;
     });
+    bus.subscribe<plane::state::GcsLinkState>(plane::state::events::kGcsLinkChanged,
+                                              [&](const plane::state::GcsLinkState& link) {
+                                                  std::lock_guard<std::mutex> lock(mutex);
+                                                  gcs_links.push_back(link);
+                                                  changed.notify_all();
+                                              });
+    auto wait_gcs_link = [&](std::size_t count, bool connected) {
+        std::unique_lock<std::mutex> lock(mutex);
+        require(changed.wait_for(lock, std::chrono::seconds(4), [&]() { return gcs_links.size() >= count; }),
+                "缺少地面站链路状态变化");
+        require(gcs_links.size() == count && gcs_links.back().connected == connected,
+                "地面站链路状态或事件数量错误");
+    };
     plane::state::StateStore store(bus, config);
     Tasks tasks;
     plane::communication::CommunicationModule module(bus, config, store, tasks, &camera);
@@ -268,7 +283,7 @@ int main() {
         require(expected_flight_command_received && expected_task_received && command_count == 1 && task_count == 1,
                 "飞行指令或任务未送达，或重传报文再次进入调度");
     }
-    require(store.gcs_link().connected, "valid controls did not update station activity");
+    require(!store.gcs_link().connected, "没有 station liveliness 时业务报文错误更新地面站链路");
 
     const Message self_check{"check-station", "self-check", MessageType::Command,
                              R"({"commandId":"check-1","type":"SelfCheck"})"};
@@ -445,11 +460,14 @@ int main() {
                 "机载接收的节点信息错误");
     };
     start_station(station_a, a_info, 2);
+    wait_gcs_link(1, true);
     wait_received(1, a_info);
     require(station_a.declare_liveliness_token(station_liveliness_key(a_info.agentId), error), error);
     wait_count(2);
     quiet(2);
+    wait_gcs_link(1, true);
     start_station(station_b, b_info, 3);
+    wait_gcs_link(1, true);
     wait_received(2, b_info);
     require(module.queryAgent(a_info.agentId, reply, error), error);
     require(from_payload(reply.payload, info, error) && info.agentType == AgentType::GroundStation &&
@@ -468,9 +486,20 @@ int main() {
     quiet(4);
     station_a.close();
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    wait_gcs_link(1, true);
     start_station(station_a, a_info, 5);
+    wait_gcs_link(1, true);
     wait_received(3, a_info);
     quiet(5);
+    station_b.close();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    wait_gcs_link(1, true);
+    station_a.close();
+    wait_gcs_link(2, false);
+    start_station(station_a, a_info, 6);
+    wait_gcs_link(3, true);
+    wait_received(4, a_info);
+    quiet(6);
     {
         std::lock_guard<std::mutex> lock(mutex);
         for (std::size_t index = 1; index < message_ids.size(); ++index) {
@@ -479,14 +508,15 @@ int main() {
     }
     // GCS 先在线再启动飞机：history 发现与启动待发送合并。
     module.stop();
+    wait_gcs_link(4, false);
     config.pod_state_report_hz = 5;
     {
         std::lock_guard<std::mutex> lock(mutex);
         pod_report_times.clear();
     }
     require(module.start(), "机载重启失败");
-    wait_count(6);
-    quiet(6);
+    wait_count(7);
+    wait_gcs_link(5, true);
     {
         std::unique_lock<std::mutex> lock(mutex);
         require(changed.wait_for(lock, std::chrono::seconds(4), [&]() { return pod_report_times.size() >= 3; }),
@@ -496,6 +526,7 @@ int main() {
                 "吊舱状态上报与默认 5 Hz 不符");
     }
     module.stop();
+    wait_gcs_link(6, false);
     station_a.close();
     station_b.close();
     require(!queryAgent(observer, config.plane_id, reply, error, 100), "停机后查询接口仍然有效");

@@ -23,6 +23,21 @@ SPEC.loader.exec_module(fleetctl)
 
 
 class FleetCtlTest(unittest.TestCase):
+    def test_gcs_link_transition_sequence_requires_alternating_states(self):
+        text = "\n".join(
+            (
+                "地面站链路状态: 已连接",
+                "地面站链路状态: 已断开",
+                "地面站链路状态: 已连接",
+            )
+        )
+        transitions = fleetctl.gcs_link_transition_sequence(text)
+        self.assertEqual(["已连接", "已断开", "已连接"], transitions)
+        self.assertTrue(fleetctl.valid_gcs_link_transition_sequence(transitions))
+        self.assertFalse(fleetctl.valid_gcs_link_transition_sequence([]))
+        self.assertFalse(fleetctl.valid_gcs_link_transition_sequence(["已断开"]))
+        self.assertFalse(fleetctl.valid_gcs_link_transition_sequence(["已连接", "已连接"]))
+
     def configuration(self, plane, main="", profile=None, fc_url="udpout://192.168.1.40:14280"):
         if profile is None:
             profile = (
@@ -666,6 +681,7 @@ class FleetCtlTest(unittest.TestCase):
                 temporary_root = Path(directory)
                 (temporary_root / "build").mkdir()
                 (temporary_root / "build/gcs_sim").touch()
+                (temporary_root / "build/agent_info_test").touch()
                 bundle = self.write_bundle(temporary_root, config.planes[0])
                 (bundle / fleetctl.PLANE_CONFIG).write_text("[deployment]\nprofile = \n", encoding="utf-8")
                 remote = self.local_remote({config.planes[0].host})
@@ -695,6 +711,7 @@ class FleetCtlTest(unittest.TestCase):
                 temporary_root = Path(directory)
                 (temporary_root / "build").mkdir()
                 (temporary_root / "build/gcs_sim").touch()
+                (temporary_root / "build/agent_info_test").touch()
                 bundle = self.write_bundle(temporary_root, config.planes[0], profile=profile)
                 remote = Mock()
                 def network_information(plane, script, **kwargs):
