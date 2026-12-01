@@ -222,6 +222,8 @@ tail -f logs/plane.log
 本项目中制导适配层日志摘要中的速度、加速度、角度、角速度和 `eta_seconds` 固定显示 2 位小数，四元数固定显示
 4 位小数，`thrust_body` 固定显示 3 位小数；显示时舍入，舍入为零时不保留负号。
 位置和算法字段保持公共接口原名，协议 JSON、原始数据和业务计算不进行显示舍入。
+成功向 `sendToStation` 发布的 `PodState` 以 `[debug]` 记录完整 `payload`，包含 `fields`
+的实际键值；日志频率与 `camera.pod_state_report_hz` 一致，默认 `info` 级别不输出。
 机载控制闭环不调用 `getTelemetry()`、`updateGimbal()` 或 `notifyHandoverConfirmed()`；
 `handover_ready` 不直接切换飞控模式或控制吊舱，只有同时取得当前连接内有效的飞控末制导准备状态时才触发交班。
 末制导只在连接／订阅建立、`ready/state` 变化、交班、首次 `Start`、进入 `Striking/Succeeded/Failed`、

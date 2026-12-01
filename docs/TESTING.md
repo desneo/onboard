@@ -378,6 +378,9 @@ UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由
 
 再分别使用 `--pod-zero-pitch`、`--pod-zero-yaw`、`--pod-rate 8,-5,1500` 和 `--pod-rate-timeout -8,5,1500`。
 验收以 `PodState` 的实测角度和速度确认到位、另一轴保持及停止。使用 `gcs_sim` 日志时间核对 `plane.ini` 配置的发布频率，随包配置为 5 Hz。捷联反馈应显示 `canMove=false`，并省略机械框架角。
+板端将 `logging.level` 临时调整为 `debug` 后，检查“已上报 `PodState`”日志的完整
+`payload`：`connected=true` 时 `fields` 应包含当前型号的实测键值，且日志频率与
+`camera.pod_state_report_hz` 一致。取证后将日志级别恢复为 `info`。
 
 ## 6. 飞控与指令验收
 
