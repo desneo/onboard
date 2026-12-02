@@ -53,6 +53,11 @@ class CaptureSink final : public spdlog::sinks::base_sink<std::mutex> {
         return result;
     }
 
+    std::vector<Entry> entries() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return entries_;
+    }
+
    protected:
     void sink_it_(const spdlog::details::log_msg& message) override {
         entries_.push_back({std::string(message.payload.data(), message.payload.size()), message.level, test_now_ms});
@@ -157,6 +162,31 @@ void require_update_pairs(CaptureSink& sink, const std::vector<std::int64_t>& ti
         require(input.level == spdlog::level::info && output.level == spdlog::level::info,
                 "update 输入输出必须保留 info 级别");
     }
+}
+
+void require_handover_ready_prompts(CaptureSink& sink) {
+    const auto entries = sink.entries();
+    std::size_t output_count = 0;
+    std::size_t prompt_count = 0;
+    for (std::size_t index = 0; index < entries.size(); ++index) {
+        const auto& entry = entries[index];
+        const bool ready_output = entry.text.find("MidcourseAlgorithm::update 输出:") != std::string::npos &&
+                                  entry.text.find("返回值=true") != std::string::npos &&
+                                  entry.text.find("handover_ready=true") != std::string::npos;
+        if (ready_output) {
+            ++output_count;
+            require(index + 1 < entries.size() && entries[index + 1].text == "中制导已具备交接",
+                    "handover_ready=true 的 update 输出下一行未记录交接提示");
+        }
+        if (entry.text == "中制导已具备交接") {
+            ++prompt_count;
+            require(index > 0 && entries[index - 1].text.find("MidcourseAlgorithm::update 输出:") != std::string::npos &&
+                        entries[index - 1].text.find("返回值=true") != std::string::npos &&
+                        entries[index - 1].text.find("handover_ready=true") != std::string::npos,
+                    "交接提示未紧跟在 handover_ready=true 的 update 输出之后");
+        }
+    }
+    require(prompt_count == output_count, "交接提示数量与 handover_ready=true 的 update 输出数量不一致");
 }
 
 }  // namespace
@@ -490,12 +520,14 @@ int main() {
         require(sink->matching("MidcourseAlgorithm::getTelemetry 失败").size() == warn_before + 2,
                 "getTelemetry 跨 1 秒后应再次记录失败告警");
         algorithm_calls.fail_get_telemetry = false;
-        test_now_ms = 1'004'000;
+        test_now_ms = 1'006'000;
         algorithm_calls.handover_ready = true;
         const auto handover_ready_logs_before = sink->matching("中制导已具备交接").size();
         flight.terminal_status.reset();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "没有飞控末制导状态时不得交班");
+        require(sink->matching("中制导已具备交接").size() == handover_ready_logs_before + 1,
+                "handover_ready=true 的 update 输出后未单独记录交接提示");
 
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             true, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
@@ -511,6 +543,7 @@ int main() {
 
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             true, plane::flight_control::TerminalGuidanceState::NotStarted, 1, std::chrono::steady_clock::now()};
+        test_now_ms += 1000;
         const auto operations_before_disabled_handover = flight.operations.size();
         const auto disabled_logs_before = sink->matching("terminal_guidance.enter_on_handover=false").size();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
@@ -535,19 +568,13 @@ int main() {
                 "交班条件再次满足时中制导应持续运行");
         require(sink->matching("terminal_guidance.enter_on_handover=false").size() == disabled_logs_before + 2,
                 "交班条件退出后再次满足时应重新记录禁止交班提示");
-        require(sink->matching("中制导已具备交接").size() == handover_ready_logs_before + 1,
-                "handover_ready 持续为 true 时交接提示应只记录一次");
+        require(sink->matching("中制导已具备交接").size() == handover_ready_logs_before + 2,
+                "handover_ready 持续为 true 时应随下一次 update 输出再次记录交接提示");
 
-        algorithm_calls.handover_ready = false;
-        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
-                "handover_ready=false 时中制导应持续运行");
-        algorithm_calls.handover_ready = true;
         config.terminal_guidance_enter_on_handover = true;
         const auto operations_before_handover = flight.operations.size();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Handover,
                 "有效 ready+NotStarted 状态未触发交班: " + error);
-        require(sink->matching("中制导已具备交接").size() == handover_ready_logs_before + 2,
-                "handover_ready 退出后再次满足时应重新记录交接提示");
         require(!controller.latest_state().has_value(), "交班后应立即清空 MidcourseState 快照");
         require(flight.release_calls == 1 && flight.start_terminal_calls == 1 &&
                     flight.last_start_link_generation == 1,
@@ -592,6 +619,7 @@ int main() {
                     startup_warnings.back().text.find("state=Striking") != std::string::npos,
                 "末制导未复位时未输出预期 warn 日志");
         controller.stop();
+        require_handover_ready_prompts(*sink);
     } catch (const std::exception& exception) {
         spdlog::set_default_logger(spdlog::stderr_color_mt("中制导日志测试错误"));
         SPDLOG_ERROR("中制导日志测试失败: {}", exception.what());

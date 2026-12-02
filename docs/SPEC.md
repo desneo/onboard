@@ -230,8 +230,8 @@
   `handover_ready=true`，且飞控末制导状态属于当前连接、距最后接收不超过
   `terminal_guidance.status_validity_ms`（随包 200 ms）、
   `ready=true/state=NotStarted` 时才构成完整交班条件；Midcourse 启动不以前置末制导状态为门槛，状态缺失、过期或
-  不是 `NotStarted` 时记录 `[warn]` 后继续初始化算法并启动 Offboard；`handover_ready` 每次由 `false` 变为 `true`
-  时单独记录一次“中制导已具备交接”，持续为 `true` 时不重复记录；
+  不是 `NotStarted` 时记录 `[warn]` 后继续初始化算法并启动 Offboard；每当实际记录的
+  `MidcourseAlgorithm::update` 输出包含 `handover_ready=true` 时，紧接着单独记录一行“中制导已具备交接”；
 - `terminal_guidance.enter_on_handover` 缺省及随包值为 `false`，且不热加载。完整交班条件满足后继续逐 tick
   调用中制导算法并下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；条件每次由不满足变为
   满足时记录一次明确的中文提示。设为 `true` 时执行交班：交班 tick 先下发本周期最后一帧中制导设定值，再停止
