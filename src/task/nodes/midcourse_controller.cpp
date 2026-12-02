@@ -134,6 +134,7 @@ struct MidcourseController::Impl {
         std::optional<std::int64_t> last_update_log_ms;
         std::optional<std::int64_t> last_handover_wait_log_ms;
         std::optional<std::int64_t> last_telemetry_warn_ms;
+        bool handover_ready_logged = false;
         bool handover_disabled_logged = false;
     };
 
@@ -560,6 +561,10 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         return TickResult::Failure;
     }
     if (output.handover_ready) {
+        if (!impl_->session->handover_ready_logged) {
+            SPDLOG_INFO("中制导已具备交接");
+            impl_->session->handover_ready_logged = true;
+        }
         const auto status = impl_->flight_control.terminal_guidance_status();
         const auto received_now = std::chrono::steady_clock::now();
         const bool status_in_effect = status &&
@@ -598,6 +603,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         SPDLOG_INFO("末制导 Start 已首次下发");
         return TickResult::Handover;
     }
+    impl_->session->handover_ready_logged = false;
     impl_->session->handover_disabled_logged = false;
     return TickResult::Running;
 }

@@ -509,6 +509,7 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     检查所有地理点的 `latitude`、`longitude`、`height`、`altitude`，
     两种控制指令的全部字段、`yaw_rad=nullopt`、`eta_seconds`、`following`、`terminal_confirmed`、
     `handover_ready`。确认单独的 `handover_ready` 变化不结束 Midcourse、不切换飞控模式且不产生吊舱指令；
+    `handover_ready` 每次由 `false` 变为 `true` 时单独输出一次“中制导已具备交接”，持续为 `true` 时不重复输出；
     只有同时收到当前连接中距最后接收不超过 200 ms 的 `ready=true/state=NotStarted` 才构成完整交班条件。
     `terminal_guidance.enter_on_handover=false` 时，确认条件满足后仍持续逐 tick 下发中制导控制，不释放设定值发布权、
     不发送 `Start`、不进入 `TerminalGuidance`，提示日志在连续满足期间只输出一次、退出后再次满足时重新输出；

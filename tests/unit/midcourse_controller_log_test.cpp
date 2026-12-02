@@ -492,6 +492,7 @@ int main() {
         algorithm_calls.fail_get_telemetry = false;
         test_now_ms = 1'004'000;
         algorithm_calls.handover_ready = true;
+        const auto handover_ready_logs_before = sink->matching("中制导已具备交接").size();
         flight.terminal_status.reset();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "没有飞控末制导状态时不得交班");
@@ -534,11 +535,19 @@ int main() {
                 "交班条件再次满足时中制导应持续运行");
         require(sink->matching("terminal_guidance.enter_on_handover=false").size() == disabled_logs_before + 2,
                 "交班条件退出后再次满足时应重新记录禁止交班提示");
+        require(sink->matching("中制导已具备交接").size() == handover_ready_logs_before + 1,
+                "handover_ready 持续为 true 时交接提示应只记录一次");
 
+        algorithm_calls.handover_ready = false;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "handover_ready=false 时中制导应持续运行");
+        algorithm_calls.handover_ready = true;
         config.terminal_guidance_enter_on_handover = true;
         const auto operations_before_handover = flight.operations.size();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Handover,
                 "有效 ready+NotStarted 状态未触发交班: " + error);
+        require(sink->matching("中制导已具备交接").size() == handover_ready_logs_before + 2,
+                "handover_ready 退出后再次满足时应重新记录交接提示");
         require(!controller.latest_state().has_value(), "交班后应立即清空 MidcourseState 快照");
         require(flight.release_calls == 1 && flight.start_terminal_calls == 1 &&
                     flight.last_start_link_generation == 1,
