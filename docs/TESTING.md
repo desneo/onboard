@@ -512,7 +512,8 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     只有同时收到当前连接中距最后接收不超过 200 ms 的 `ready=true/state=NotStarted` 才构成完整交班条件。
     `terminal_guidance.enter_on_handover=false` 时，确认条件满足后仍持续逐 tick 下发中制导控制，不释放设定值发布权、
     不发送 `Start`、不进入 `TerminalGuidance`，提示日志在连续满足期间只输出一次、退出后再次满足时重新输出；
-    设为 `true` 时才执行交班。两种配置下 Midcourse 启动前均须确认有效 `NotStarted` 状态。
+    设为 `true` 时才执行交班。Midcourse 启动前状态缺失、过期或不是 `NotStarted` 时，须输出一条 `[warn]` 并继续
+    初始化算法、启动 Offboard 和下发中制导设定值。
     检查本项目人工编写的日志摘要中的速度、加速度、角度、角速度和 `eta_seconds` 固定显示 2 位小数，四元数固定显示
     4 位小数，`thrust_body` 固定显示 3 位小数；舍入为零的负数显示正零。协议 JSON、原始数据和
     业务计算保持原值及原格式。
@@ -535,8 +536,8 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     `Stop` 并清理机载设定值，但须保留飞控实际模式。`Stop` 每 50 ms
     重发，最多 200 ms 或收到首次 `Stop` 后发布的 `NotStarted`；清理前缓存的 `NotStarted` 不得提前结束重试。
     清理前已经为 `NotStarted` 且没有观察到中间状态变化时，须重发满 200 ms，覆盖尚未被飞控处理的在途 `Start`。
-    断连重连后不得使用旧连接缓存的 `ready/state`。模拟上一任务仍为 `Striking` 时，新任务必须在 Midcourse
-    初始化阶段失败，且不得下发任何中制导设定值。
+    断连重连后不得使用旧连接缓存的 `ready/state`。模拟上一任务仍为 `Striking` 以及末制导状态缺失时，
+    新任务须在 Midcourse 初始化阶段各输出一次 `[warn]`，并继续下发中制导设定值。
 14. PX4 `DYT_TG_STAT_HZ` 默认值为 20 Hz、范围为 10～50 Hz。状态桥只在收到新的末制导 uORB 样本后发送；
     停止 uORB 发布后，机载必须观察到状态更新超时，不能被重复缓存报文维持。
 15. 真实算法不可用时，在 `192.168.1.56` 的 PX4 SITL 控制台分别执行：

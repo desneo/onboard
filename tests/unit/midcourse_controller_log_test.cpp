@@ -550,16 +550,38 @@ int main() {
                 "交班顺序必须为最后设定值、release、Start");
         controller.stop();
 
+        // 中制导启动不以前置末制导状态为门槛；状态缺失或未复位时各告警一次并继续下发控制。
+        algorithm_calls.handover_ready = false;
+        flight.terminal_status.reset();
+        const auto startup_warn_before = sink->matching("中制导启动时飞控末制导状态异常").size();
+        require(controller.begin("log-target", store.gcs_target_revision(), error), "末制导状态缺失场景会话启动失败");
+        publish_session_history();
+        const int setpoint_calls_before_missing = flight.velocity_calls + flight.attitude_calls;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    flight.velocity_calls + flight.attitude_calls == setpoint_calls_before_missing + 1,
+                "末制导状态缺失时应告警并继续启动中制导: " + error);
+        auto startup_warnings = sink->matching("中制导启动时飞控末制导状态异常");
+        require(startup_warnings.size() == startup_warn_before + 1 &&
+                    startup_warnings.back().level == spdlog::level::warn &&
+                    startup_warnings.back().text.find("状态在有效期内=false") != std::string::npos &&
+                    startup_warnings.back().text.find("state=<无>") != std::string::npos,
+                "末制导状态缺失时未输出预期 warn 日志");
+        controller.stop();
+
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             false, plane::flight_control::TerminalGuidanceState::Striking, 1, std::chrono::steady_clock::now()};
-        require(controller.begin("log-target", store.gcs_target_revision(), error), "未复位场景会话启动失败");
+        require(controller.begin("log-target", store.gcs_target_revision(), error), "末制导未复位场景会话启动失败");
         publish_session_history();
         const int setpoint_calls_before_unreset = flight.velocity_calls + flight.attitude_calls;
-        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
-                    error.find("尚未复位") != std::string::npos,
-                "上一任务仍为 Striking 时应拒绝启动中制导: " + error);
-        require(flight.velocity_calls + flight.attitude_calls == setpoint_calls_before_unreset,
-                "末制导未复位时不得下发中制导设定值");
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    flight.velocity_calls + flight.attitude_calls == setpoint_calls_before_unreset + 1,
+                "末制导未复位时应告警并继续启动中制导: " + error);
+        startup_warnings = sink->matching("中制导启动时飞控末制导状态异常");
+        require(startup_warnings.size() == startup_warn_before + 2 &&
+                    startup_warnings.back().level == spdlog::level::warn &&
+                    startup_warnings.back().text.find("状态在有效期内=true") != std::string::npos &&
+                    startup_warnings.back().text.find("state=Striking") != std::string::npos,
+                "末制导未复位时未输出预期 warn 日志");
         controller.stop();
     } catch (const std::exception& exception) {
         spdlog::set_default_logger(spdlog::stderr_color_mt("中制导日志测试错误"));

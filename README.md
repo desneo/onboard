@@ -24,6 +24,7 @@
 任务启动后完全没有有效更新时停留在该门控并失败，不创建中制导会话。任务前缓存不参与本次算法初始化。
 从反无任务启动起累计 `midcourse.target_history_size` 指定数量的目标航迹有效数据，Arm／Takeoff 期间收到的数据有效；
 进入 Midcourse 时数据已收齐且最新帧未超时，就立即初始化并启动 Offboard；
+启动前不以飞控末制导状态作为门槛，状态缺失、过期或不是 `NotStarted` 时记录 `[warn]` 后继续中制导；
 首帧和任意后续有效帧之间超过阈值时停止 Offboard 并上报 `Failed`。中制导输出
 `handover_ready=true`，且飞控末制导状态属于当前连接、仍在有效期内并为 `ready=true/state=NotStarted` 时，
 构成完整交班条件。随包 `terminal_guidance.enter_on_handover=false`，机载记录提示并继续中制导；设为 `true` 时，

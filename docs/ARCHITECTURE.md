@@ -277,7 +277,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
   再清理机载设定值；普通停止进入 Hold，人工接管保留飞控实际模式。只有首次 `Stop` 后收到的
   `NotStarted` 才构成停止确认。Midcourse 初始化
   前若已经缓存 `NotStarted`，则持续重发满清理窗口，除非状态先变化再恢复。Midcourse 初始化算法和启动
-  Offboard 前还须确认当前有效状态为 `NotStarted`，防止上一任务未停止的末制导与新中制导并发写入。
+  Offboard 不以前置末制导状态为门槛；状态缺失、过期或不是 `NotStarted` 时记录 `[warn]` 后继续启动。
 - Task Execution Engine 在成功创建 `AntiUav` 任务树后、启动执行线程前声明目标需求，
   在停止、替换、接管、失败、完成及退出时取消需求；取消必须先于等待执行线程退出。
   `TargetStoreApi::set_required_gcs_target` 以 `nullopt` 取消、空字符串表示自动模式、非空字符串指定航迹。

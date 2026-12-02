@@ -229,8 +229,8 @@
 - 算法内部末端确认保持关闭，机载不调用 `notifyHandoverConfirmed()`。只有本 tick 中制导输出
   `handover_ready=true`，且飞控末制导状态属于当前连接、距最后接收不超过
   `terminal_guidance.status_validity_ms`（随包 200 ms）、
-  `ready=true/state=NotStarted` 时才构成完整交班条件；Midcourse 启动前无论交班配置为何，仍须确认当前有效状态为
-  `NotStarted`；
+  `ready=true/state=NotStarted` 时才构成完整交班条件；Midcourse 启动不以前置末制导状态为门槛，状态缺失、过期或
+  不是 `NotStarted` 时记录 `[warn]` 后继续初始化算法并启动 Offboard；
 - `terminal_guidance.enter_on_handover` 缺省及随包值为 `false`，且不热加载。完整交班条件满足后继续逐 tick
   调用中制导算法并下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；条件每次由不满足变为
   满足时记录一次明确的中文提示。设为 `true` 时执行交班：交班 tick 先下发本周期最后一帧中制导设定值，再停止
@@ -247,8 +247,8 @@
   `Stop` 和清理机载设定值，但保留飞控实际模式，不得主动进入 Hold。`Stop` 每 50 ms
   重发，最长 `terminal_guidance.stop_timeout_ms`（随包 200 ms）或收到首次 `Stop` 之后发布的 `NotStarted`，
   不得把清理前缓存的 `NotStarted` 当作确认；清理前已经为 `NotStarted` 时仍须在整个清理窗口重发，除非
-  先观察到非 `NotStarted` 再恢复为 `NotStarted`。下一任务启动中制导前必须再次确认当前有效状态为
-  `NotStarted`，否则任务失败且不得启动 Offboard。中制导会话和设定值缓存同步清理；
+  先观察到非 `NotStarted` 再恢复为 `NotStarted`。停止清理不构成下一任务启动中制导的前置门槛；
+  中制导会话和设定值缓存同步清理；
 - 末制导算法未交付时，PX4 SITL 使用 `dyt_tg_sim` 按正式 uORB 契约模拟成功、失败、启动超时和状态更新超时。
   模拟模块不进入实机启动配置，也不作为生产降级能力。
 

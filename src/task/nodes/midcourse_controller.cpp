@@ -260,14 +260,11 @@ struct MidcourseController::Impl {
                                            terminal_status->received_at <= terminal_status_now &&
                                            terminal_status_now - terminal_status->received_at <=
                                                std::chrono::milliseconds(config.terminal_guidance_status_validity_ms);
-        if (!terminal_status_valid) {
-            error = "飞控末制导状态未就绪，中制导不得启动 Offboard";
-            return false;
-        }
-        if (terminal_status->state != plane::flight_control::TerminalGuidanceState::NotStarted) {
-            error = "飞控末制导尚未复位: state=" +
-                    std::string(magic_enum::enum_name(terminal_status->state));
-            return false;
+        if (!terminal_status_valid ||
+            terminal_status->state != plane::flight_control::TerminalGuidanceState::NotStarted) {
+            SPDLOG_WARN("中制导启动时飞控末制导状态异常，继续启动 Offboard: 状态在有效期内={} ready={} state={}",
+                        terminal_status_valid, terminal_status ? terminal_status->ready : false,
+                        terminal_status ? magic_enum::enum_name(terminal_status->state) : "<无>");
         }
         const auto first = history.end() - static_cast<std::ptrdiff_t>(required_history_size);
         std::vector<plane::model::GcsTarget> init_history(first, history.end());
