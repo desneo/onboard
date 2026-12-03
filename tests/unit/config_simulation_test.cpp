@@ -95,14 +95,17 @@ int main() {
         bool expected;
     };
     const Case cases[] = {
-        {"udpin://127.0.0.1:14030", true},
-        {"udpin://:14039", true},
+        // 14030-14039 不再作为 SITL 端口。
+        {"udpin://127.0.0.1:14030", false},
+        {"udpin://:14039", false},
         {"udpin://127.0.0.1:14029", false},
         {"udpin://127.0.0.1:14040", false},
+        // 14280-14289 仅保留旧配置兼容识别。
         {"udpout://127.0.0.1:14280", true},
         {"udpin://:14289", true},
         {"udpout://127.0.0.1:14279", false},
         {"udpout://127.0.0.1:14290", false},
+        // 14580-14589 是当前 SITL 默认端口。
         {"udpout://127.0.0.1:14580", true},
         {"udpout://127.0.0.1:14583", true},
         {"udpin://:14589", true},
@@ -249,13 +252,13 @@ int main() {
     pod_options.pod_state_report_hz = "8";
     if (!write_main("", pod_options)) return 7;
     const std::string uav1 =
-        "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14280\n"
+        "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
         "pod_local_ip = 192.168.1.200\n"
         "pod_model = jielian_a2416a\npod_video_url = rtsp://192.168.1.56:8554/jielian_a2416a\n"
         "pod_control_url = udp://192.168.1.56:8001\n"
         "pod_status_forward_enabled = true\npod_status_forward_url = udp://192.168.1.56:9000\n";
     const std::string uav2 =
-        "[uav2]\nboard_ip = 192.168.1.9\nfc_url = udpin://:14281\n"
+        "[uav2]\nboard_ip = 192.168.1.9\nfc_url = udpin://:14581\n"
         "pod_video_url = rtsp://192.168.1.56:8555/jielian_a2416a\n"
         "pod_status_forward_enabled = false\npod_status_forward_url =\n";
     const std::string uav3 =
@@ -265,7 +268,7 @@ int main() {
     if (!plane::core::load_config(path, config, &first) || config.plane_id != "uav1" ||
         config.board_ip != "192.168.1.100" || config.pod_local_ip != "192.168.1.200" ||
         config.fc_link_type != "udp" ||
-        config.fc_udp_url != "udpout://192.168.1.56:14280" || !config.is_sim ||
+        config.fc_udp_url != "udpout://192.168.1.56:14580" || !config.is_sim ||
         !config.fc_serial_device.empty() || config.fc_serial_baud != 0 ||
         config.pod_model != "jielian_a2416a" || config.pod_video_url != "rtsp://192.168.1.56:8554/jielian_a2416a" ||
         config.pod_control_url != "udp://192.168.1.56:8001" || config.pod_state_report_hz != 8 ||
@@ -279,7 +282,7 @@ int main() {
         return 9;
     }
     const std::string invalid_pod_local_ip =
-        "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14280\n"
+        "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
         "pod_local_ip = invalid\npod_model = jielian_a2416a\npod_control_url = udp://192.168.1.56:8001\n";
     if (!write_profile(invalid_pod_local_ip) || !plane::core::load_config(path, config, &first) ||
         config.pod_local_ip != "invalid" || config.pod_status_forward_enabled ||
@@ -289,7 +292,7 @@ int main() {
     const std::vector<std::string> second{"192.168.1.9"};
     if (!write_profile(uav1 + uav2 + uav3) || !plane::core::load_config(path, config, &second) ||
         config.plane_id != "uav2" || config.board_ip != "192.168.1.9" ||
-        config.fc_udp_url != "udpin://:14281" || !config.is_sim ||
+        config.fc_udp_url != "udpin://:14581" || !config.is_sim ||
         config.pod_video_url != "rtsp://192.168.1.56:8555/jielian_a2416a" || !config.pod_local_ip.empty() ||
         !config.pod_model.empty() || !config.pod_control_url.empty() ||
         config.pod_status_forward_enabled || !config.pod_status_forward_url.empty() ||
@@ -318,7 +321,7 @@ int main() {
         uav1 + "[other]\nboard_ip = 192.168.1.100\nfc_url = udp://:14540\n",
         uav1 + "[other]\nboard_ip = invalid\nfc_url = udp://:14540\n",
         uav1 + "[other]\nboard_ip = 192.168.1.104\n",
-        uav1 + "[other]\nboard_ip = 192.168.1.104\nfc_url = udpout://192.168.1.56:14280junk\n",
+        uav1 + "[other]\nboard_ip = 192.168.1.104\nfc_url = udpout://192.168.1.56:14580junk\n",
         uav1 + "[other]\nboard_ip = 192.168.1.104\nfc_url = udpout://192.168.1.56:invalid\n",
         uav1 + "[other]\nboard_ip = 192.168.1.104\nfc_url = serial:///dev/ttyS0:0\n",
         uav1 + "[groundstation]\nip = station.local\n",
@@ -336,7 +339,7 @@ int main() {
         }
     }
     const std::string forward_base =
-        "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14280\n";
+        "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n";
     const std::string invalid_forward_options[] = {
         "pod_status_forward_enabled = true\n",
         "pod_status_forward_enabled = 1\npod_status_forward_url = udp://192.168.1.56:9000\n",

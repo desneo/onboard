@@ -47,8 +47,8 @@ struct AppConfig {
     int fc_heartbeat_timeout_ms = 5000;
     double fc_route_speed_m_s = 5.0;
 
-    /// 是否仿真飞机：udp 链路且 fc_udp_url 端口处于场景 02 的 14030-14039／14280-14289
-    /// 或旧 SITL 的 14580-14589 时置为 true，同时用于 AgentInfo.isSim。
+    /// 是否仿真飞机：udp 链路且 fc_udp_url 端口处于当前 SITL 的 14580-14589，
+    /// 或兼容的旧端口 14280-14289 时置为 true，同时用于 AgentInfo.isSim。
     bool is_sim = false;
 
     int bt_update_rate_hz = 0;

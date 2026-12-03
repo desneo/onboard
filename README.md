@@ -454,8 +454,8 @@ D75 静态能力配置为 `mount_yaw_rad=0`、`mount_pitch_rad=1.570796326794896
 `[terminal_guidance]` 配置，随包值分别为 200、200、1000 和 200 ms。PX4 侧打击状态上报频率由
 `DYT_TG_STAT_HZ` 配置，默认 20 Hz；这是本功能唯一新增的 PX4 参数，不修改现有 PX4 参数。
 
-UDP 飞控端口默认使用场景 02 的 API/Offboard 链路 `14580`～`14589`；`14280`～`14289` 为
-onboard payload 链路。连接到上述任一 SITL 端口时，程序将本机视为仿真飞机，
+UDP 飞控端口默认使用场景 02 的 API/Offboard 链路 `14580`～`14589`；`14280`～`14289` 仅作为
+旧 onboard payload 配置的兼容端口。连接到上述任一 SITL 端口时，程序将本机视为仿真飞机，
 并禁用低电压告警。仿真连接以 MAVSDK `GroundStation` 身份持续发送 GCS 心跳，满足 PX4 的
 GCS 预检；串口和其他 UDP 连接仍以 `CompanionComputer` 身份接入真实飞控。
 

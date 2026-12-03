@@ -439,7 +439,7 @@ std::string canonical_key(const std::string& section, const std::string& key) {
     return it == keys.end() ? qualified : it->second;
 }
 
-/// 仿真飞机判定：udp 链路且 fc_udp_url 使用场景 02 的本地／远端端口或旧 SITL 端口。
+/// 仿真飞机判定：udp 链路且 fc_udp_url 使用当前 SITL 端口或兼容的旧端口。
 bool detect_is_simulation(const AppConfig& config) {
     if (config.fc_link_type != "udp") {
         return false;
@@ -449,8 +449,7 @@ bool detect_is_simulation(const AppConfig& config) {
         return false;
     }
     const int port = parse_positive_int(std::string_view(config.fc_udp_url).substr(sep + 1));
-    return (port >= 14030 && port <= 14039) || (port >= 14280 && port <= 14289) ||
-           (port >= 14580 && port <= 14589);
+    return (port >= 14580 && port <= 14589) || (port >= 14280 && port <= 14289);
 }
 
 std::string read_main_config(const std::string& path, AppConfig& out) {

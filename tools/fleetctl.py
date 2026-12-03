@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "tests" / "fleet.ini"
 PLANE_CONFIG = "config/plane.ini"
 PROFILE_DIR = "config/profiles"
-SITL_REMOTE_PORT_RANGES = ((14030, 14039), (14280, 14289), (14580, 14589))
+SITL_REMOTE_PORT_RANGES = ((14580, 14589), (14280, 14289))
 SERIAL_BAUD_RATES = frozenset(
     (
         50,
@@ -641,11 +641,15 @@ def endpoint_port(uri: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def is_sitl_port(port: int | None) -> bool:
+    return port is not None and any(first <= port <= last for first, last in SITL_REMOTE_PORT_RANGES)
+
+
 def sitl_remote_port(uri: str) -> int | None:
     if not uri.startswith(("udp://", "udpout://")):
         return None
     port = endpoint_port(uri)
-    if port is not None and any(first <= port <= last for first, last in SITL_REMOTE_PORT_RANGES):
+    if is_sitl_port(port):
         return port
     return None
 
@@ -1580,11 +1584,9 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
         check_sitl_profile_listeners(config, (rendered,), remote)
         station_endpoint = select_gcs_loopback_endpoint(plane, remote)
         report["地面站本地端点"] = station_endpoint
-        port = endpoint_port(rendered.get("flight_control", "udp_url"))
         is_sim = (
             rendered.get("flight_control", "link_type") == "udp"
-            and port is not None
-            and any(first <= port <= last for first, last in ((14030, 14039), (14280, 14289), (14580, 14589)))
+            and is_sitl_port(endpoint_port(rendered.get("flight_control", "udp_url")))
         )
         expected = {"agentId": plane.plane_id, "agentType": "Vehicle", "boardIp": rendered.get("system", "board_ip"),
                     "videoUrl": rendered.get("camera", "pod_video_url"), "isSim": is_sim}

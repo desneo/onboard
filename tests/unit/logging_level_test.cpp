@@ -112,7 +112,7 @@ void test_level_config(const std::filesystem::path& path) {
 
     const auto profile_path = path.parent_path() / "profile.ini";
     write_file(profile_path,
-               "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14280\n");
+               "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n");
     write_file(path,
                "[deployment]\nprofile = " + profile_path.string() +
                    "\n[camera]\npod_state_report_hz = 5\n"
