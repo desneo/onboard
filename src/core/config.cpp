@@ -285,7 +285,6 @@ void apply_profile(const std::string& path, const std::vector<std::string>& loca
 bool load_midcourse_algorithm_option(const std::string& key, const std::string& value, AppConfig& out) {
     using plane::algorithm::MidCourseConfig;
     using plane::algorithm::MidcourseControlMode;
-    using plane::algorithm::MidcourseSeekerType;
     using plane::algorithm::TwoAxisGimbalConfig;
     static const std::unordered_map<std::string, double MidCourseConfig::*> numeric_fields = {
         {"max_horizontal_speed_m_s", &MidCourseConfig::max_horizontal_speed_m_s},
@@ -378,12 +377,6 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
             if (value == "VelocityAcceleration" || value == "Attitude") {
                 out.midcourse_algorithm.control_output_mode = value == "Attitude"
                     ? MidcourseControlMode::Attitude : MidcourseControlMode::VelocityAcceleration;
-                return true;
-            }
-        } else if (key == "seeker_type") {
-            if (value == "Strapdown" || value == "TwoAxisGimbal") {
-                out.midcourse_algorithm.seeker_type = value == "TwoAxisGimbal"
-                    ? MidcourseSeekerType::TwoAxisGimbal : MidcourseSeekerType::Strapdown;
                 return true;
             }
         } else if (key == "yaw_mode") {
@@ -654,6 +647,9 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
             apply_profile(profile, get_local_ipv4_addresses(), loaded);
         } else {
             apply_profile(profile, *local_ipv4_addresses, loaded);
+        }
+        if (const auto seeker_type = midcourse_seeker_type_for_pod_model(loaded.pod_model)) {
+            loaded.midcourse_algorithm.seeker_type = *seeker_type;
         }
     } catch (const std::exception& error) {
         SPDLOG_ERROR("加载配置失败: path={} {}", profile.empty() ? path : profile, error.what());

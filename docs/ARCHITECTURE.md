@@ -60,9 +60,12 @@ Camera Control 管理吊舱生命周期和命令调度，按 `pod_model` 选择 
 中制导通过 common 中的唯一公共接口
 直接链接 `libmidcourse_alg.so`，不通过 Plugin Management 或 Pluma 加载。构建及运行不依赖
 OpenCV、RGA、Pluma 或 RKNN。
-默认 `TwoAxisGimbal` 策略只使用 D75 静态能力做交班候选规划；Midcourse Controller 不依赖 Camera Control，
-不调用 `updateGimbal()` 或 `notifyHandoverConfirmed()`。算法输出的 `handover_ready` 与飞控末制导准备状态共同构成
-完整交班条件，是否进入末制导由 `terminal_guidance.enter_on_handover` 决定。
+Midcourse Controller 在算法初始化前按 `pod_model` 设置内部 `MidcourseSeekerType`：捷联使用
+`Strapdown`，艾晟和中科使用 `TwoAxisGimbal`，不从 INI 读取该类型。两轴策略只使用配置的静态能力做交班候选规划，不调用 `updateGimbal()` 或
+`notifyHandoverConfirmed()`。Midcourse Controller 通过 Camera Control 声明任务自动锁定期望：有效算法输出首次出现
+`handover_ready=true` 时先请求自动锁定，再下发本 tick 中制导设定值并检查飞控末制导准备状态；
+`following` 不参与自动锁定触发。
+完整交班条件及是否进入末制导仍由飞控状态和 `terminal_guidance.enter_on_handover` 决定。
 通用 Plugin Management 模块保留在 `src/plugin`，当前为空实现，仅接入模块生命周期，供后续插件扩展。
 `AntiUav` 编排 Arm／Takeoff／WaitTarget／Midcourse／TerminalGuidance，不包含本地视觉或飞控内部末制导算法；
 独立飞行指令保持可用。
@@ -78,7 +81,7 @@ OpenCV、RGA、Pluma 或 RKNN。
 | Task Scheduler | Task 与独立 Command 的唯一仲裁者 |
 | Task Execution Engine | 创建并运行任务树和指令树 |
 | Target Management | 雷达／地面站目标的最新值与按配置保留的严格递增历史 |
-| Midcourse Controller | 会话内持有聚合门面 `MidcourseAlgorithm`，完成初始化、输入量测、读取飞控指令和记录规划状态，不控制吊舱 |
+| Midcourse Controller | 会话内持有聚合门面 `MidcourseAlgorithm`，完成初始化、输入量测、读取飞控指令和记录规划状态；首次 `handover_ready=true` 时声明任务自动锁定期望 |
 | TerminalGuidance 节点 | 依据飞控打击状态完成启动确认、运行监测、任务终态映射和清理，不实现末制导算法 |
 | Camera Control | 相机链路、状态和控制能力 |
 | Geographic Tool | 地理距离和方位计算 |
@@ -94,7 +97,7 @@ OpenCV、RGA、Pluma 或 RKNN。
   Flight Control 请求 PX4 发送 `EXTENDED_SYS_STATE`，用于确认当前连接中的着地状态。
   实机请求 2 Hz，SITL 请求 10 Hz 以适应仿真 MAVLink 链路的限速。
 - Task Scheduler 不创建 BehaviorTree，也不直接控制 PX4。
-- Task Execution Engine 可同步调用 Flight Control 和 State 能力。
+- Task Execution Engine 可同步调用 Flight Control、State 和 Camera Control 能力。
 - Task 不包含 Command 序列，GCS 不定义机载 BehaviorTree。
 - 其他无人机不得向本机下发 Task。
 - StopMotor 只能由地面站人工触发。
@@ -119,8 +122,12 @@ ZenohTransport 管理原生 queryable 的生命周期和带超时的 get。`Comm
 
 Camera 只对机械指令检查 `PodDriver::can_move()`；点选、自动锁定、取消、检测和电锁指令由型号驱动判断能力。
 `AutoLockTarget` 由驱动顺序下发检测开启和自动锁定；`UnlockTarget` 顺序退出自动模式并取消当前跟踪。
+Camera Control 还维护 `AntiUav` 的任务自动锁定期望：启用后立即执行 `AutoLockTarget`，未确认时每 250 ms
+重试；艾晟以自动锁定启用状态确认，捷联和中科以实际跟踪状态确认。确认失效后恢复重试，1 秒未确认后
+按 1 Hz 限频告警，但不向任务返回失败。任务最终清理时执行 `UnlockTarget`，中末制导交班本身不清除该期望。
 自动模式运行时，点选、机械控制、关闭检测和打开电锁先退出自动模式再执行；连续 `SetRate` 只在首帧
-执行一次退出动作。艾晟和捷联按厂商要求将每个单次动作控制帧同步发送三次，中科每个触发式控制帧发送一次。
+执行一次退出动作，并取消任务自动锁定期望，防止任务重新抢占人工操作。艾晟和捷联按厂商要求将每个单次动作
+控制帧同步发送三次，中科每个触发式控制帧发送一次。
 驱动映射和协议来源见
 [`POD_PROTOCOLS.md`](POD_PROTOCOLS.md)。
 
@@ -251,7 +258,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 - Flight Control 在飞控连接建立后读取并缓存通用 PX4 飞控系统参数；断连使缓存失效，重连后后台重读。
   中制导默认从 `[midcourse_algorithm]` 取规划限值，`use_px4_limits = true` 时从缓存取值。
 - 中制导每个 BT tick 先调用 `MidcourseAlgorithm::update` 并下发飞控指令，再按时间顺序调用
-  `updateTarget`，使本 tick 新量测在下一 tick 生效。TwoAxisGimbal 规划不要求 `quat_body_to_ned`；
+  `updateTarget`，使本 tick 新量测在下一 tick 生效。当前两轴规划不要求 `quat_body_to_ned`；
   当前传入 `nullopt`，且不进入可选云台控制接口。
 - `[midcourse].target_history_size` 必须填写 5～30 的整数，同时作为每航迹目标历史缓存深度和
   Midcourse 初始化所需的本次任务有效帧数 N。Target Management 独立于任务生命周期持续保留每个航迹最近 N 帧；
@@ -376,7 +383,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 | GCS 目标历史 | 按 `midcourse.target_history_size` 为每个目标全局保留最近 N 条；Midcourse 初始化仅使用本次会话进入后重新收到的 N 条 |
 | 中制导集成 | 引用 `common_include/algorithm/midcourse_alg.h`，直连带 SONAME 的 `libmidcourse_alg.so`，不使用 Pluma |
 | 中制导输出 | 读取 `MidCourseOutput`，按指令类型使用 NED 速度和加速度前馈或 Attitude Offboard；飞控层转换单位及 MAVSDK 设定值格式，先发设定值再启动 Offboard |
-| 平台式规划边界 | `TwoAxisGimbal` 只消费 D75 静态能力并输出 `handover_ready`；不读取云台状态或下发云台指令，完整交班条件还须取得当前连接内有效的飞控准备状态，是否进入末制导由配置决定 |
+| 导引头规划边界 | 机载按 `pod_model` 将捷联映射为 `Strapdown`、艾晟和中科映射为 `TwoAxisGimbal`；算法不读取云台状态或下发角度指令，任务层在首次 `handover_ready=true` 时请求自动锁定，完整交班条件还须取得当前连接内有效的飞控准备状态，是否进入末制导由配置决定 |
 | 末制导交互 | 标准 MAVLink `TUNNEL` 承载最小状态和命令；飞控算法通过专用 uORB 解耦，SITL 模拟模块使用相同契约 |
 | 雷达友机过滤 | 友机状态来自 Zenoh；只过滤门限内实际匹配航迹，友机未出现在雷达帧中不阻塞靶机 |
 

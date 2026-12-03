@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "camera/camera_control_api.h"
 #include "communication/communication_events.h"
 #include "core/system_param_api.h"
 #include "state/state_store_api.h"
@@ -195,6 +196,10 @@ class BlockedFlightControl final : public plane::flight_control::FlightControlAp
             false, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
             std::chrono::steady_clock::now()};
     }
+    bool stop_terminal_guidance(std::string&) override {
+        ++stop_terminal_calls;
+        return false;
+    }
     void clear_offboard() override { ++clear_calls; }
     std::string link_state() const override { return "connected"; }
     plane::flight_control::FlightStatus flight_status() const override {
@@ -208,6 +213,7 @@ class BlockedFlightControl final : public plane::flight_control::FlightControlAp
 
     std::atomic<int> setpoint_calls{0};
     std::atomic<int> clear_calls{0};
+    std::atomic<int> stop_terminal_calls{0};
 
    private:
     bool wait_for_release(std::string& error) {
@@ -260,10 +266,35 @@ class FakeSystemParam final : public plane::core::SystemParamApi {
     }
 };
 
+class FakeCamera final : public plane::camera::CameraControlApi {
+   public:
+    explicit FakeCamera(const BlockedFlightControl* flight) : flight_(flight) {}
+
+    void submit_command(const plane::model::PodCommand&, std::chrono::steady_clock::time_point) override {}
+    std::optional<plane::model::PodState> pod_state() const override { return std::nullopt; }
+    void set_task_auto_lock_enabled(bool enabled) override {
+        if (enabled) {
+            ++enable_calls;
+        } else {
+            if (flight_->stop_terminal_calls.load() == 0) ++disable_before_first_stop;
+            ++disable_calls;
+        }
+    }
+
+    std::atomic<int> enable_calls{0};
+    std::atomic<int> disable_calls{0};
+    std::atomic<int> disable_before_first_stop{0};
+
+   private:
+    const BlockedFlightControl* flight_;
+};
+
 struct Fixture {
     explicit Fixture(bool armed, bool in_air = false)
-        : flight(armed, in_air), targets(events, config), engine(events, config, flight, states, params, targets) {
+        : flight(armed, in_air), targets(events, config), camera(&flight),
+          engine(events, config, flight, states, params, targets, camera) {
         config.bt_update_rate_hz = 100;
+        config.pod_model = "aisheng_asd2";
         config.midcourse_target_history_size = 20;
         config.midcourse_target_timeout_ms = 5000;
         config.midcourse_algorithm.update_dt_s = 0.05;
@@ -320,6 +351,7 @@ struct Fixture {
     FakeStateStore states;
     FakeSystemParam params;
     plane::target::TargetStore targets;
+    FakeCamera camera;
     plane::task::TaskExecutionEngine engine;
     std::atomic<plane::model::TaskStatus> last_result{plane::model::TaskStatus::None};
     std::mutex results_mutex;
@@ -376,6 +408,9 @@ void arm_wait_and_failure(CapturedLogs& logs) {
     fixture.flight.release();
     require(fixture.wait_for_result(), "模拟解锁失败未结束任务");
     require(fixture.last_result.load() == plane::model::TaskStatus::Failed, "解锁失败未上报任务失败");
+    require(fixture.flight.stop_terminal_calls.load() > 0 && fixture.camera.disable_calls.load() > 0 &&
+                fixture.camera.disable_before_first_stop.load() == 0,
+            "AntiUav 清理应先首次下发末制导 Stop，再关闭任务自动锁定");
     const auto count = logs.prompts(track_id).size();
     require(!logs.wait_for_prompts(track_id, count + 1, 2200ms), "任务失败后仍打印目标缺失提示");
 }
@@ -410,6 +445,7 @@ void takeoff_wait_abort_and_replacement(CapturedLogs& logs) {
     require(fixture.engine.abort(), "替换任务中止失败");
 
     fixture.flight.prepare();
+    const int auto_lock_disable_before_command = fixture.camera.disable_calls.load();
     plane::model::Command command;
     command.commandId = "independent-takeoff";
     command.type = plane::model::CommandType::Takeoff;
@@ -422,6 +458,8 @@ void takeoff_wait_abort_and_replacement(CapturedLogs& logs) {
     require(logs.prompts(old_track_id).size() == old_count, "独立指令重新启用了旧航迹监测");
     fixture.flight.release();
     require(fixture.engine.abort(), "独立指令中止失败");
+    require(fixture.camera.disable_calls.load() == auto_lock_disable_before_command,
+            "独立指令清理不应改动 AntiUav 自动锁定状态");
 }
 
 void takeoff_history_is_ready_on_midcourse_entry() {

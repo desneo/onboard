@@ -48,14 +48,16 @@ TaskExecutionEngine::TaskExecutionEngine(plane::core::EventBus& event_bus, const
                                          plane::flight_control::FlightControlApi& flight_control,
                                          plane::state::StateStoreApi& state_store,
                                          plane::core::SystemParamApi& system_param,
-                                         plane::target::TargetStoreApi& target_store)
+                                         plane::target::TargetStoreApi& target_store,
+                                         plane::camera::CameraControlApi& camera_control)
     : event_bus_(event_bus),
       config_(config),
       flight_control_(flight_control),
       state_store_(state_store),
       system_param_(system_param),
       target_store_(target_store),
-      midcourse_controller_(event_bus, config, flight_control, state_store, target_store) {}
+      camera_control_(camera_control),
+      midcourse_controller_(event_bus, config, flight_control, state_store, target_store, camera_control) {}
 
 TaskExecutionEngine::~TaskExecutionEngine() { halt_tree(); }
 
@@ -394,6 +396,7 @@ void TaskExecutionEngine::cleanup_control() {
         } else if (!error.empty()) {
             SPDLOG_WARN("末制导 Stop 首次下发失败: {}", error);
         }
+        camera_control_.set_task_auto_lock_enabled(false);
         midcourse_controller_.stop();
         flight_control_.clear_offboard();
 

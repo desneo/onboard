@@ -139,12 +139,13 @@ struct MidcourseController::Impl {
 
     Impl(plane::core::EventBus& event_bus_value, const plane::core::AppConfig& config_value,
          plane::flight_control::FlightControlApi& flight_control_value, plane::state::StateStoreApi& state_store_value,
-         plane::target::TargetStoreApi& target_store_value)
+         plane::target::TargetStoreApi& target_store_value, plane::camera::CameraControlApi& camera_control_value)
         : event_bus(event_bus_value),
           config(config_value),
           flight_control(flight_control_value),
           state_store(state_store_value),
-          target_store(target_store_value) {}
+          target_store(target_store_value),
+          camera_control(camera_control_value) {}
 
     void on_target(const plane::model::GcsTarget& target) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -223,6 +224,13 @@ struct MidcourseController::Impl {
     bool initialize_locked(std::string& error) {
         if (!effective_config) {
             auto algorithm_config = config.midcourse_algorithm;
+            const auto seeker_type = plane::core::midcourse_seeker_type_for_pod_model(config.pod_model);
+            if (!seeker_type) {
+                error = "无法根据 pod_model 设置中制导导引头类型: pod_model=" +
+                        (config.pod_model.empty() ? std::string("<空>") : config.pod_model);
+                return false;
+            }
+            algorithm_config.seeker_type = *seeker_type;
             if (config.midcourse_use_px4_limits) {
                 plane::flight_control::FlightControlParams flight_params;
                 if (!flight_control.get_cached_flight_control_params(flight_params, error)) {
@@ -380,10 +388,12 @@ struct MidcourseController::Impl {
     plane::flight_control::FlightControlApi& flight_control;
     plane::state::StateStoreApi& state_store;
     plane::target::TargetStoreApi& target_store;
+    plane::camera::CameraControlApi& camera_control;
     mutable std::mutex mutex;
     bool subscribed = false;
     bool initialized = false;
     bool target_update_logged = false;
+    bool task_auto_lock_requested = false;
     std::string requested_track_id;
     std::string locked_track_id;
     std::int64_t start_ms = 0;
@@ -399,8 +409,9 @@ struct MidcourseController::Impl {
 MidcourseController::MidcourseController(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
                                          plane::flight_control::FlightControlApi& flight_control,
                                          plane::state::StateStoreApi& state_store,
-                                         plane::target::TargetStoreApi& target_store)
-    : impl_(std::make_unique<Impl>(event_bus, config, flight_control, state_store, target_store)) {}
+                                         plane::target::TargetStoreApi& target_store,
+                                         plane::camera::CameraControlApi& camera_control)
+    : impl_(std::make_unique<Impl>(event_bus, config, flight_control, state_store, target_store, camera_control)) {}
 
 MidcourseController::~MidcourseController() { stop(); }
 
@@ -433,6 +444,7 @@ bool MidcourseController::begin(const std::string& requested_track_id,
     }
     impl_->initialized = false;
     impl_->target_update_logged = false;
+    impl_->task_auto_lock_requested = false;
     impl_->requested_track_id = requested_track_id;
     impl_->locked_track_id.clear();
     impl_->pending_targets.clear();
@@ -514,7 +526,9 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     const bool updated = impl_->session->algorithm.update(vehicle, output, error);
     const std::int64_t now = plane::core::now_ms();
     auto& last_update_log_ms = impl_->session->last_update_log_ms;
-    if (!updated || !last_update_log_ms || now - *last_update_log_ms >= kUpdateLogIntervalMs) {
+    const bool first_handover_ready = updated && output.handover_ready && !impl_->task_auto_lock_requested;
+    if (!updated || !last_update_log_ms || now - *last_update_log_ms >= kUpdateLogIntervalMs ||
+        first_handover_ready) {
         SPDLOG_INFO(
             "中制导算法 MidcourseAlgorithm::update 输入: "
             "vehicle={{geoPos={} startPos={} vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} yaw_rad={:.2f} "
@@ -536,6 +550,11 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         error = "中制导 update 失败: " + error;
         return TickResult::Failure;
     }
+    if (first_handover_ready) {
+        impl_->camera_control.set_task_auto_lock_enabled(true);
+        impl_->task_auto_lock_requested = true;
+        SPDLOG_INFO("中制导已请求导引头自动锁定");
+    }
     if (!impl_->check_target_timeout_locked(error)) {
         impl_->latest_state.reset();
         return TickResult::Failure;
@@ -556,6 +575,9 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         impl_->latest_state.reset();
         error = "中制导飞控指令执行失败: " + error;
         return TickResult::Failure;
+    }
+    if (first_handover_ready) {
+        SPDLOG_INFO("导引头自动锁定触发拍中制导设定值已下发");
     }
     impl_->refresh_telemetry_locked(now);
     if (!impl_->flush_pending_targets_locked(error)) {

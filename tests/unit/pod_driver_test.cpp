@@ -289,10 +289,15 @@ void test_aisheng_discrete_commands() {
     auto& transport = *fixture.transport;
     const auto now = fixture.now;
 
-    transport.incoming.push_back(aisheng_telemetry(true, 2, 2));
+    auto status = aisheng_telemetry(true, 2, 2);
+    status[4] |= 0x01;
+    status[27] = 1;
+    seal(status, 3);
+    transport.incoming.push_back(status);
     const auto telemetry = driver.tick(now);
     require(telemetry && std::get<std::string>(telemetry->fields.at("导引头模式")) == "自主识别" &&
-                std::get<std::int64_t>(telemetry->fields.at("有效目标数")) == 2,
+                std::get<std::int64_t>(telemetry->fields.at("有效目标数")) == 2 &&
+                telemetry->auto_lock_enabled == true && telemetry->tracking_valid,
             "艾晟导引头模式或有效目标数解码错误");
 
     require(driver.apply(point_command(0.5, 0.5), now + 1ms, fixture.error) &&
@@ -565,7 +570,8 @@ void test_zhongke() {
                 std::get<double>(telemetry->fields.at("偏航失调角（°）")) == 2.0 &&
                 std::get<bool>(telemetry->fields.at("自检完成")) &&
                 std::get<bool>(telemetry->fields.at("目标自动提示")) &&
-                std::get<bool>(telemetry->fields.at("电锁模式")),
+                std::get<bool>(telemetry->fields.at("电锁模式")) && telemetry->tracking_valid &&
+                !telemetry->auto_lock_enabled.has_value(),
             "中科遥测物理量或状态位解码错误");
 
     require(driver.apply(PodCommand{PodCommandType::SetRate, -30, 40}, now + 2ms, fixture.error), "中科拒绝双轴速度");
@@ -675,6 +681,8 @@ void test_jielian() {
     auto frame = aisheng_telemetry(false);
     frame[28] = 4;
     frame[40] = 4;
+    frame[4] |= 0x01;
+    frame[27] = 1;
     frame[76] = 3 | (3 << 2);  // 变倍 4×，自动锁定模式
     seal(frame, 3);
     transport.incoming.push_back(frame);
@@ -683,7 +691,8 @@ void test_jielian() {
                 telemetry->fields.count("偏航角（°）") == 0 &&
                 std::get<std::int64_t>(telemetry->fields.at("有效目标数")) == 2 &&
                 std::get<std::int64_t>(telemetry->fields.at("变倍（×）")) == 4 &&
-                std::get<std::string>(telemetry->fields.at("导引头模式")) == "自动锁定",
+                std::get<std::string>(telemetry->fields.at("导引头模式")) == "自动锁定" &&
+                telemetry->auto_lock_enabled == true && telemetry->tracking_valid,
             "捷联机械角、目标状态或变倍解码错误");
     require(!fixture.driver->apply(PodCommand{PodCommandType::SetRate, 1, 1}, now, fixture.error) &&
                 transport.outgoing.size() == 1 && transport.outgoing.back()[3] == 0,

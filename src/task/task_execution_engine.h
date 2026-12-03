@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "camera/camera_control_api.h"
 #include "core/config.h"
 #include "core/event_bus.h"
 #include "core/module.h"
@@ -34,7 +35,8 @@ class TaskExecutionEngine final : public plane::core::IModule,
     TaskExecutionEngine(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
                         plane::flight_control::FlightControlApi& flight_control,
                         plane::state::StateStoreApi& state_store, plane::core::SystemParamApi& system_param,
-                        plane::target::TargetStoreApi& target_store);
+                        plane::target::TargetStoreApi& target_store,
+                        plane::camera::CameraControlApi& camera_control);
     ~TaskExecutionEngine() override;
 
     std::string name() const override;
@@ -71,6 +73,7 @@ class TaskExecutionEngine final : public plane::core::IModule,
     plane::state::StateStoreApi& state_store_;
     plane::core::SystemParamApi& system_param_;
     plane::target::TargetStoreApi& target_store_;
+    plane::camera::CameraControlApi& camera_control_;
     MidcourseController midcourse_controller_;
 
     std::mutex mutex_;

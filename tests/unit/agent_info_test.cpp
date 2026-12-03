@@ -79,6 +79,7 @@ class TestCamera final : public plane::camera::CameraControlApi {
         changed_.notify_all();
     }
 
+    void set_task_auto_lock_enabled(bool) override {}
     std::optional<plane::model::PodState> pod_state() const override { return state_; }
 
     std::vector<plane::model::PodCommand> commands;

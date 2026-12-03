@@ -704,7 +704,9 @@ class FleetCtlTest(unittest.TestCase):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
         profile = (
             "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.40:14280\n"
+            "pod_model = aisheng_asd2\npod_control_url = udp://192.168.1.40:8001\n"
             "[uav2]\nboard_ip = 192.168.1.101\nfc_url = udpout://192.168.1.40:14281\n"
+            "pod_model = aisheng_asd2\npod_control_url = udp://192.168.1.40:8002\n"
         )
         for command, count in (("test", 1), ("test-midcourse", 1), ("test-agent-info", 1), ("test-presence", 2)):
             with self.subTest(command=command), tempfile.TemporaryDirectory(prefix="fleet path ") as directory:
@@ -1049,6 +1051,7 @@ class FleetCtlTest(unittest.TestCase):
         self.assertEqual(args.count, 1)
         self.assertEqual(args.target_track_id, "")
         self.assertFalse(args.manual_task)
+        self.assertFalse(args.sitl_auto_target)
 
     def test_midcourse_start_and_stop_use_distinct_control_senders(self):
         run_id = "20261201-120000"
@@ -1134,15 +1137,55 @@ class FleetCtlTest(unittest.TestCase):
             with self.subTest(text=invalid), self.assertRaises(fleetctl.FleetError):
                 fleetctl.midcourse_timeout_evidence(invalid, "target", 5000)
 
+    def test_midcourse_handover_evidence_requires_order_and_real_pod_state_round_trip(self):
+        plane_text = "\n".join((
+            "AntiUav 任务已创建: taskId=task-1 targetTrackId=<自动>",
+            "MidcourseAlgorithm::update 输出: 返回值=true output={handover_ready=true}",
+            "中制导已请求导引头自动锁定",
+            "导引头自动锁定触发拍中制导设定值已下发",
+            "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true",
+            "中末制导交班条件满足: handover_ready=true ready=true state=NotStarted",
+            "中制导设定值重发已停止，保持飞控当前 Offboard 模式等待末制导接管",
+            "末制导 Start 已首次下发",
+            "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=true",
+            "末制导已进入打击状态: state=Striking",
+            "末制导打击完成: state=Succeeded",
+            "末制导 Stop 已下发，开始清理自动控制",
+            "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=false",
+            "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=false",
+        ))
+        payload = lambda enabled: json.dumps({
+            "planeId": "uav1", "connected": True,
+            "fields": {"自动锁定已启用": enabled},
+        }, ensure_ascii=False)
+        gcs_text = f"收到 PodState: {payload(False)}\n收到 PodState: {payload(True)}\n收到 PodState: {payload(False)}\n"
+        evidence = fleetctl.midcourse_handover_evidence(plane_text, gcs_text)
+        self.assertIsNotNone(evidence)
+        self.assertTrue(evidence["locked_pod_state"]["fields"]["自动锁定已启用"])
+        self.assertFalse(evidence["unlocked_pod_state"]["fields"]["自动锁定已启用"])
+        self.assertEqual(fleetctl.anti_uav_task_log("old\n" + plane_text, "task-1"), plane_text)
+        self.assertIsNone(fleetctl.midcourse_handover_evidence(
+            plane_text.replace("导引头自动锁定触发拍中制导设定值已下发", "其他日志"), gcs_text))
+        self.assertIsNone(fleetctl.midcourse_handover_evidence(
+            plane_text.replace(
+                "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true\n",
+                "").replace(
+                    "末制导 Start 已首次下发",
+                    "末制导 Start 已首次下发\n任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true"),
+            gcs_text))
+
     def test_manual_midcourse_only_observes_user_task_without_control_or_radar_publication(self):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
         plane = config.planes[0]
         args = fleetctl.build_parser().parse_args(["test-midcourse", "--count", "1", "--manual-task"])
         state = {"ready": False, "pause": False}
-        base = "Zenoh 已上线\n飞控系统已接入: system_id=1 connected=true\n"
+        base = (
+            "Zenoh 已上线\n飞控系统已接入: system_id=1 connected=true\n"
+            "收到有效吊舱遥测: pod_model=jielian_a2416a\n"
+        )
         running = (
             "行为树结构: currentBehaviorTree=AntiUav\n"
-            "AntiUav 中制导任务已创建: taskId=user-task targetTrackId=target\n"
+            "AntiUav 任务已创建: taskId=user-task targetTrackId=target\n"
             "中制导会话启动\n中制导初始化完成: trackId=target history_size=30\n"
             "Offboard 速度及加速度启动\n中制导算法首次增量量测更新\n"
         ) + self.midcourse_update_logs()
@@ -1198,7 +1241,7 @@ class FleetCtlTest(unittest.TestCase):
                  patch("builtins.print", side_effect=displayed):
                 self.assertEqual(fleetctl.command_test_midcourse(args, config, remote), 0)
             preflight.assert_called_once_with(config, (plane,), remote, include_simulator=False)
-            listener_check.assert_called_once_with(config, (deployment.configuration,), remote, check_camera=False)
+            listener_check.assert_called_once_with(config, (deployment.configuration,), remote)
             stop_simulator.assert_not_called()
             start_simulator.assert_not_called()
             report_path, = (root / "logs/fleet").glob("*/midcourse-report.json")

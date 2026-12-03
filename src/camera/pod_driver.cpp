@@ -124,6 +124,8 @@ PodTelemetry decode_shared(const PodFrame& frame) {
         default: break;
     }
     PodTelemetry result;
+    result.auto_lock_enabled = frame[27] == 1;
+    result.tracking_valid = tracking;
     auto& fields = result.fields;
     fields.emplace("自检状态", std::string(self_check));
     fields.emplace("跟踪有效", tracking);
@@ -706,6 +708,7 @@ class ZhongkeD80Driver final : public MovingPodDriver {
         set_measurement(telemetry, read_i16(frame, 14) / 100.0, read_i16(frame, 12) / 100.0);
         auto& fields = telemetry.fields;
         const bool tracking = (frame[2] & 0x04) != 0;
+        telemetry.tracking_valid = tracking;
         fields.emplace("跟踪有效", tracking);
         fields.emplace("目标自动提示", (frame[2] & 0x08) != 0);
         fields.emplace("电锁模式", (frame[3] & 0x02) != 0);

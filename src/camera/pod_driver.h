@@ -16,6 +16,8 @@ class PodFrameForwarder;
 
 struct PodTelemetry {
     std::map<std::string, plane::model::PodStateField> fields;
+    std::optional<bool> auto_lock_enabled;
+    bool tracking_valid = false;
 };
 
 /// 单个型号的吊舱驱动，由相机工作线程串行调用。

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -30,6 +31,7 @@ class CameraControlModule final : public plane::core::IModule, public CameraCont
     void release() override;
 
     void submit_command(const model::PodCommand& command, std::chrono::steady_clock::time_point received_at) override;
+    void set_task_auto_lock_enabled(bool enabled) override;
     std::optional<model::PodState> pod_state() const override;
 
    private:
@@ -48,6 +50,8 @@ class CameraControlModule final : public plane::core::IModule, public CameraCont
     std::optional<model::PodState> state_;
     std::string control_error_;
     std::deque<ReceivedCommand> commands_;
+    std::optional<bool> task_auto_lock_desired_;
+    std::uint64_t task_auto_lock_generation_ = 0;
     bool running_ = false;
     std::thread worker_;
 };

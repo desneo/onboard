@@ -19,6 +19,9 @@ constexpr auto kRatePeriod = 100ms;
 constexpr auto kRateTimeout = 500ms;
 constexpr auto kLinkTimeout = 1s;
 constexpr auto kOpenRetryPeriod = 1s;
+constexpr auto kTaskAutoLockRetryPeriod = 250ms;
+constexpr auto kTaskAutoLockWarnDelay = 1s;
+constexpr auto kTaskAutoLockWarnPeriod = 1s;
 constexpr std::size_t kCommandQueueLimit = 32;
 
 bool is_rate(const model::PodCommand& command) { return command.type == model::PodCommandType::SetRate; }
@@ -43,6 +46,34 @@ bool stops_active_rate_before_apply(const model::PodCommand& command) {
            command.type == model::PodCommandType::UnlockTarget ||
            command.type == model::PodCommandType::EnableElectricLock ||
            command.type == model::PodCommandType::DisableElectricLock;
+}
+
+bool cancels_task_auto_lock(const model::PodCommand& command) {
+    return is_motion_command(command) || command.type == model::PodCommandType::LockClickTarget ||
+           command.type == model::PodCommandType::UnlockTarget ||
+           command.type == model::PodCommandType::DisableDetection ||
+           command.type == model::PodCommandType::EnableElectricLock;
+}
+
+struct AutoLockFeedback {
+    std::optional<bool> enabled;
+    bool tracking = false;
+};
+
+bool task_auto_lock_confirmed(const std::string& pod_model, bool desired, const AutoLockFeedback& feedback) {
+    if (desired) {
+        if (pod_model == "aisheng_asd2") {
+            return feedback.enabled.value_or(false);
+        }
+        if (pod_model == "jielian_a2416a" || pod_model == "zhongke_d80") {
+            return feedback.tracking;
+        }
+        return false;
+    }
+    if (pod_model == "aisheng_asd2") {
+        return feedback.enabled.has_value() && !*feedback.enabled;
+    }
+    return (pod_model == "jielian_a2416a" || pod_model == "zhongke_d80") && !feedback.tracking;
 }
 
 void log_discrete_command(const std::string& pod_model, const model::PodCommand& command) {
@@ -136,6 +167,8 @@ void CameraControlModule::stop() {
         worker_.join();
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    task_auto_lock_desired_.reset();
+    ++task_auto_lock_generation_;
     if (state_) {
         state_->connected = false;
         state_->fields.clear();
@@ -165,6 +198,25 @@ void CameraControlModule::submit_command(const model::PodCommand& command, Clock
     }
 }
 
+void CameraControlModule::set_task_auto_lock_enabled(bool enabled) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (enabled) {
+            if (task_auto_lock_desired_ && *task_auto_lock_desired_) {
+                return;
+            }
+            task_auto_lock_desired_ = true;
+        } else {
+            if (!task_auto_lock_desired_ || !*task_auto_lock_desired_) {
+                return;
+            }
+            task_auto_lock_desired_ = false;
+        }
+        ++task_auto_lock_generation_;
+    }
+    wake_.notify_one();
+}
+
 std::optional<model::PodState> CameraControlModule::pod_state() const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto result = state_;
@@ -187,6 +239,16 @@ void CameraControlModule::worker_loop() {
     std::optional<Clock::time_point> last_telemetry;
     Clock::time_point last_rate_sent{};
     Clock::time_point next_open{};
+    Clock::time_point task_auto_lock_started{};
+    Clock::time_point task_auto_lock_next_retry{};
+    Clock::time_point task_auto_lock_last_warn{};
+    AutoLockFeedback task_auto_lock_feedback;
+    bool task_auto_lock_feedback_valid = false;
+    std::uint64_t task_auto_lock_feedback_sequence = 0;
+    std::uint64_t task_auto_lock_command_feedback_sequence = 0;
+    std::uint64_t observed_task_auto_lock_generation = 0;
+    bool task_auto_lock_command_sent = false;
+    bool task_auto_lock_confirmed_state = false;
     bool opened = false;
     const auto send_stop = [&](Clock::time_point now) {
         std::string error;
@@ -199,7 +261,10 @@ void CameraControlModule::worker_loop() {
         std::deque<ReceivedCommand> commands;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            wake_.wait_for(lock, kWorkerPeriod, [this]() { return !running_ || !commands_.empty(); });
+            wake_.wait_for(lock, kWorkerPeriod, [this, &observed_task_auto_lock_generation]() {
+                return !running_ || !commands_.empty() ||
+                       task_auto_lock_generation_ != observed_task_auto_lock_generation;
+            });
             if (!running_) {
                 break;
             }
@@ -220,6 +285,7 @@ void CameraControlModule::worker_loop() {
                 send_stop(now);
             }
             last_telemetry.reset();
+            task_auto_lock_feedback_valid = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 state_->connected = false;
@@ -233,6 +299,20 @@ void CameraControlModule::worker_loop() {
         for (const auto& input : commands) {
             if (is_rate(input.command) && !is_stop(input.command) && now - input.received_at >= kRateTimeout) {
                 continue;
+            }
+            if (cancels_task_auto_lock(input.command)) {
+                bool canceled = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (task_auto_lock_desired_) {
+                        task_auto_lock_desired_.reset();
+                        ++task_auto_lock_generation_;
+                        canceled = true;
+                    }
+                }
+                if (canceled) {
+                    SPDLOG_INFO("人工吊舱操作已取消任务自动锁定维持: pod_model={}", config_.pod_model);
+                }
             }
             if (is_motion_command(input.command) && !driver_->can_move()) {
                 set_control_error("该型号不支持机械转向");
@@ -279,16 +359,108 @@ void CameraControlModule::worker_loop() {
                     SPDLOG_INFO("收到有效吊舱遥测: pod_model={}", config_.pod_model);
                 }
                 last_telemetry = now;
+                task_auto_lock_feedback = AutoLockFeedback{telemetry->auto_lock_enabled,
+                                                           telemetry->tracking_valid};
+                task_auto_lock_feedback_valid = true;
+                ++task_auto_lock_feedback_sequence;
                 std::lock_guard<std::mutex> lock(mutex_);
                 state_->connected = true;
                 state_->timestamp_ms = core::now_ms();
                 state_->fields = std::move(telemetry->fields);
             }
         }
+
+        std::optional<bool> task_auto_lock_desired;
+        std::uint64_t task_auto_lock_generation = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            task_auto_lock_desired = task_auto_lock_desired_;
+            task_auto_lock_generation = task_auto_lock_generation_;
+        }
+        if (task_auto_lock_generation != observed_task_auto_lock_generation) {
+            observed_task_auto_lock_generation = task_auto_lock_generation;
+            task_auto_lock_started = now;
+            task_auto_lock_next_retry = Clock::time_point::min();
+            task_auto_lock_last_warn = Clock::time_point::min();
+            task_auto_lock_command_sent = false;
+            task_auto_lock_command_feedback_sequence = task_auto_lock_feedback_sequence;
+            task_auto_lock_confirmed_state = false;
+        }
+        if (!task_auto_lock_desired) {
+            continue;
+        }
+
+        const bool confirmed = task_auto_lock_command_sent && task_auto_lock_feedback_valid &&
+                               task_auto_lock_feedback_sequence > task_auto_lock_command_feedback_sequence &&
+                               task_auto_lock_confirmed(config_.pod_model, *task_auto_lock_desired,
+                                                        task_auto_lock_feedback);
+        if (confirmed && !task_auto_lock_confirmed_state) {
+            task_auto_lock_confirmed_state = true;
+            SPDLOG_INFO("任务吊舱自动锁定状态已确认: pod_model={} enabled={}", config_.pod_model,
+                        *task_auto_lock_desired);
+            if (!*task_auto_lock_desired) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (task_auto_lock_generation_ == task_auto_lock_generation && task_auto_lock_desired_ &&
+                    !*task_auto_lock_desired_) {
+                    task_auto_lock_desired_.reset();
+                    ++task_auto_lock_generation_;
+                }
+                continue;
+            }
+        } else if (!confirmed && task_auto_lock_confirmed_state) {
+            task_auto_lock_confirmed_state = false;
+            task_auto_lock_command_sent = false;
+            task_auto_lock_command_feedback_sequence = task_auto_lock_feedback_sequence;
+            task_auto_lock_started = now;
+            task_auto_lock_next_retry = Clock::time_point::min();
+            task_auto_lock_last_warn = Clock::time_point::min();
+            SPDLOG_WARN("任务吊舱自动锁定状态失效，开始重新下发: pod_model={}", config_.pod_model);
+        }
+
+        if (!task_auto_lock_confirmed_state && opened && last_telemetry && now >= task_auto_lock_next_retry) {
+            model::PodCommand command;
+            command.type = *task_auto_lock_desired ? model::PodCommandType::AutoLockTarget
+                                                   : model::PodCommandType::UnlockTarget;
+            std::string error;
+            if (driver_->apply(command, now, error)) {
+                if (!task_auto_lock_command_sent) {
+                    SPDLOG_INFO("任务请求吊舱自动锁定状态: pod_model={} enabled={}", config_.pod_model,
+                                *task_auto_lock_desired);
+                }
+                task_auto_lock_command_sent = true;
+                task_auto_lock_command_feedback_sequence = task_auto_lock_feedback_sequence;
+                set_control_error({});
+            } else {
+                set_control_error(std::move(error));
+            }
+            task_auto_lock_next_retry = now + kTaskAutoLockRetryPeriod;
+        }
+        if (!task_auto_lock_confirmed_state && now - task_auto_lock_started >= kTaskAutoLockWarnDelay &&
+            (task_auto_lock_last_warn == Clock::time_point::min() ||
+             now - task_auto_lock_last_warn >= kTaskAutoLockWarnPeriod)) {
+            SPDLOG_WARN("任务吊舱自动锁定状态尚未确认: pod_model={} enabled={} connected={}", config_.pod_model,
+                        *task_auto_lock_desired, last_telemetry.has_value());
+            task_auto_lock_last_warn = now;
+        }
     }
     if (opened) {
         if (active_rate) {
             send_stop(Clock::now());
+        }
+        bool task_auto_lock_pending = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            task_auto_lock_pending = task_auto_lock_desired_.has_value();
+        }
+        if (task_auto_lock_pending) {
+            std::string error;
+            model::PodCommand unlock;
+            unlock.type = model::PodCommandType::UnlockTarget;
+            if (driver_->apply(unlock, Clock::now(), error)) {
+                SPDLOG_INFO("相机模块停止前已尽力关闭任务自动锁定: pod_model={}", config_.pod_model);
+            } else {
+                SPDLOG_WARN("相机模块停止前关闭任务自动锁定失败: pod_model={} {}", config_.pod_model, error);
+            }
         }
         driver_->stop();
     }

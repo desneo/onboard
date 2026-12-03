@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
     auto camera_control = std::make_unique<plane::camera::CameraControlModule>(config);
     auto target_store = std::make_unique<plane::target::TargetStore>(event_bus, config);
     auto task_engine = std::make_unique<plane::task::TaskExecutionEngine>(
-        event_bus, config, *flight_control, *state_store, *system_param_store, *target_store);
+        event_bus, config, *flight_control, *state_store, *system_param_store, *target_store, *camera_control);
     auto task_scheduler = std::make_unique<plane::task::TaskScheduler>(event_bus, config, task_engine.get());
     auto communication = std::make_unique<plane::communication::CommunicationModule>(
         event_bus, config, *state_store, *task_scheduler, camera_control.get(), task_engine.get());

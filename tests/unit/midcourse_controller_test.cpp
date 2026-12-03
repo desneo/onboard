@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "camera/camera_control_api.h"
 #include "communication/communication_events.h"
 #include "core/config.h"
 #include "core/event_bus.h"
@@ -98,6 +99,17 @@ class FakeStateStore final : public plane::state::StateStoreApi {
     void set_gcs_link_connected(bool) override {}
 };
 
+class FakeCamera final : public plane::camera::CameraControlApi {
+   public:
+    void submit_command(const plane::model::PodCommand&, std::chrono::steady_clock::time_point) override {}
+    std::optional<plane::model::PodState> pod_state() const override { return std::nullopt; }
+    void set_task_auto_lock_enabled(bool enabled) override {
+        if (enabled) ++enable_calls;
+    }
+
+    int enable_calls = 0;
+};
+
 plane::model::GcsTarget target(const std::string& id, int index) {
     plane::model::GcsTarget result;
     result.trackId = id;
@@ -110,9 +122,10 @@ plane::model::GcsTarget target(const std::string& id, int index) {
 
 struct TimeoutFixture {
     explicit TimeoutFixture(int target_history_size = 20)
-        : store(events, config), controller(events, config, flight, state, store) {
+        : store(events, config), controller(events, config, flight, state, store, camera) {
         test_now_ms = 1'000'000;
         config.bt_update_rate_hz = 20;
+        config.pod_model = "aisheng_asd2";
         config.midcourse_target_history_size = target_history_size;
         config.midcourse_target_timeout_ms = 5000;
         config.midcourse_algorithm.update_dt_s = config.bt_tick_period_s();
@@ -165,6 +178,7 @@ struct TimeoutFixture {
     FakeFlightControl flight;
     FakeStateStore state;
     plane::target::TargetStore store;
+    FakeCamera camera;
     plane::task::MidcourseController controller;
     std::string error;
 };
@@ -367,6 +381,7 @@ int main() {
         plane::core::EventBus events;
         plane::core::AppConfig config;
         config.bt_update_rate_hz = 20;
+        config.pod_model = "aisheng_asd2";
         config.midcourse_init_timeout_ms = 30000;
         config.midcourse_target_history_size = 20;
         config.midcourse_target_timeout_ms = 5000;
@@ -382,10 +397,19 @@ int main() {
         state.value.yaw_deg = 42.0F;
         plane::target::TargetStore store(events, config);
         require(store.start(), "目标存储启动失败");
-        plane::task::MidcourseController controller(events, config, flight, state, store);
+        FakeCamera camera;
+        plane::task::MidcourseController controller(events, config, flight, state, store, camera);
         controller.start();
 
         std::string error;
+        config.pod_model = "unknown";
+        require(controller.begin("", store.gcs_target_revision(), error), "未知吊舱型号场景未启动");
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
+                    error == "无法根据 pod_model 设置中制导导引头类型: pod_model=unknown",
+                "未知吊舱型号不得启动中制导算法: " + error);
+        controller.stop();
+        config.pod_model = "aisheng_asd2";
+
         config.midcourse_algorithm.r_capture_max_m = config.midcourse_algorithm.r_capture_min_m;
         require(controller.begin("", store.gcs_target_revision(), error), "自动选目标非法配置场景未启动");
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&

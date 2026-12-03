@@ -25,10 +25,11 @@
 从反无任务启动起累计 `midcourse.target_history_size` 指定数量的目标航迹有效数据，Arm／Takeoff 期间收到的数据有效；
 进入 Midcourse 时数据已收齐且最新帧未超时，就立即初始化并启动 Offboard；
 启动前不以飞控末制导状态作为门槛，状态缺失、过期或不是 `NotStarted` 时记录 `[warn]` 后继续中制导；
-首帧和任意后续有效帧之间超过阈值时停止 Offboard 并上报 `Failed`。中制导输出
-`handover_ready=true`，且飞控末制导状态属于当前连接、仍在有效期内并为 `ready=true/state=NotStarted` 时，
-构成完整交班条件。随包 `terminal_guidance.enter_on_handover=false`，机载记录提示并继续中制导；设为 `true` 时，
-机载在同一个行为树 tick 停止中制导设定值重发、下发 `Start`，随后由 `TerminalGuidance` 节点跟踪打击状态。
+首帧和任意后续有效帧之间超过阈值时停止 Offboard 并上报 `Failed`。中制导有效输出首次出现
+`handover_ready=true` 时立即请求导引头自动锁定，随后下发本 tick 最后一帧中制导设定值，再检查飞控末制导状态；
+只有状态属于当前连接、仍在有效期内并为 `ready=true/state=NotStarted` 时才构成完整交班条件。
+随包 `terminal_guidance.enter_on_handover=false`，机载记录提示并继续中制导；设为 `true` 时，机载停止中制导
+设定值重发、下发 `Start`，随后由 `TerminalGuidance` 节点跟踪打击状态。
 
 ### 单机飞行控制
 
@@ -65,8 +66,12 @@
 - 周期广播本机状态，接收并缓存其他无人机的最新状态；位置更新不逐条打印，通过 Zenoh liveliness 仅记录上下线。
 - 调度器按控制优先级仲裁单个 Task 或 Command，执行引擎通过 BehaviorTree 执行。
 - 中制导控制器使用 common 公共类型直接调用 `libmidcourse_alg.so` 中的聚合门面 `MidcourseAlgorithm`。
-- 默认中制导策略为 `TwoAxisGimbal`，使用 D75 的安装角、机械限位和角速度能力参与交班候选规划；
-  当前只消费飞行控制输出，不读取吊舱状态、不生成吊舱指令；`handover_ready` 与飞控末制导准备状态共同构成完整交班条件。
+- 机载按部署预置的 `pod_model` 设置中制导算法内部导引头类型：`jielian_a2416a` 使用
+  `Strapdown`，`aisheng_asd2` 和 `zhongke_d80` 使用 `TwoAxisGimbal`；该类型不接受 INI 配置。
+  两轴策略使用配置的安装角、机械限位和角速度能力参与交班候选规划；
+  算法不消费吊舱状态或生成云台角度指令；任务编排在有效输出首次出现 `handover_ready=true` 时请求导引头自动锁定，
+  该触发不依赖 `following`，
+  并与飞控末制导准备状态共同完成交班。
 - 中制导规划限值默认来自 `[midcourse_algorithm]`；设置 `use_px4_limits = true` 后，会话使用飞控在连接阶段读取的四项 PX4 缓存值。
 - 配套 `gcs_sim` 监听 UDP 7790，将雷达 confirmed 航迹与 Zenoh 友机状态匹配，过滤友机后发布靶机。
 - 中制导默认下发 NED 速度、加速度前馈和航向，也支持 Attitude Offboard 的姿态与推力设定值。
@@ -230,8 +235,9 @@ tail -f logs/plane.log
 位置和算法字段保持公共接口原名，协议 JSON、原始数据和业务计算不进行显示舍入。
 成功向 `sendToStation` 发布的 `PodState` 以 `[debug]` 记录完整 `payload`，包含 `fields`
 的实际键值；日志频率与 `camera.pod_state_report_hz` 一致，默认 `info` 级别不输出。
-机载控制闭环不调用 `getTelemetry()`、`updateGimbal()` 或 `notifyHandoverConfirmed()`；
-`handover_ready` 不直接切换飞控模式或控制吊舱；只有同时取得当前连接内有效的飞控末制导准备状态时才构成完整交班条件。
+机载控制闭环不调用云台 `updateGimbal()` 或 `notifyHandoverConfirmed()`；有效算法输出首次出现
+`handover_ready=true` 时，任务编排先请求自动锁定，再下发本 tick 中制导设定值并读取飞控末制导状态。
+自动锁定确认失败只限频告警，不直接切换飞控模式或使任务失败；只有同时取得当前连接内有效的飞控末制导准备状态时才构成完整交班条件。
 `terminal_guidance.enter_on_handover=false` 时，条件每次由不满足变为满足均记录一次提示，中制导继续逐 tick
 调用算法和下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；设为 `true` 时才执行交班。
 末制导只在连接／订阅建立、`ready/state` 变化、交班、首次 `Start`、进入 `Striking/Succeeded/Failed`、
@@ -407,7 +413,6 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `midcourse_algorithm.control_output_mode` | 默认 `VelocityAcceleration`，可选 `Attitude` |
 | `midcourse_algorithm.hover_brake_accel_m_s2` | 速度档触发悬停时的减速度，默认 5 m/s² |
 | `midcourse_algorithm.yaw_mode` / `yaw_rate_max_deg_s` | 默认 `1` 按速度方向调整期望航向，变化率上限 45 deg/s；`0` 保持当前航向 |
-| `midcourse_algorithm.seeker_type` | 默认 `TwoAxisGimbal`，启用两轴平台式交班候选规划 |
 | `midcourse_algorithm.gimbal.*` | D75 云台零位安装角、方位/俯仰机械限位、角速度能力和状态超时；角度使用 rad，角速度使用 rad/s |
 | `midcourse_algorithm.platform_direction_count` / `handover_terminal_weight` | 平台式周向候选数和末端代价权重，默认 `8`、`1.0` |
 | `midcourse_algorithm.replan_period_s` | 重规划尝试的最小间隔，默认 1.0 秒 |
@@ -417,13 +422,15 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `midcourse_algorithm.track_gain_d` | 轨迹跟踪速度误差反馈增益，默认 `0.0`，仅使用位置反馈 |
 | `midcourse_algorithm.recovery_vz_deadband_m_s` | 高度恢复退出时允许的下降速度死区，默认 `0.1 m/s` |
 | `midcourse_algorithm.recovery_altitude_tolerance_m` | 高度恢复退出时允许的高度容差，默认 `0.3 m` |
-| `midcourse_algorithm.enable_internal_terminal_confirmation` | 固定为 `false`，TwoAxisGimbal 规划不使用算法内部末端确认 |
+| `midcourse_algorithm.enable_internal_terminal_confirmation` | 固定为 `false`，不使用算法内部末端确认 |
 | `midcourse_algorithm.handover_ready_hold_s` / `handover_ready_exit_scale` | 交班条件进入去抖时长和退出距离倍率，默认 `1.0 s`、`1.1`；结果与飞控末制导准备状态共同参与交班判断 |
 
 D75 静态能力配置为 `mount_yaw_rad=0`、`mount_pitch_rad=1.5707963267948966`，
 方位限位 `[-1.0471975511965976, 1.0471975511965976] rad`，俯仰限位
 `[-1.3962634015954636, 0.5235987755982988] rad`，两轴最大角速度均为
 `1.0471975511965976 rad/s`，`state_timeout_s=0.1`。这些值只用于候选规划，不表示机载已接入云台闭环控制。
+`MidcourseSeekerType` 是算法内部参数，机载在中制导初始化前按 `pod_model` 强制设置；未知或未配置的
+`pod_model` 不得启动中制导。
 
 省略 `update_dt_s` 时，中制导算法更新周期取自行为树 tick 周期。
 聚合算法使用同一 `update_dt_s` 作为固定制导周期；原始目标量测时间戳随历史和增量帧传入算法。
@@ -496,6 +503,19 @@ python3 tools/fleetctl.py test-midcourse --count 1 --target-track-id <track_id>
 进入 Midcourse 时数据就绪便立即初始化和启动 Offboard，再发送第 N+1 帧验证
 增量更新、持续运行和 Task Stop 清理。目标 ID 留空时，机载只在当前候选唯一时自动锁定。
 
+对已启动的场景 02 执行完整自动交班验收时，使用：
+
+```bash
+python3 tools/fleetctl.py test-midcourse --count 1 --sitl-auto-target
+```
+
+工具在仿真主机启动场景自带的 `radar_manager.py`、唯一 `xiaobianfu` 靶机和 PX4
+`dyt_tg_sim start -m success`，仅在本次部署副本中设置 `terminal_guidance.enter_on_handover=true`，不修改
+运行包默认值。随后实际下发 `AntiUav`，并按日志和 GCS 收到的真实 `PodState` 核对
+`handover_ready=true → AutoLockTarget → 本 tick 中制导设定值 → PX4 状态检查 → Start → Striking → Succeeded`
+以及 `Stop → UnlockTarget → 自动锁定关闭确认` 的完整顺序。报告和原始证据保存在
+`logs/fleet/<run_id>/`。
+
 由用户通过地面站下发任务并联合验收时，执行：
 
 ```bash
@@ -506,8 +526,9 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 启动只观测的 GCS 并采集证据。该 GCS 使用 `--no-radar-udp`，不会代替现有地面站转发雷达；工具保持现有
 SITL 和用户雷达链路，只接收用户实际下发的任务及目标更新，
 不自动发送 Task、Command 或 Task Stop。出现“环境已就绪，可以开始下发反无任务。”后，
-用户保持当前目标雷达更新并下发任务；按实际 `taskId` 和目标航迹检查 Offboard 持续控制与 1 Hz 日志，
-其中 `handover_ready` 与飞控上报的 `ready=true/state=NotStarted` 共同构成完整交班条件。
+用户保持当前目标雷达更新并下发任务；按实际 `taskId` 和目标航迹检查 Offboard 持续控制与 1 Hz 日志。
+首次出现 `handover_ready=true` 后，机载请求导引头自动锁定并持续重试至状态确认；本 tick 中制导设定值仍先于
+末制导 `Start` 下发，飞控上报的 `ready=true/state=NotStarted` 与 `handover_ready` 共同构成完整交班条件。
 随包 `terminal_guidance.enter_on_handover=false` 时，工具核对交班被配置阻止的提示和持续中制导；需要验证末制导接管时，
 须将该项设为 `true` 并重启，再采集交班、`Start`、`Striking` 及清理日志。
 正常阶段通过后再按提示暂停该目标更新，验证超时失败及清理上报。报告位于

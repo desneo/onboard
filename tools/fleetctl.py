@@ -1058,6 +1058,17 @@ def prepare_plane_deployment(
     return PlaneDeployment(directory, configuration)
 
 
+def set_deployment_main_value(
+    deployment: PlaneDeployment, section: str, key: str, value: str
+) -> PlaneDeployment:
+    """只改写本次部署副本的主配置，不改变随包默认值。"""
+    main = set_ini_value(deployment.configuration.main, section, key, value)
+    path = deployment.directory / PLANE_CONFIG
+    path.write_text(main, encoding="utf-8")
+    configuration = dataclasses.replace(deployment.configuration, main=main)
+    return dataclasses.replace(deployment, configuration=configuration)
+
+
 def backup_plane_runtime(plane: Plane, remote: RemoteExecutor, run_id: str) -> str:
     backup = plane.runtime_dir + ".backup-" + run_id
     runtime = shlex.quote(plane.runtime_dir)
@@ -1778,21 +1789,262 @@ def midcourse_timeout_evidence(text: str, track_id: str, timeout_ms: int) -> dic
     return evidence
 
 
+def anti_uav_task_log(text: str, task_id: str) -> str:
+    """从当前任务创建日志开始截取，避免历史任务造成假阳性。"""
+    marker = f"AntiUav 任务已创建: taskId={task_id} "
+    start = text.rfind(marker)
+    return "" if start < 0 else text[start:]
+
+
+def pod_auto_lock_payloads(text: str) -> list[dict[str, object]]:
+    """解析 gcs_sim 收到的真实 PodState，仅保留带自动锁定状态的有效载荷。"""
+    marker = "收到 PodState: "
+    payloads: list[dict[str, object]] = []
+    for line in text.splitlines():
+        if marker not in line:
+            continue
+        try:
+            value = json.loads(line.split(marker, 1)[1])
+        except json.JSONDecodeError:
+            continue
+        fields = value.get("fields")
+        if (isinstance(fields, dict) and isinstance(fields.get("自动锁定已启用"), bool)
+                and value.get("connected") is True):
+            payloads.append(value)
+    return payloads
+
+
+def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, object] | None:
+    """核对首次交班的调用顺序、PX4 接管、导引头确认和任务清理闭环。"""
+    ordered = (
+        ("handover_ready_output", "MidcourseAlgorithm::update 输出:"),
+        ("auto_lock_requested", "中制导已请求导引头自动锁定"),
+        ("setpoint_sent", "导引头自动锁定触发拍中制导设定值已下发"),
+        ("handover_complete", "中末制导交班条件满足: handover_ready=true ready=true state=NotStarted"),
+        ("setpoint_release", "中制导设定值重发已停止"),
+        ("terminal_start", "末制导 Start 已首次下发"),
+    )
+    indices: dict[str, int] = {}
+    cursor = 0
+    for name, marker in ordered:
+        index = plane_text.find(marker, cursor)
+        if index < 0:
+            return None
+        if name == "handover_ready_output":
+            end = plane_text.find("\n", index)
+            if "handover_ready=true" not in plane_text[index:end if end >= 0 else None]:
+                next_index = plane_text.find(marker, index + len(marker))
+                while next_index >= 0:
+                    end = plane_text.find("\n", next_index)
+                    if "handover_ready=true" in plane_text[next_index:end if end >= 0 else None]:
+                        index = next_index
+                        break
+                    next_index = plane_text.find(marker, next_index + len(marker))
+                else:
+                    return None
+        indices[name] = index
+        cursor = index + len(marker)
+
+    dispatched_marker = "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true"
+    dispatched_index = plane_text.find(dispatched_marker, indices["auto_lock_requested"])
+    if dispatched_index < 0 or dispatched_index >= indices["handover_complete"]:
+        return None
+    indices["auto_lock_command_sent"] = dispatched_index
+
+    required = (
+        dispatched_marker,
+        "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=true",
+        "末制导已进入打击状态: state=Striking",
+        "末制导打击完成: state=Succeeded",
+        "末制导 Stop 已下发，开始清理自动控制",
+        "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=false",
+        "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=false",
+    )
+    if any(marker not in plane_text for marker in required):
+        return None
+    cleanup = [plane_text.find(marker) for marker in required[-3:]]
+    if cleanup != sorted(cleanup):
+        raise FleetError("任务清理顺序不是 Stop → UnlockTarget 请求 → 状态确认")
+
+    payloads = pod_auto_lock_payloads(gcs_text)
+    states = [payload["fields"]["自动锁定已启用"] for payload in payloads]
+    try:
+        enabled_index = states.index(True)
+        disabled_index = states.index(False, enabled_index + 1)
+    except ValueError:
+        return None
+    return {
+        "log_indices": indices,
+        "pod_state_count": len(payloads),
+        "locked_pod_state": payloads[enabled_index],
+        "unlocked_pod_state": payloads[disabled_index],
+    }
+
+
 def midcourse_control_sender(run_id: str, action: str) -> str:
     """为中制导自动验收中的一次性控制进程生成唯一 senderId。"""
     return f"fleet-midcourse-{action}-{run_id}"
 
 
+@dataclasses.dataclass(frozen=True)
+class SitlHandoverFixture:
+    directory: str
+    scenario_runtime: str
+    controller: str
+    radar_log: str
+    radar_pid: str
+    owns_radar_manager: bool
+
+
+def prepare_sitl_handover_fixture(
+    config: FleetConfig, remote: RemoteExecutor, run_id: str
+) -> SitlHandoverFixture:
+    """在已运行的 headless 场景中启动正式雷达服务和 PX4 末制导模拟状态源。"""
+    simulator = config.simulator
+    scenario_runtime = f"/tmp/px4-scenarios/{Path(simulator.scenario_dir).name}"
+    directory = f"/tmp/onboard-midcourse-{run_id}"
+    controller = directory + "/sitl_scenario_control.py"
+    radar_log = directory + "/radar-manager.log"
+    radar_pid = directory + "/radar-manager.pid"
+    local_controller = ROOT / "tools" / "sitl_scenario_control.py"
+    if not local_controller.is_file():
+        raise FleetError(f"缺少 SITL 场景控制脚本: {local_controller}")
+    remote.run(simulator, f"mkdir -p {shlex.quote(directory)}")
+    remote.rsync_to(simulator, local_controller, controller)
+
+    scenario = simulator.scenario_dir
+    discovery = remote.run(
+        simulator,
+        f"runtime={shlex.quote(scenario_runtime)}; "
+        "test -s \"$runtime/assets_root\" && test -f \"$runtime/world.sdf\" && "
+        "pgrep -u \"$(id -u)\" -f '[t]arget_manager.py' >/dev/null && "
+        "world=$(awk -F'\"' '/<world name=/{print $2; exit}' \"$runtime/world.sdf\") && "
+        "assets_root=$(cat \"$runtime/assets_root\") && test -n \"$world\" && "
+        "existing=$(pgrep -u \"$(id -u)\" -f '[r]adar_manager.py --world' | head -n 1 || true); "
+        "printf '%s\\n%s\\n%s\\n' \"$world\" \"$assets_root\" \"$existing\"",
+        timeout=20,
+    )
+    values = discovery.stdout.splitlines()
+    if len(values) < 2 or not values[0] or not values[1]:
+        raise FleetError("无法解析场景 02 的 world 或 assets_root")
+    world, assets_root = values[:2]
+    existing = values[2].strip() if len(values) > 2 else ""
+    owns_radar = not existing
+    if owns_radar:
+        inner = (
+            f"echo $$ >{shlex.quote(radar_pid)}; "
+            "exec env GZ_PARTITION=px4_scenario_02_rocket_two_axis_pod GZ_IP=127.0.0.1 "
+            f"python3 -u {shlex.quote(scenario + '/radar_manager.py')} "
+            f"--world {shlex.quote(world)} "
+            f"--metadata {shlex.quote(assets_root + '/worlds/' + world + '/metadata.json')} "
+            f">{shlex.quote(radar_log)} 2>&1"
+        )
+        remote.run(simulator, f"setsid -f bash -c {shlex.quote(inner)}")
+        remote.run(
+            simulator,
+            f"for i in $(seq 1 100); do "
+            f"[ -s {shlex.quote(radar_pid)} ] && "
+            f"grep -q '雷达管理服务已就绪' {shlex.quote(radar_log)} 2>/dev/null && exit 0; "
+            "sleep 0.1; done; exit 1",
+            timeout=20,
+        )
+
+    px4_root = str(Path(simulator.scenario_dir).parents[1])
+    module = shlex.quote(px4_root + "/build/px4_sitl_default/bin/px4-dyt_tg_sim")
+    rootfs = shlex.quote(scenario_runtime + "/rootfs_1")
+    try:
+        remote.run(
+            simulator,
+            f"cd {rootfs} && PX4_SIM_INSTANCE=0 {module} stop >/dev/null 2>&1 || true; "
+            f"cd {rootfs} && PX4_SIM_INSTANCE=0 {module} start -m success",
+            timeout=20,
+        )
+    except (FleetError, OSError):
+        if owns_radar:
+            remote.run(
+                simulator,
+                f"pid_file={shlex.quote(radar_pid)}; "
+                "[ ! -s \"$pid_file\" ] || kill -TERM \"$(cat \"$pid_file\")\" 2>/dev/null || true",
+                timeout=10,
+                check=False,
+            )
+        raise
+    return SitlHandoverFixture(directory, scenario_runtime, controller, radar_log, radar_pid, owns_radar)
+
+
+def run_sitl_scenario_control(
+    config: FleetConfig, fixture: SitlHandoverFixture, remote: RemoteExecutor,
+    action: str, station: str = "",
+) -> subprocess.CompletedProcess[str]:
+    options = ["python3", fixture.controller, action, "--timeout", "30"]
+    if station:
+        options.extend(["--station", station])
+    command = (
+        "env GZ_PARTITION=px4_scenario_02_rocket_two_axis_pod GZ_IP=127.0.0.1 "
+        + shlex.join(options)
+    )
+    return remote.run(config.simulator, command, timeout=45)
+
+
+def stop_sitl_handover_fixture(
+    config: FleetConfig, fixture: SitlHandoverFixture | None, remote: RemoteExecutor, run_dir: Path
+) -> None:
+    if fixture is None:
+        return
+    try:
+        command = (
+            "env GZ_PARTITION=px4_scenario_02_rocket_two_axis_pod GZ_IP=127.0.0.1 "
+            + shlex.join(["python3", fixture.controller, "stop", "--timeout", "30"])
+        )
+        result = remote.run(config.simulator, command, timeout=45, check=False)
+        (run_dir / "sitl-fixture-stop.log").write_text(result.stdout, encoding="utf-8")
+    except OSError:
+        pass
+    simulator = config.simulator
+    px4_root = str(Path(simulator.scenario_dir).parents[1])
+    module = shlex.quote(px4_root + "/build/px4_sitl_default/bin/px4-dyt_tg_sim")
+    rootfs = shlex.quote(fixture.scenario_runtime + "/rootfs_1")
+    remote.run(
+        simulator,
+        f"cd {rootfs} && PX4_SIM_INSTANCE=0 {module} stop >/dev/null 2>&1 || true",
+        timeout=20,
+        check=False,
+    )
+    radar_text = remote.run(
+        simulator, f"cat {shlex.quote(fixture.radar_log)} 2>/dev/null", check=False
+    ).stdout
+    (run_dir / "sitl-radar-manager.log").write_text(radar_text, encoding="utf-8")
+    bridge_text = remote.run(
+        simulator,
+        f"cat {shlex.quote(fixture.scenario_runtime + '/bridge_1.log')} 2>/dev/null",
+        check=False,
+    ).stdout
+    (run_dir / "sitl-pod-bridge.log").write_text(bridge_text, encoding="utf-8")
+    if fixture.owns_radar_manager:
+        remote.run(
+            simulator,
+            f"pid_file={shlex.quote(fixture.radar_pid)}; "
+            "[ ! -s \"$pid_file\" ] || kill -TERM \"$(cat \"$pid_file\")\" 2>/dev/null || true",
+            timeout=10,
+            check=False,
+        )
+
+
 def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
-    """部署一号板，连接用户手动启动的 SITL，并等待外部雷达数据完成验收。"""
+    """部署一号板，连接既有 SITL，并通过外部或场景正式雷达完成中制导验收。"""
     planes = selected_planes(config, args.count)
     if len(planes) != 1:
         raise FleetError("test-midcourse 当前要求 --count 1")
     plane = planes[0]
     run_id = new_run_id()
     manual_task = getattr(args, "manual_task", False)
+    sitl_auto_target = getattr(args, "sitl_auto_target", False)
+    if manual_task and sitl_auto_target:
+        raise FleetError("--manual-task 与 --sitl-auto-target 不能同时使用")
     task_id = "" if manual_task else "midcourse-" + run_id
     target_id = args.target_track_id.strip()
+    if sitl_auto_target and target_id:
+        raise FleetError("--sitl-auto-target 使用官方雷达动态分配的唯一航迹，不接受 --target-track-id")
     run_dir = ROOT / "logs" / "fleet" / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     test_dir = f"/tmp/plane-midcourse-{run_id}"
@@ -1806,7 +2058,9 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         "checks": [],
         "flight_or_task_commands_sent": False,
         "manual_task": manual_task,
+        "sitl_auto_target": sitl_auto_target,
     }
+    sitl_fixture: SitlHandoverFixture | None = None
 
     def save() -> None:
         (run_dir / "midcourse-report.json").write_text(
@@ -1849,17 +2103,28 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
 
     save()
     try:
-        preflight(config, planes, remote, include_simulator=False)
+        preflight(config, planes, remote, include_simulator=sitl_auto_target)
         bundle = ensure_bundle()
         gcs_binary = ROOT / "build" / "gcs_sim"
         if not gcs_binary.is_file():
             raise FleetError("缺少 build/gcs_sim，请先完成构建")
 
         deployment = prepare_plane_deployment(plane, bundle, remote, run_dir, config.simulator.host)
+        if sitl_auto_target:
+            deployment = set_deployment_main_value(
+                deployment, "terminal_guidance", "enter_on_handover", "true")
         configuration = deployment.configuration
-        # 本命令只验证中制导飞行链路。当前 TwoAxisGimbal 为规划-only，
-        # 不读取吊舱状态、不下发吊舱指令，也不验证状态帧转发。
-        check_sitl_profile_listeners(config, (configuration,), remote, check_camera=False)
+        check_sitl_profile_listeners(config, (configuration,), remote)
+        pod_model = configuration.get("camera", "pod_model")
+        seeker_type = {
+            "jielian_a2416a": "Strapdown",
+            "aisheng_asd2": "TwoAxisGimbal",
+            "zhongke_d80": "TwoAxisGimbal",
+        }.get(pod_model)
+        if seeker_type is None:
+            raise FleetError(f"中制导验收不支持当前 pod_model: {pod_model or '<空>'}")
+        if sitl_auto_target and pod_model != "aisheng_asd2":
+            raise FleetError("--sitl-auto-target 要求默认 aisheng_asd2 场景预置")
         raw_target_history_size = configuration.get("midcourse", "target_history_size", "20")
         try:
             target_history_size = int(raw_target_history_size)
@@ -1882,12 +2147,18 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         use_px4_limits = configuration.get("midcourse_algorithm", "use_px4_limits", "false").lower() in {"1", "true", "on"}
         report["flight_endpoint"] = flight_endpoint
         report["control_output_mode"] = mode
+        report["pod_model"] = pod_model
+        report["seeker_type"] = seeker_type
         report["target_history_size"] = target_history_size
         report["backup"] = backup_plane_runtime(plane, remote, run_id)
         save()
         stop_planes(planes, remote)
         deploy_plane_bundle(plane, deployment, remote)
         check_remote_dependencies(plane, remote)
+        if sitl_auto_target:
+            sitl_fixture = prepare_sitl_handover_fixture(config, remote, run_id)
+            report["terminal_guidance_enter_on_handover"] = True
+            save()
         remote.run(plane, f"mkdir -p {shlex.quote(test_dir)}")
         remote.rsync_to(plane, gcs_binary, test_dir + "/gcs_sim")
         deps = remote.run(
@@ -1904,6 +2175,9 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             text = plane_log("flight-wait")
             return (flight_system_connected(text)
                     and (not use_px4_limits or "飞控系统参数已缓存" in text)
+                    and f"收到有效吊舱遥测: pod_model={pod_model}" in text
+                    and (not sitl_auto_target or
+                         "末制导状态变化: ready=true state=NotStarted" in text)
                     and remote.run(plane, "pgrep -x plane >/dev/null", check=False).returncode == 0)
 
         wait_until(
@@ -1970,7 +2244,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             print("\n[midcourse] 环境已就绪，可以开始下发反无任务。", flush=True)
             print("[midcourse] 请保持当前目标雷达信息持续更新；任务由你下发，本工具持续观测。", flush=True)
 
-            task_pattern = re.compile(r"AntiUav 中制导任务已创建: taskId=([^\s]+) targetTrackId=([^\s]+)")
+            task_pattern = re.compile(r"AntiUav 任务已创建: taskId=([^\s]+) targetTrackId=([^\s]+)")
             selected = None
 
             def user_task_received() -> bool:
@@ -2066,15 +2340,35 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         passed("GCS 雷达桥已监听 0.0.0.0:7790，友机过滤已有有效本机状态")
 
         report["radar_destination"] = f"{plane.host}:7790"
+        if sitl_auto_target:
+            assert sitl_fixture is not None
+            reset_result = run_sitl_scenario_control(config, sitl_fixture, remote, "stop")
+            (run_dir / "sitl-fixture-reset.log").write_text(reset_result.stdout, encoding="utf-8")
+            start_result = run_sitl_scenario_control(
+                config, sitl_fixture, remote, "start", f"{plane.host}:7790")
+            (run_dir / "sitl-fixture-start.log").write_text(start_result.stdout, encoding="utf-8")
+            report["sitl_fixture"] = {
+                "radar": "场景 02 官方 radar_manager.py",
+                "target": "xiaobianfu",
+                "station": f"{plane.host}:7790",
+                "terminal_guidance": "dyt_tg_sim success",
+            }
         save()
-        print(
-            "\n[midcourse] 板端自检通过，请现在向 " + plane.host + ":7790 持续发送雷达 UDP 数据。\n"
-            f"[midcourse] 确认指定或唯一目标首帧后立即下发反无任务；请持续发送至少 {target_history_size + 1} 帧，起飞期间数据会参与初始化。\n"
-            "[midcourse] 7790 只需发送雷达航迹，防守机状态由 GCS 从 Zenoh 获取。\n"
-            + (f"[midcourse] 本次锁定靶机 track_id={target_id}。\n" if target_id else
-               "[midcourse] 本次未指定 track_id，雷达数据必须只有一个可用靶机候选。\n"),
-            flush=True,
-        )
+        if sitl_auto_target:
+            print(
+                "\n[midcourse] 已启动官方雷达、唯一仿真靶机和 dyt_tg_sim success，"
+                "正在等待确认航迹后自动下发反无任务。",
+                flush=True,
+            )
+        else:
+            print(
+                "\n[midcourse] 板端自检通过，请现在向 " + plane.host + ":7790 持续发送雷达 UDP 数据。\n"
+                f"[midcourse] 确认指定或唯一目标首帧后立即下发反无任务；请持续发送至少 {target_history_size + 1} 帧，起飞期间数据会参与初始化。\n"
+                "[midcourse] 7790 只需发送雷达航迹，防守机状态由 GCS 从 Zenoh 获取。\n"
+                + (f"[midcourse] 本次锁定靶机 track_id={target_id}。\n" if target_id else
+                   "[midcourse] 本次未指定 track_id，雷达数据必须只有一个可用靶机候选。\n"),
+                flush=True,
+            )
 
         wait_until(
             "任务启动前确认指定或唯一雷达目标首帧",
@@ -2105,7 +2399,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         )
 
         def automatic_midcourse_ready() -> bool:
-            text = plane_log("midcourse-wait")
+            text = anti_uav_task_log(plane_log("midcourse-wait"), task_id)
             return (initialized_target(text) is not None
                     and "中制导算法首次增量量测更新" in text
                     and offboard_started in text
@@ -2116,13 +2410,46 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             automatic_midcourse_ready,
             args.radar_timeout,
         )
-        text_before_stop = plane_log("midcourse-running")
+        text_before_stop = anti_uav_task_log(plane_log("midcourse-running"), task_id)
         if target_id and f"trackId={target_id}" not in text_before_stop:
             raise FleetError(f"机载日志未收到指定靶机 {target_id}")
+        actual_target = initialized_target(text_before_stop)
+        if actual_target is not None:
+            report["target_track_id"] = actual_target
+        if f"seeker_type={seeker_type}" not in text_before_stop:
+            raise FleetError(
+                f"本次任务未按 pod_model={pod_model} 使用 seeker_type={seeker_type}")
+
+        if sitl_auto_target:
+            handover: dict[str, object] | None = None
+
+            def handover_finished() -> bool:
+                nonlocal handover
+                task_text = anti_uav_task_log(plane_log("handover-wait"), task_id)
+                if "行为树结束: currentBehaviorTree=AntiUav status=Failed" in task_text:
+                    raise FleetError("反无任务在交班验收期间失败")
+                handover = midcourse_handover_evidence(task_text, gcs_log("handover-wait"))
+                return handover is not None
+
+            wait_until(
+                "handover_ready 触发、导引头锁定、PX4 末制导接管和任务清理",
+                handover_finished,
+                args.radar_timeout,
+            )
+            report["handover_evidence"] = handover
+            passed("SITL 中已完成自动锁定、中末制导交班、打击完成及解锁清理闭环")
+            stop_background_gcs()
+            stop_sitl_handover_fixture(config, sitl_fixture, remote, run_dir)
+            sitl_fixture = None
+            report["status"] = "passed"
+            save()
+            print(f"[result] SITL 中末制导自动交班验收通过；机载与 SITL 保持运行。报告: {run_dir / 'midcourse-report.json'}")
+            return 0
+
         time.sleep(4)
         if remote.run(plane, "pgrep -x plane >/dev/null", check=False).returncode != 0:
             raise FleetError("中制导启动后机载进程退出")
-        running_text = plane_log("midcourse-sustained")
+        running_text = anti_uav_task_log(plane_log("midcourse-sustained"), task_id)
         if "行为树结束: currentBehaviorTree=AntiUav" in running_text:
             raise FleetError("AntiUav 在外部停止前自行结束")
         cache_index = running_text.find("飞控系统参数已缓存")
@@ -2177,6 +2504,8 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         return 0
     except (FleetError, OSError, ValueError, configparser.Error) as exc:
         stop_background_gcs()
+        stop_sitl_handover_fixture(config, sitl_fixture, remote, run_dir)
+        sitl_fixture = None
         report["status"] = "failed"
         report["error"] = str(exc)
         save()
@@ -2285,6 +2614,10 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--radar-timeout", type=int, default=300, help="等待外部雷达数据的秒数")
             command.add_argument("--target-track-id", default="", help="锁定的雷达 track_id；留空时要求唯一靶机")
             command.add_argument("--manual-task", action="store_true", help="仅部署和观测，等待用户下发任务并暂停目标更新")
+            command.add_argument(
+                "--sitl-auto-target", action="store_true",
+                help="使用场景 02 官方雷达和靶机，自动验证锁定、交班、打击与清理",
+            )
         if name == "verify":
             command.add_argument("--run-id", required=True, help="待复核的 fleet 运行编号")
     return parser

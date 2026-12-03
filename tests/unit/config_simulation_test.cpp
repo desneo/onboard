@@ -55,6 +55,16 @@ int main() {
         return static_cast<bool>(file);
     };
     const plane::core::AppConfig defaults;
+    const auto strapdown = plane::core::midcourse_seeker_type_for_pod_model("jielian_a2416a");
+    const auto aisheng = plane::core::midcourse_seeker_type_for_pod_model("aisheng_asd2");
+    const auto zhongke = plane::core::midcourse_seeker_type_for_pod_model("zhongke_d80");
+    if (strapdown != plane::algorithm::MidcourseSeekerType::Strapdown ||
+        aisheng != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
+        zhongke != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
+        plane::core::midcourse_seeker_type_for_pod_model("two_axis") ||
+        plane::core::midcourse_seeker_type_for_pod_model("")) {
+        return 62;
+    }
     if (!defaults.plane_id.empty() || !defaults.board_ip.empty() || !defaults.pod_local_ip.empty() ||
         defaults.pod_status_forward_enabled || !defaults.pod_status_forward_url.empty() ||
         !defaults.fc_link_type.empty() ||
@@ -120,7 +130,7 @@ int main() {
                     "[midcourse_algorithm]\nuse_px4_limits = true\nmax_horizontal_speed_m_s = 30.0\n"
                     "max_climb_speed_m_s = 8.0\nmax_descent_speed_m_s = 4.0\ncmd_accel_max_m_s2 = 7.0\n"
                     "hover_brake_accel_m_s2 = 4.0\ntrack_gain_d = 0.25\n"
-                    "seeker_type = TwoAxisGimbal\ngimbal.mount_yaw_rad = 0.1\n"
+                    "gimbal.mount_yaw_rad = 0.1\n"
                     "gimbal.mount_pitch_rad = 1.2\ngimbal.az_min_rad = -0.9\ngimbal.az_max_rad = 0.8\n"
                     "gimbal.el_min_rad = -0.7\ngimbal.el_max_rad = 0.6\n"
                     "gimbal.az_rate_max_rad_s = 0.5\ngimbal.el_rate_max_rad_s = 0.4\n"
@@ -179,15 +189,6 @@ int main() {
             return 59;
         }
     }
-    if (!write_main("") || !plane::core::load_config(path, config, &first) ||
-        config.terminal_guidance_enter_on_handover) {
-        return 61;
-    }
-    if (!write_main("[terminal_guidance]\nenter_on_handover = false\n") ||
-        !plane::core::load_config(path, config, &first) || config.terminal_guidance_enter_on_handover) {
-        return 60;
-    }
-
     for (const std::string invalid : {"0", "-1", "abc", "5.0", "5000ms", "2147483648", ""}) {
         auto options = custom_options;
         options.target_timeout_ms = invalid;
@@ -229,6 +230,14 @@ int main() {
             }
         }
     }
+    if (!write_main("") || !plane::core::load_config(path, config, &first) ||
+        config.terminal_guidance_enter_on_handover) {
+        return 61;
+    }
+    if (!write_main("[terminal_guidance]\nenter_on_handover = false\n") ||
+        !plane::core::load_config(path, config, &first) || config.terminal_guidance_enter_on_handover) {
+        return 60;
+    }
     RequiredOptions minimum_history_options;
     minimum_history_options.target_history_size = "5";
     if (!write_main("", minimum_history_options) ||
@@ -264,6 +273,7 @@ int main() {
         config.pod_status_forward_url != "udp://192.168.1.56:9000" ||
         config.midcourse_target_history_size != 20 || config.midcourse_target_timeout_ms != 5000 ||
         config.log_flush_interval_ms != 1000 ||
+        config.midcourse_algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::Strapdown ||
         config.zenoh_listen != "tcp/192.168.1.100:7447" ||
         config.zenoh_connect != "tcp/192.168.1.41:7447,tcp/192.168.1.9:7447,tcp/192.168.1.102:7447") {
         return 9;
@@ -406,13 +416,6 @@ int main() {
             return 53;
         }
     }
-    for (const auto* invalid : {"two_axis", "TwoAxis", "strapdown", ""}) {
-        if (!write_main(std::string("[midcourse_algorithm]\nseeker_type = ") + invalid + '\n')) return 54;
-        if (plane::core::load_config(path, config, &first) ||
-            config.midcourse_algorithm.seeker_type != valid_midcourse_config.seeker_type) {
-            return 55;
-        }
-    }
     for (const auto* invalid : {"0", "-1", "5.5", "8Hz", "", "9999999999999999999"}) {
         RequiredOptions options;
         options.pod_state_report_hz = invalid;
@@ -421,13 +424,11 @@ int main() {
     }
     RequiredOptions tree_options;
     tree_options.tree_update_rate_hz = "10";
-    if (!write_main("[midcourse_algorithm]\nseeker_type = Strapdown\n"
-                    "update_dt_s = 0.1\nenable_internal_terminal_confirmation = true\n"
+    if (!write_main("[midcourse_algorithm]\nupdate_dt_s = 0.1\nenable_internal_terminal_confirmation = true\n"
                     "confirm_boresight_deg = 6.0\nconfirm_rate_deg_s = 7.0\nconfirm_hold_s = 2.5\n", tree_options)) {
         return 19;
     }
     if (!plane::core::load_config(path, config, &first) || config.bt_update_rate_hz != 10 ||
-        algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::Strapdown ||
         algorithm.update_dt_s != 0.1 || !algorithm.enable_internal_terminal_confirmation ||
         algorithm.confirm_boresight_deg != 6.0 || algorithm.confirm_rate_deg_s != 7.0 ||
         algorithm.confirm_hold_s != 2.5) {

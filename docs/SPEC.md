@@ -199,9 +199,12 @@
   下降速度和指令加速度限值。
   设置 `use_px4_limits = true` 时使用 Flight Control 在连接后读取的 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、
   `MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 缓存值。断连时缓存失效，重连后重新读取；
-- 随包配置使用 `seeker_type = TwoAxisGimbal`，以 D75 的安装角、机械角限位和角速度能力约束交班候选。
-  该模式不接入吊舱闭环：机载不调用 `updateGimbal()`，不从 Camera Control 读取云台状态，
-  不下发吊舱角度指令；`gimbal.state_timeout_s` 保留为公共配置但不参与当前控制闭环；
+- `MidcourseSeekerType` 是算法内部参数，不接受 INI 配置。机载在中制导初始化前按部署预置的
+  `pod_model` 设置：`jielian_a2416a` 为 `Strapdown`，`aisheng_asd2` 和 `zhongke_d80` 为
+  `TwoAxisGimbal`；未知或未配置的型号不得启动中制导。两轴模式使用配置的安装角、机械角限位和角速度能力
+  约束交班候选。该模式不接入吊舱角度闭环：算法不调用 `updateGimbal()`、不消费云台姿态状态，也不下发吊舱角度指令；
+  任务编排只在 `handover_ready=true` 时通过 Camera Control 请求自动锁定，`gimbal.state_timeout_s`
+  保留为公共配置但不参与当前控制闭环；
 - `update_dt_s` 须与行为树 tick 周期的秒值一致。省略时使用行为树 tick 周期；
 - 中制导应用 INI 或 PX4 限值后提前校验实际使用的 `MidCourseConfig`；本次任务的 N 帧数据就绪后调用聚合门面初始化，
   并在调用日志中记录完整生效配置。
@@ -211,8 +214,9 @@
   `yaw_rad` 或 `quat_body_to_ned` 为空时明确记录 `nullopt`，`update` 失败时标记无有效输出，
   不重复附加会话号、调用号或更新号。输出完整记录 `eta_seconds`、`following`、
   `terminal_confirmed` 和 `handover_ready`；
-  每个 BT tick 将飞控实际航向由度转换为弧度传给算法，先调用 `update` 并下发控制，
-  随后调用 `getTelemetry()` 刷新中制导展示遥测快照，再按时间顺序用全部新雷达测量调用 `updateTarget`，使新估计在下一 tick 生效；
+  每个 BT tick 将飞控实际航向由度转换为弧度传给算法并调用 `update`；有效输出首次包含
+  `handover_ready=true` 时先请求导引头自动锁定，再下发本 tick 中制导控制，随后调用 `getTelemetry()`
+  刷新展示遥测快照，并按时间顺序用全部新雷达测量调用 `updateTarget`，使新估计在下一 tick 生效；
   `getTelemetry()` 失败时仅限频记录 `[warn]`，不中断中制导控制；
   中制导阶段按 `camera.pod_state_report_hz` 周期向 `sendToStation` 上报 `MidcourseState`（飞机 ID 取信封 `senderId`，保留算法原字段名，`phase` 与 `trajectory_kind` 使用枚举名字符串，`trajectory_points` 仅含前 `trajectory_point_count` 个有效采样点）；交班、失败、中止、人工接管或关闭退出中制导后立即清空快照并停止上报；
 - 默认的 `VelocityAcceleration` 档下发 NED 速度、加速度前馈及航向，算法未提供期望航向时保持当前航向。
@@ -226,15 +230,24 @@
   `AntiUav` 任务失败，停止 Offboard、清空设定值、
   重置中制导会话、取消目标需求并上报 `TaskState::Failed`；恢复收到目标数据不会恢复旧任务。
   30 秒初始化数据收集上限继续生效，目标更新超时可提前结束等待；
-- 算法内部末端确认保持关闭，机载不调用 `notifyHandoverConfirmed()`。只有本 tick 中制导输出
-  `handover_ready=true`，且飞控末制导状态属于当前连接、距最后接收不超过
+- 算法内部末端确认保持关闭，机载不调用 `notifyHandoverConfirmed()`。有效 `MidcourseAlgorithm::update`
+  输出首次包含 `handover_ready=true` 时，任务层立即声明自动锁定期望，不以本 tick 后续目标检查或
+  中制导设定值下发成功为前置条件，也不依赖 `following`；`handover_ready=false` 时不得声明。
+  同一 `AntiUav` 只声明一次，`handover_ready` 持续为 true 或再次进入 true 均不重复声明。
+  Camera Control 立即执行 `AutoLockTarget`，未确认时每 250 ms 重试：艾晟以
+  `自动锁定已启用=true` 确认，捷联和中科以 `跟踪有效=true` 确认；1 秒仍未确认后按 1 Hz 限频告警，
+  不直接使任务失败。人工点选、机械控制、关闭检测、打开电锁或人工取消会取消任务自动锁定期望，
+  本次任务不再自动恢复；
+- 自动锁定请求后仍须下发本 tick 最后一帧中制导设定值，再读取飞控末制导状态。只有本 tick
+  `handover_ready=true`，且状态属于当前连接、距最后接收不超过
   `terminal_guidance.status_validity_ms`（随包 200 ms）、
   `ready=true/state=NotStarted` 时才构成完整交班条件；Midcourse 启动不以前置末制导状态为门槛，状态缺失、过期或
   不是 `NotStarted` 时记录 `[warn]` 后继续初始化算法并启动 Offboard；每当实际记录的
   `MidcourseAlgorithm::update` 输出包含 `handover_ready=true` 时，紧接着单独记录一行“中制导已具备交接”；
 - `terminal_guidance.enter_on_handover` 缺省及随包值为 `false`，且不热加载。完整交班条件满足后继续逐 tick
   调用中制导算法并下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；条件每次由不满足变为
-  满足时记录一次明确的中文提示。设为 `true` 时执行交班：交班 tick 先下发本周期最后一帧中制导设定值，再停止
+  满足时记录一次明确的中文提示。设为 `true` 时执行交班：交班 tick 已按“自动锁定请求、最后一帧中制导设定值、
+  飞控末制导状态检查”的顺序完成处理，再停止
   机载设定值定时重发并发送 `Start`，但不主动退出 PX4 Offboard；任务随后进入 `TerminalGuidance`，不得让中制导和
   末制导持续并发写入控制设定值；
 - 飞控通过标准 MAVLink `TUNNEL` 周期上报 `ready/state`，应用负载只包含这两个字段；机载通过同一通道下发
@@ -244,8 +257,9 @@
   `Succeeded` 完成任务，`Failed` 或状态超过 `terminal_guidance.status_timeout_ms`（随包 1000 ms）未更新使任务失败；
 - 飞控连接代次变化时旧打击状态立即失效。飞控只有收到新的末制导 uORB 状态后才允许按
   `DYT_TG_STAT_HZ` 限频上报，不得用缓存状态掩盖算法停发；该参数默认 20 Hz，是本功能唯一新增的 PX4 参数；
-- Stop、任务替换及异常退出必须先幂等发送 `Stop`，再执行 Offboard 清理并进入 Hold；人工接管同样发送
-  `Stop` 和清理机载设定值，但保留飞控实际模式，不得主动进入 Hold。`Stop` 每 50 ms
+- Stop、任务替换及异常退出必须先幂等发送 `Stop`；本任务触发过自动锁定时随后通过 `UnlockTarget`
+  退出自动模式并取消当前跟踪，再执行 Offboard 清理并进入 Hold。人工接管执行同样的末制导 Stop、
+  导引头清理和机载设定值清理，但保留飞控实际模式，不得主动进入 Hold。`Stop` 每 50 ms
   重发，最长 `terminal_guidance.stop_timeout_ms`（随包 200 ms）或收到首次 `Stop` 之后发布的 `NotStarted`，
   不得把清理前缓存的 `NotStarted` 当作确认；清理前已经为 `NotStarted` 时仍须在整个清理窗口重发，除非
   先观察到非 `NotStarted` 再恢复为 `NotStarted`。停止清理不构成下一任务启动中制导的前置门槛；
@@ -273,7 +287,9 @@
   再执行，连续速度控制只在首帧执行一次退出动作；单独开启目标检测或关闭电锁不退出自动模式。
   艾晟和中科支持电锁开关；捷联不支持机械转向和电锁，拒绝时通过 `PodState.fields["控制提示"]`
   反馈原因。`PodState.canMove` 只表示机械转向能力，不表示点选、自动锁定、取消锁定或目标检测能力。
-- `PodCommand` 使用指定飞机的 Zenoh 单播主题，与飞行任务独立。`PodState` 按 `camera.pod_state_report_hz` 指定的频率向地面站上报，该项必填正整数，单位为 Hz。型号特有信息使用中文键值对象，连续 1 秒无有效遥测时标记断开并清除过期测量。
+- 地面站 `PodCommand` 使用指定飞机的 Zenoh 单播主题，与地面站飞行指令独立；`AntiUav` 任务可在
+  `handover_ready=true` 时通过相同 Camera 能力声明任务自动锁定期望。`PodState` 按
+  `camera.pod_state_report_hz` 指定的频率向地面站上报，该项必填正整数，单位为 Hz。型号特有信息使用中文键值对象，连续 1 秒无有效遥测时标记断开并清除过期测量。
 - `debug` 日志在 `PodState` 成功发布后记录完整 `payload`，用于核对 `fields` 的实际键值；默认 `info` 级别不输出该高频日志。
 - 相机控制接口处理控制帧和遥测帧。预置记录型号、UDP 本地源地址和控制地址，视频流地址通过
   `AgentInfo` 上报。吊舱 UDP socket 在连接远端前绑定 `pod_local_ip:0`；配置或绑定失败时吊舱控制

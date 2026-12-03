@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "camera/camera_control_api.h"
 #include "communication/communication_events.h"
 #include "target/target_store.h"
 #include "task/nodes/midcourse_controller.h"
@@ -74,8 +75,10 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     int attitude_calls = 0;
     int release_calls = 0;
     int start_terminal_calls = 0;
+    bool fail_setpoint = false;
+    bool record_terminal_status = false;
     std::uint64_t last_start_link_generation = 0;
-    std::vector<std::string> operations;
+    mutable std::vector<std::string> operations;
     std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_status;
     bool arm(std::string&) override { return true; }
     bool disarm(std::string&) override { return true; }
@@ -88,20 +91,29 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool execute_route(const std::vector<plane::model::GeoPoint>&, std::string&) override { return true; }
     bool set_ned_velocity(const plane::model::NedVelocity&, std::string&) override { return true; }
     bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
-                                       std::string&) override {
+                                       std::string& error) override {
         ++velocity_calls;
         operations.emplace_back("setpoint");
+        if (fail_setpoint) {
+            error = "测试注入的设定值错误";
+            return false;
+        }
         return true;
     }
-    bool set_attitude(const plane::flight_control::AttitudeSetpoint&, std::string&) override {
+    bool set_attitude(const plane::flight_control::AttitudeSetpoint&, std::string& error) override {
         ++attitude_calls;
         operations.emplace_back("setpoint");
+        if (fail_setpoint) {
+            error = "测试注入的设定值错误";
+            return false;
+        }
         return true;
     }
     bool get_cached_flight_control_params(plane::flight_control::FlightControlParams&, std::string&) const override {
         return false;
     }
     std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_guidance_status() const override {
+        if (record_terminal_status) operations.emplace_back("terminal_status");
         return terminal_status;
     }
     bool start_terminal_guidance(std::uint64_t expected_link_generation, std::string&) override {
@@ -117,6 +129,23 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     void clear_offboard() override {}
     std::string link_state() const override { return "connected"; }
     plane::flight_control::FlightStatus flight_status() const override { return {}; }
+};
+
+class FakeCamera final : public plane::camera::CameraControlApi {
+   public:
+    explicit FakeCamera(std::vector<std::string>& operations) : operations_(operations) {}
+
+    void submit_command(const plane::model::PodCommand&, std::chrono::steady_clock::time_point) override {}
+    std::optional<plane::model::PodState> pod_state() const override { return std::nullopt; }
+    void set_task_auto_lock_enabled(bool enabled) override {
+        operations_.emplace_back(enabled ? "auto_lock_on" : "auto_lock_off");
+        if (enabled) ++enable_calls;
+    }
+
+    int enable_calls = 0;
+
+   private:
+    std::vector<std::string>& operations_;
 };
 
 class FakeStateStore final : public plane::state::StateStoreApi {
@@ -291,10 +320,11 @@ int main() {
         plane::core::EventBus events;
         plane::core::AppConfig config;
         config.bt_update_rate_hz = 20;
+        config.pod_model = "aisheng_asd2";
         config.midcourse_target_history_size = 20;
         config.midcourse_target_timeout_ms = 5000;
         config.midcourse_algorithm.update_dt_s = config.bt_tick_period_s();
-        config.midcourse_algorithm.seeker_type = plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
+        config.midcourse_algorithm.seeker_type = plane::algorithm::MidcourseSeekerType::Strapdown;
         config.midcourse_algorithm.enable_internal_terminal_confirmation = false;
         config.midcourse_algorithm.max_horizontal_speed_m_s = 30.126;
         config.midcourse_algorithm.max_climb_speed_m_s = 5.004;
@@ -332,7 +362,8 @@ int main() {
         state.value.yaw_deg = 42.0F;
         plane::target::TargetStore store(events, config);
         require(store.start(), "日志测试目标缓存启动失败");
-        plane::task::MidcourseController controller(events, config, flight, state, store);
+        FakeCamera camera(flight.operations);
+        plane::task::MidcourseController controller(events, config, flight, state, store, camera);
         controller.start();
         int next_target_index = 0;
         auto publish_session_history = [&]() {
@@ -421,6 +452,7 @@ int main() {
         // 上次记录后仅经过 1 毫秒，update 失败仍须立即成对记录原始错误。
         algorithm_calls.fail_update = true;
         test_now_ms = 1'001'002;
+        const int auto_lock_before_failed_update = camera.enable_calls;
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure,
                 "注入的 update 失败未终止当前 tick");
         require_update_pairs(*sink, {1'000'000, 1'001'000, 1'001'001, 1'001'002});
@@ -429,6 +461,8 @@ int main() {
         require(error == "中制导 update 失败: 测试注入的算法原始错误", "update 失败未保留原始错误");
         require(algorithm_calls.update == 15 && flight.velocity_calls == 13 && flight.attitude_calls == 1,
                 "失败的 update 仍下发了控制指令");
+        require(camera.enable_calls == auto_lock_before_failed_update,
+                "失败的 update 不得触发导引头自动锁定");
 
         controller.stop();
         algorithm_calls.fail_update = false;
@@ -468,6 +502,7 @@ int main() {
         test_now_ms = 1'003'000;
         const int update_before_slow_update = algorithm_calls.update;
         const int controls_before_slow_update = flight.velocity_calls + flight.attitude_calls;
+        const int auto_lock_before_slow_update = camera.enable_calls;
         require(controller.begin("log-target", store.gcs_target_revision(), error), "算法计算耗时超时场景启动失败");
         publish_session_history();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
@@ -477,6 +512,8 @@ int main() {
         require(algorithm_calls.update == update_before_slow_update + 1 &&
                     flight.velocity_calls + flight.attitude_calls == controls_before_slow_update,
                 "update 耗时跨过阈值后仍下发控制");
+        require(camera.enable_calls == auto_lock_before_slow_update + 1,
+                "有效 handover_ready 输出后应先触发自动锁定，再处理后续目标超时");
         require_update_pairs(*sink,
                              {1'000'000, 1'001'000, 1'001'001, 1'001'002, 1'001'003, 1'003'011});
         controller.stop();
@@ -491,6 +528,7 @@ int main() {
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             false, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
             std::chrono::steady_clock::now()};
+        const int auto_lock_before_handover_session = camera.enable_calls;
         require(controller.begin("log-target", store.gcs_target_revision(), error), "交班条件测试会话启动失败");
         publish_session_history();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
@@ -520,14 +558,26 @@ int main() {
         require(sink->matching("MidcourseAlgorithm::getTelemetry 失败").size() == warn_before + 2,
                 "getTelemetry 跨 1 秒后应再次记录失败告警");
         algorithm_calls.fail_get_telemetry = false;
+        require(camera.enable_calls == auto_lock_before_handover_session,
+                "following=true 但 handover_ready=false 时不得请求自动锁定");
         test_now_ms = 1'006'000;
         algorithm_calls.handover_ready = true;
         const auto handover_ready_logs_before = sink->matching("中制导已具备交接").size();
+        const auto operations_before_auto_lock = flight.operations.size();
+        const int auto_lock_before_handover_ready = camera.enable_calls;
         flight.terminal_status.reset();
+        flight.record_terminal_status = true;
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "没有飞控末制导状态时不得交班");
+        flight.record_terminal_status = false;
         require(sink->matching("中制导已具备交接").size() == handover_ready_logs_before + 1,
                 "handover_ready=true 的 update 输出后未单独记录交接提示");
+        require(camera.enable_calls == auto_lock_before_handover_ready + 1 &&
+                    flight.operations.size() == operations_before_auto_lock + 3 &&
+                    flight.operations[operations_before_auto_lock] == "auto_lock_on" &&
+                    flight.operations[operations_before_auto_lock + 1] == "setpoint" &&
+                    flight.operations[operations_before_auto_lock + 2] == "terminal_status",
+                "首次 handover_ready=true 的顺序必须为自动锁定请求、中制导设定值、PX4 状态检查");
 
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             true, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
@@ -568,22 +618,36 @@ int main() {
                 "交班条件再次满足时中制导应持续运行");
         require(sink->matching("terminal_guidance.enter_on_handover=false").size() == disabled_logs_before + 2,
                 "交班条件退出后再次满足时应重新记录禁止交班提示");
+        require(camera.enable_calls == auto_lock_before_handover_ready + 1,
+                "同一中制导会话持续或重新进入 handover_ready 不得重复创建自动锁定请求");
         require(sink->matching("中制导已具备交接").size() == handover_ready_logs_before + 2,
                 "handover_ready 持续为 true 时应随下一次 update 输出再次记录交接提示");
 
+        algorithm_calls.handover_ready = false;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "handover_ready 退出时中制导应持续运行");
+        algorithm_calls.handover_ready = true;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "handover_ready 再次进入时中制导应持续运行");
+        require(camera.enable_calls == auto_lock_before_handover_ready + 1,
+                "同一中制导会话 handover_ready=true→false→true 不得重复创建自动锁定请求");
+
         config.terminal_guidance_enter_on_handover = true;
         const auto operations_before_handover = flight.operations.size();
+        flight.record_terminal_status = true;
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Handover,
                 "有效 ready+NotStarted 状态未触发交班: " + error);
+        flight.record_terminal_status = false;
         require(!controller.latest_state().has_value(), "交班后应立即清空 MidcourseState 快照");
         require(flight.release_calls == 1 && flight.start_terminal_calls == 1 &&
                     flight.last_start_link_generation == 1,
                 "交班未释放中制导设定值发布权或未下发 Start");
-        require(flight.operations.size() == operations_before_handover + 3 &&
+        require(flight.operations.size() == operations_before_handover + 4 &&
                     flight.operations[operations_before_handover] == "setpoint" &&
-                    flight.operations[operations_before_handover + 1] == "release" &&
-                    flight.operations[operations_before_handover + 2] == "start",
-                "交班顺序必须为最后设定值、release、Start");
+                    flight.operations[operations_before_handover + 1] == "terminal_status" &&
+                    flight.operations[operations_before_handover + 2] == "release" &&
+                    flight.operations[operations_before_handover + 3] == "start",
+                "交班顺序必须为最后设定值、PX4 状态检查、release、Start");
         controller.stop();
 
         // 中制导启动不以前置末制导状态为门槛；状态缺失或未复位时各告警一次并继续下发控制。
@@ -618,6 +682,25 @@ int main() {
                     startup_warnings.back().text.find("状态在有效期内=true") != std::string::npos &&
                     startup_warnings.back().text.find("state=Striking") != std::string::npos,
                 "末制导未复位时未输出预期 warn 日志");
+        controller.stop();
+
+        // 自动锁定请求先于本拍设定值；即使设定值发送失败，也由任务失败清理路径关闭自动锁定。
+        algorithm_calls.handover_ready = true;
+        flight.fail_setpoint = true;
+        test_now_ms = 1'010'000;
+        require(controller.begin("log-target", store.gcs_target_revision(), error), "设定值失败场景会话启动失败");
+        publish_session_history();
+        const auto operations_before_failed_setpoint = flight.operations.size();
+        const int auto_lock_before_failed_setpoint = camera.enable_calls;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
+                    error == "中制导飞控指令执行失败: 测试注入的设定值错误",
+                "设定值失败场景未返回预期错误: " + error);
+        require(camera.enable_calls == auto_lock_before_failed_setpoint + 1 &&
+                    flight.operations.size() == operations_before_failed_setpoint + 2 &&
+                    flight.operations[operations_before_failed_setpoint] == "auto_lock_on" &&
+                    flight.operations[operations_before_failed_setpoint + 1] == "setpoint",
+                "设定值失败场景应先请求自动锁定，再尝试本拍中制导设定值");
+        flight.fail_setpoint = false;
         controller.stop();
         require_handover_ready_prompts(*sink);
     } catch (const std::exception& exception) {

@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 
+#include "camera/camera_control_api.h"
 #include "core/config.h"
 #include "core/event_bus.h"
 #include "flight_control/flight_control_api.h"
@@ -21,7 +22,8 @@ class MidcourseController {
 
     MidcourseController(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
                         plane::flight_control::FlightControlApi& flight_control,
-                        plane::state::StateStoreApi& state_store, plane::target::TargetStoreApi& target_store);
+                        plane::state::StateStoreApi& state_store, plane::target::TargetStoreApi& target_store,
+                        plane::camera::CameraControlApi& camera_control);
     ~MidcourseController();
 
     void start();
