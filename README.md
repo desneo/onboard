@@ -26,7 +26,9 @@
 进入 Midcourse 时数据已收齐且最新帧未超时，就立即初始化并启动 Offboard；
 启动前不以飞控末制导状态作为门槛，状态缺失、过期或不是 `NotStarted` 时记录 `[warn]` 后继续中制导；
 首帧和任意后续有效帧之间超过阈值时停止 Offboard 并上报 `Failed`。中制导有效输出首次出现
-`handover_ready=true` 时立即请求导引头自动锁定，随后下发本 tick 最后一帧中制导设定值，再检查飞控末制导状态；
+`handover_ready=true` 前，平台式导引头在每个有效 tick 根据实际吊舱反馈执行角度跟踪；首次出现
+`handover_ready=true` 时停止算法角度控制、立即请求导引头自动锁定，随后下发本 tick 最后一帧中制导设定值，
+再检查飞控末制导状态；
 只有状态属于当前连接、仍在有效期内并为 `ready=true/state=NotStarted` 时才构成完整交班条件。
 随包 `terminal_guidance.enter_on_handover=false`，机载记录提示并继续中制导；设为 `true` 时，机载停止中制导
 设定值重发、下发 `Start`，随后由 `TerminalGuidance` 节点跟踪打击状态。
@@ -68,8 +70,9 @@
 - 中制导控制器使用 common 公共类型直接调用 `libmidcourse_alg.so` 中的聚合门面 `MidcourseAlgorithm`。
 - 机载按部署预置的 `pod_model` 设置中制导算法内部导引头类型：`jielian_a2416a` 使用
   `Strapdown`，`aisheng_asd2` 和 `zhongke_d80` 使用 `TwoAxisGimbal`；该类型不接受 INI 配置。
-  两轴策略使用配置的安装角、机械限位和角速度能力参与交班候选规划；
-  算法不消费吊舱状态或生成云台角度指令；任务编排在有效输出首次出现 `handover_ready=true` 时请求导引头自动锁定，
+  两轴策略使用配置的安装角、机械限位和角速度能力参与交班候选规划；在每个有效中制导 tick 的 `update` 后，
+  机载将实际吊舱角度和角速度由度制转换为弧度制，并调用 `updateGimbal()` 生成角度指令；
+  任务编排在有效输出首次出现 `handover_ready=true` 时停止该角度控制并请求导引头自动锁定，
   该触发不依赖 `following`，
   并与飞控末制导准备状态共同完成交班。
 - 中制导规划限值默认来自 `[midcourse_algorithm]`；设置 `use_px4_limits = true` 后，会话使用飞控在连接阶段读取的四项 PX4 缓存值。
@@ -227,7 +230,8 @@ tail -f logs/plane.log
 中制导算法的 `MidcourseAlgorithm::init/updateTarget` 每次调用均以 `[info]` 输出完整入参、
 返回值和原始 `error`，包括初始化全部历史量测和原始目标量测。
 `MidcourseAlgorithm::update` 的完整输入输出按 1 Hz 成对记录，会话首次调用和调用失败时立即记录，
-输入包含实际航向的本机状态，规划-only 模式下 `quat_body_to_ned=nullopt`；算法调用及控制下发仍按每个 BT tick 执行。
+输入包含实际航向的本机状态；平台式导引头还包含由本机实际滚转、俯仰和偏航生成的 body→NED 四元数，
+捷联式的 `quat_body_to_ned=nullopt`。算法调用及控制下发仍按每个 BT tick 执行。
 `update` 还记录有效的速度加速度指令或姿态四元数与推力，以及 `eta_seconds`、`following` 和
 `terminal_confirmed`、`handover_ready`；`yaw_rad` 为空时显示 `nullopt`，调用失败时显示无有效输出。
 本项目中制导适配层日志摘要中的速度、加速度、角度、角速度和 `eta_seconds` 固定显示 2 位小数，四元数固定显示
@@ -235,8 +239,13 @@ tail -f logs/plane.log
 位置和算法字段保持公共接口原名，协议 JSON、原始数据和业务计算不进行显示舍入。
 成功向 `sendToStation` 发布的 `PodState` 以 `[debug]` 记录完整 `payload`，包含 `fields`
 的实际键值；日志频率与 `camera.pod_state_report_hz` 一致，默认 `info` 级别不输出。
-机载控制闭环不调用云台 `updateGimbal()` 或 `notifyHandoverConfirmed()`；有效算法输出首次出现
-`handover_ready=true` 时，任务编排先请求自动锁定，再下发本 tick 中制导设定值并读取飞控末制导状态。
+平台式中制导在每个有效 `update` 后调用 `updateGimbal()`：吊舱实际偏航／俯仰角及角速度由
+deg／deg/s 转换为 rad／rad/s 输入算法，`AngleTrack` 的 `az_rad/el_rad` 直接转换为右偏航为正、上俯仰为正的
+`yaw_deg/pitch_deg` 下发，`Hold` 不产生新机械指令。调用失败或输出非法时仅限频记录 `[warn]` 并继续飞行中制导。
+人工 `SetRate`、单轴归零或 `SetAngles` 会接管本次会话的角度控制；新会话恢复算法控制，后续交班自动锁定仍可接管。
+`updateGimbal` 的完整输入输出按 1 Hz 成对记录，会话首次调用、模式变化和失败时立即记录；重复失败告警限频。
+机载不调用 `notifyHandoverConfirmed()`；有效算法输出首次出现 `handover_ready=true` 时不再调用 `updateGimbal()`，
+任务编排先请求自动锁定，再下发本 tick 中制导设定值并读取飞控末制导状态。
 自动锁定确认失败只限频告警，不直接切换飞控模式或使任务失败；只有同时取得当前连接内有效的飞控末制导准备状态时才构成完整交班条件。
 `terminal_guidance.enter_on_handover=false` 时，条件每次由不满足变为满足均记录一次提示，中制导继续逐 tick
 调用算法和下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；设为 `true` 时才执行交班。
@@ -428,7 +437,9 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 D75 静态能力配置为 `mount_yaw_rad=0`、`mount_pitch_rad=1.5707963267948966`，
 方位限位 `[-1.0471975511965976, 1.0471975511965976] rad`，俯仰限位
 `[-1.3962634015954636, 0.5235987755982988] rad`，两轴最大角速度均为
-`1.0471975511965976 rad/s`，`state_timeout_s=0.1`。这些值只用于候选规划，不表示机载已接入云台闭环控制。
+`1.0471975511965976 rad/s`，`state_timeout_s=0.1`。`TwoAxisGimbal` 使用这些参数约束交班候选和角度跟踪，
+并以 `state_timeout_s` 判定实际吊舱反馈是否仍可用于控制；
+`Strapdown` 不调用 `updateGimbal()`。
 `MidcourseSeekerType` 是算法内部参数，机载在中制导初始化前按 `pod_model` 强制设置；未知或未配置的
 `pod_model` 不得启动中制导。
 
@@ -527,7 +538,9 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 SITL 和用户雷达链路，只接收用户实际下发的任务及目标更新，
 不自动发送 Task、Command 或 Task Stop。出现“环境已就绪，可以开始下发反无任务。”后，
 用户保持当前目标雷达更新并下发任务；按实际 `taskId` 和目标航迹检查 Offboard 持续控制与 1 Hz 日志。
-首次出现 `handover_ready=true` 后，机载请求导引头自动锁定并持续重试至状态确认；本 tick 中制导设定值仍先于
+平台式预置还须核对交班前持续出现的 `updateGimbal AngleTrack`、实际吊舱角度变化和对应 `SetAngles` 控制帧。
+首次出现 `handover_ready=true` 后，机载停止 `updateGimbal`，请求导引头自动锁定并持续重试至状态确认；
+本 tick 中制导设定值仍先于
 末制导 `Start` 下发，飞控上报的 `ready=true/state=NotStarted` 与 `handover_ready` 共同构成完整交班条件。
 随包 `terminal_guidance.enter_on_handover=false` 时，工具核对交班被配置阻止的提示和持续中制导；需要验证末制导接管时，
 须将该项设为 `true` 并重启，再采集交班、`Start`、`Striking` 及清理日志。

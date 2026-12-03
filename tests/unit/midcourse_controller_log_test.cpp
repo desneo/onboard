@@ -3,7 +3,9 @@
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,16 +21,24 @@
 namespace {
 
 std::int64_t test_now_ms = 1'000'000;
+constexpr double kTestPi = 3.14159265358979323846;
 
 struct AlgorithmCalls {
     int init = 0;
     int update = 0;
+    int update_gimbal = 0;
     int update_target = 0;
     int get_telemetry = 0;
     bool fail_update = false;
+    bool fail_update_gimbal = false;
+    bool invalid_gimbal_output = false;
     bool fail_get_telemetry = false;
     bool omit_yaw = false;
-    bool handover_ready = true;
+    bool handover_ready = false;
+    plane::algorithm::TwoAxisGimbalControlMode gimbal_mode =
+        plane::algorithm::TwoAxisGimbalControlMode::AngleTrack;
+    std::optional<plane::algorithm::MidcourseVehicleState> last_gimbal_vehicle;
+    std::optional<plane::algorithm::TwoAxisGimbalState> last_gimbal_state;
     std::int64_t init_advance_ms = 0;
     std::int64_t update_advance_ms = 0;
 } algorithm_calls;
@@ -137,12 +147,38 @@ class FakeCamera final : public plane::camera::CameraControlApi {
 
     void submit_command(const plane::model::PodCommand&, std::chrono::steady_clock::time_point) override {}
     std::optional<plane::model::PodState> pod_state() const override { return std::nullopt; }
+    std::optional<plane::camera::PodGimbalState> gimbal_state() const override { return state; }
+    void begin_task_gimbal_control() override {
+        ++begin_calls;
+        task_gimbal_active = true;
+        allow_task_gimbal = true;
+    }
+    bool set_task_gimbal_angles(std::optional<plane::camera::TaskGimbalAngles> value) override {
+        ++gimbal_set_calls;
+        if (!task_gimbal_active || !allow_task_gimbal) return false;
+        last_angles = value;
+        return true;
+    }
+    void end_task_gimbal_control() override {
+        if (task_gimbal_active) ++end_calls;
+        task_gimbal_active = false;
+        last_angles.reset();
+    }
     void set_task_auto_lock_enabled(bool enabled) override {
+        if (enabled) require(!task_gimbal_active, "自动锁定前未结束算法云台控制");
         operations_.emplace_back(enabled ? "auto_lock_on" : "auto_lock_off");
         if (enabled) ++enable_calls;
     }
 
     int enable_calls = 0;
+    int begin_calls = 0;
+    int end_calls = 0;
+    int gimbal_set_calls = 0;
+    bool task_gimbal_active = false;
+    bool allow_task_gimbal = true;
+    std::optional<plane::camera::TaskGimbalAngles> last_angles;
+    std::optional<plane::camera::PodGimbalState> state =
+        plane::camera::PodGimbalState{15.0, -10.0, 2.0, -4.0, 123456};
 
    private:
     std::vector<std::string>& operations_;
@@ -280,6 +316,22 @@ bool MidcourseAlgorithm::update(const MidcourseVehicleState&, MidCourseOutput& o
     return true;
 }
 
+bool MidcourseAlgorithm::updateGimbal(const MidcourseVehicleState& vehicle, const TwoAxisGimbalState& state,
+                                      TwoAxisGimbalCommand& output, std::string& error) {
+    ++algorithm_calls.update_gimbal;
+    algorithm_calls.last_gimbal_vehicle = vehicle;
+    algorithm_calls.last_gimbal_state = state;
+    if (algorithm_calls.fail_update_gimbal) {
+        error = "测试注入的 updateGimbal 错误";
+        return false;
+    }
+    output.mode = algorithm_calls.gimbal_mode;
+    output.az_rad = algorithm_calls.invalid_gimbal_output ? std::numeric_limits<double>::quiet_NaN() : kTestPi / 6.0;
+    output.el_rad = -kTestPi / 4.0;
+    error.clear();
+    return true;
+}
+
 bool MidcourseAlgorithm::getTelemetry(MidcourseTelemetry& output, std::string& error) {
     ++algorithm_calls.get_telemetry;
     if (algorithm_calls.fail_get_telemetry) {
@@ -359,6 +411,8 @@ int main() {
         state.value.vn_m_s = 7.124F;
         state.value.ve_m_s = -0.001F;
         state.value.vd_m_s = 9.996F;
+        state.value.roll_deg = 10.0F;
+        state.value.pitch_deg = -20.0F;
         state.value.yaw_deg = 42.0F;
         plane::target::TargetStore store(events, config);
         require(store.start(), "日志测试目标缓存启动失败");
@@ -398,8 +452,26 @@ int main() {
         require_update_pairs(*sink, {1'000'000});
         tick(1000);
         require_update_pairs(*sink, {1'000'000, 1'001'000});
-        require(algorithm_calls.update == 13 && flight.velocity_calls == 13,
-                "1000 毫秒日志边界影响了逐 tick 算法或控制调用");
+        require(algorithm_calls.update == 13 && algorithm_calls.update_gimbal == 13 &&
+                    flight.velocity_calls == 13 && camera.gimbal_set_calls == 13,
+                "1000 毫秒日志边界影响了逐 tick 飞行或云台算法调用");
+        require(algorithm_calls.last_gimbal_state && algorithm_calls.last_gimbal_state->valid &&
+                    std::abs(algorithm_calls.last_gimbal_state->az_rad - 15.0 * kTestPi / 180.0) < 1e-12 &&
+                    std::abs(algorithm_calls.last_gimbal_state->el_rad + 10.0 * kTestPi / 180.0) < 1e-12 &&
+                    std::abs(algorithm_calls.last_gimbal_state->az_rate_rad_s - 2.0 * kTestPi / 180.0) < 1e-12 &&
+                    std::abs(algorithm_calls.last_gimbal_state->el_rate_rad_s + 4.0 * kTestPi / 180.0) < 1e-12 &&
+                    algorithm_calls.last_gimbal_state->timestamp_ms == 123456,
+                "吊舱反馈未按 yaw/pitch 度制直接转换为算法 az/el 弧度制");
+        require(algorithm_calls.last_gimbal_vehicle && algorithm_calls.last_gimbal_vehicle->quat_body_to_ned,
+                "两轴云台控制未传入 body->NED 四元数");
+        double actual_quaternion_norm = 0.0;
+        for (const double value : *algorithm_calls.last_gimbal_vehicle->quat_body_to_ned) {
+            actual_quaternion_norm += value * value;
+        }
+        require(std::abs(actual_quaternion_norm - 1.0) < 1e-12, "body->NED 四元数未归一化");
+        require(camera.last_angles && std::abs(camera.last_angles->yaw_deg - 30.0) < 1e-12 &&
+                    std::abs(camera.last_angles->pitch_deg + 45.0) < 1e-12,
+                "算法 az/el 弧度输出未直接转换为吊舱 yaw/pitch 角度");
         require(algorithm_calls.update_target == 2 && sink->matching("::updateTarget 输入:").size() == 2 &&
                     sink->matching("::updateTarget 输出:").size() == 2,
                 "updateTarget 日志不应跟随 update 降频");
@@ -407,12 +479,17 @@ int main() {
         require_fields(velocity_output, {"mode=VelocityAcceleration", "VelocityAccelerationCommand{", "vn_m_s=0.01",
                                         "ve_m_s=0.28", "vd_m_s=0.01", "an_m_s2=0.01", "ae_m_s2=0.49", "ad_m_s2=0.00",
                                         "yaw_rad=1.54", "eta_seconds=41.45", "following=true",
-                                        "terminal_confirmed=false", "handover_ready=true", "返回值=true", "error="});
+                                        "terminal_confirmed=false", "handover_ready=false", "返回值=true", "error="});
         require(velocity_output.find("-0.00") == std::string::npos, "两位小数日志不应保留负零");
         require_fields(sink->matching("::update 输入:").front().text,
                        {"geoPos={latitude=-30.123457 longitude=120.000000 height=20.0 altitude=300.0}", "startPos={latitude=",
                         "vn_m_s=7.12", "ve_m_s=0.00", "vd_m_s=10.00", "yaw_rad=0.73",
-                        "quat_body_to_ned=nullopt"});
+                        "quat_body_to_ned=["});
+        const auto gimbal_outputs = sink->matching("MidcourseAlgorithm::updateGimbal 输出:");
+        require(gimbal_outputs.size() == 2, "updateGimbal 成功日志未按首次及 1 Hz 输出");
+        require_fields(gimbal_outputs.front().text,
+                       {"返回值=true", "mode=AngleTrack", "az_rad=0.52", "el_rad=-0.79",
+                        "pod_angles={yaw_deg=30.00 pitch_deg=-45.00}", "error="});
         const auto init_input = sink->matching("::init 输入:").front().text;
         require_fields(init_input,
                        {"history=[", "timestamp_ms=1800000020000", "timestamp_ms=1800000039000", "ned_ref={",
@@ -499,6 +576,7 @@ int main() {
         // update 返回成功但计算期间跨过超时阈值时，仍须拦截本次控制下发。
         algorithm_calls.init_advance_ms = 0;
         algorithm_calls.update_advance_ms = 11;
+        algorithm_calls.handover_ready = true;
         test_now_ms = 1'003'000;
         const int update_before_slow_update = algorithm_calls.update;
         const int controls_before_slow_update = flight.velocity_calls + flight.attitude_calls;
@@ -558,6 +636,64 @@ int main() {
         require(sink->matching("MidcourseAlgorithm::getTelemetry 失败").size() == warn_before + 2,
                 "getTelemetry 跨 1 秒后应再次记录失败告警");
         algorithm_calls.fail_get_telemetry = false;
+
+        // Hold 只清理待发任务角度，updateGimbal 失败只告警且不影响飞行控制。
+        algorithm_calls.gimbal_mode = plane::algorithm::TwoAxisGimbalControlMode::Hold;
+        const int gimbal_before_hold = algorithm_calls.update_gimbal;
+        const int flight_before_hold = flight.velocity_calls + flight.attitude_calls;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_hold + 1 && !camera.last_angles &&
+                    flight.velocity_calls + flight.attitude_calls == flight_before_hold + 1,
+                "Hold 未清除任务角度或影响了飞行中制导");
+
+        algorithm_calls.gimbal_mode = plane::algorithm::TwoAxisGimbalControlMode::AngleTrack;
+        algorithm_calls.fail_update_gimbal = true;
+        const auto gimbal_warn_before = sink->matching("MidcourseAlgorithm::updateGimbal 输出:").size();
+        const int flight_before_gimbal_failure = flight.velocity_calls + flight.attitude_calls;
+        test_now_ms += 1;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    flight.velocity_calls + flight.attitude_calls == flight_before_gimbal_failure + 1,
+                "updateGimbal 失败不应终止飞行中制导");
+        auto gimbal_warnings = sink->matching("MidcourseAlgorithm::updateGimbal 输出:");
+        require(gimbal_warnings.size() == gimbal_warn_before + 1 &&
+                    gimbal_warnings.back().level == spdlog::level::warn &&
+                    gimbal_warnings.back().text.find("返回值=false") != std::string::npos &&
+                    gimbal_warnings.back().text.find("output=<无有效输出>") != std::string::npos &&
+                    gimbal_warnings.back().text.find("测试注入的 updateGimbal 错误") != std::string::npos,
+                "updateGimbal 失败未输出预期 warn 日志");
+        test_now_ms += 500;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "连续 updateGimbal 失败不应终止飞行中制导");
+        require(sink->matching("MidcourseAlgorithm::updateGimbal 输出:").size() == gimbal_warn_before + 1,
+                "updateGimbal 连续失败告警未按 1 Hz 限频");
+        test_now_ms += 500;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "跨秒 updateGimbal 失败不应终止飞行中制导");
+        require(sink->matching("MidcourseAlgorithm::updateGimbal 输出:").size() == gimbal_warn_before + 2,
+                "updateGimbal 跨 1 秒后未再次记录失败告警");
+        algorithm_calls.fail_update_gimbal = false;
+        algorithm_calls.invalid_gimbal_output = true;
+        test_now_ms += 1000;
+        const auto invalid_output_warn_before = sink->matching("AngleTrack 角度必须为有限数").size();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    !camera.last_angles,
+                "非法云台角度输出不应终止飞行或继续下发角度");
+        require(sink->matching("AngleTrack 角度必须为有限数").size() == invalid_output_warn_before + 1,
+                "非法云台角度输出未记录告警");
+        algorithm_calls.invalid_gimbal_output = false;
+
+        // 人工机械接管后，本次会话停止后续 updateGimbal；交班自动锁定仍可接管。
+        camera.allow_task_gimbal = false;
+        const int gimbal_before_manual_takeover = algorithm_calls.update_gimbal;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_manual_takeover + 1 &&
+                    !camera.task_gimbal_active,
+                "人工接管未停止任务云台控制");
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_manual_takeover + 1,
+                "人工接管后仍调用 updateGimbal");
+        require(!sink->matching("人工吊舱机械指令已接管").empty(), "人工接管未记录中文提示");
+
         require(camera.enable_calls == auto_lock_before_handover_session,
                 "following=true 但 handover_ready=false 时不得请求自动锁定");
         test_now_ms = 1'006'000;
@@ -701,6 +837,20 @@ int main() {
                     flight.operations[operations_before_failed_setpoint + 1] == "setpoint",
                 "设定值失败场景应先请求自动锁定，再尝试本拍中制导设定值");
         flight.fail_setpoint = false;
+        controller.stop();
+
+        // 捷联式只执行飞行中制导，不进入两轴云台接口。
+        config.pod_model = "jielian_a2416a";
+        algorithm_calls.handover_ready = false;
+        test_now_ms = 1'011'000;
+        const int gimbal_before_strapdown = algorithm_calls.update_gimbal;
+        const int gimbal_begin_before_strapdown = camera.begin_calls;
+        require(controller.begin("log-target", store.gcs_target_revision(), error), "捷联式会话启动失败");
+        publish_session_history();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_strapdown &&
+                    camera.begin_calls == gimbal_begin_before_strapdown,
+                "Strapdown 会话不得调用 updateGimbal 或启动任务云台控制");
         controller.stop();
         require_handover_ready_prompts(*sink);
     } catch (const std::exception& exception) {

@@ -26,6 +26,8 @@ namespace {
 constexpr std::int64_t kProgressLogIntervalMs = 5000;
 constexpr std::int64_t kUpdateLogIntervalMs = 1000;
 constexpr double kPi = 3.14159265358979323846;
+constexpr double kDegToRad = kPi / 180.0;
+constexpr double kRadToDeg = 180.0 / kPi;
 
 std::string geo_text(const plane::model::GeoPoint& value) {
     return fmt::format("{{latitude={:.6f} longitude={:.6f} height={:.1f} altitude={:.1f}}}", value.latitude,
@@ -84,6 +86,37 @@ std::string quaternion_text(const std::optional<std::array<double, 4>>& value) {
                        plane::core::normalize_log_zero((*value)[3], 4));
 }
 
+std::optional<std::array<double, 4>> body_to_ned_quaternion(const plane::model::VehicleState& state) {
+    const double roll = static_cast<double>(state.roll_deg) * kDegToRad;
+    const double pitch = static_cast<double>(state.pitch_deg) * kDegToRad;
+    const double yaw = static_cast<double>(state.yaw_deg) * kDegToRad;
+    if (!std::isfinite(roll) || !std::isfinite(pitch) || !std::isfinite(yaw)) {
+        return std::nullopt;
+    }
+    const double cr = std::cos(roll * 0.5);
+    const double sr = std::sin(roll * 0.5);
+    const double cp = std::cos(pitch * 0.5);
+    const double sp = std::sin(pitch * 0.5);
+    const double cy = std::cos(yaw * 0.5);
+    const double sy = std::sin(yaw * 0.5);
+    return std::array<double, 4>{cr * cp * cy + sr * sp * sy, sr * cp * cy - cr * sp * sy,
+                                 cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy};
+}
+
+std::string gimbal_state_text(const plane::algorithm::TwoAxisGimbalState& state) {
+    return fmt::format(
+        "{{az_rad={:.2f} el_rad={:.2f} az_rate_rad_s={:.2f} el_rate_rad_s={:.2f} timestamp_ms={} valid={}}}",
+        plane::core::normalize_log_zero(state.az_rad, 2), plane::core::normalize_log_zero(state.el_rad, 2),
+        plane::core::normalize_log_zero(state.az_rate_rad_s, 2),
+        plane::core::normalize_log_zero(state.el_rate_rad_s, 2), state.timestamp_ms, state.valid);
+}
+
+std::string gimbal_output_text(const plane::algorithm::TwoAxisGimbalCommand& output) {
+    return fmt::format("{{mode={} az_rad={:.2f} el_rad={:.2f}}}", magic_enum::enum_name(output.mode),
+                       plane::core::normalize_log_zero(output.az_rad, 2),
+                       plane::core::normalize_log_zero(output.el_rad, 2));
+}
+
 std::string output_text(const plane::algorithm::MidCourseOutput& output) {
     return fmt::format(
         "{{cmd={{mode={} value={}}} eta_seconds={:.2f} following={} terminal_confirmed={} handover_ready={}}}",
@@ -132,6 +165,9 @@ struct MidcourseController::Impl {
     struct AlgorithmSession {
         plane::algorithm::MidcourseAlgorithm algorithm;
         std::optional<std::int64_t> last_update_log_ms;
+        std::optional<std::int64_t> last_gimbal_log_ms;
+        std::optional<std::int64_t> last_gimbal_warn_ms;
+        std::optional<plane::algorithm::TwoAxisGimbalControlMode> last_gimbal_mode;
         std::optional<std::int64_t> last_handover_wait_log_ms;
         std::optional<std::int64_t> last_telemetry_warn_ms;
         bool handover_disabled_logged = false;
@@ -364,9 +400,122 @@ struct MidcourseController::Impl {
         }
         last_measurement_timestamp_ms = init_history.back().timestamp_ms;
         initialized = true;
+        if (algorithm_config.seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal) {
+            camera_control.begin_task_gimbal_control();
+            task_gimbal_control_started = true;
+        }
         SPDLOG_INFO("中制导初始化完成: trackId={} history_size={} update_dt_s={:.3f}", locked_track_id,
                     init_history.size(), algorithm_config.update_dt_s);
         return true;
+    }
+
+    void end_task_gimbal_control_locked() {
+        if (!task_gimbal_control_started) {
+            return;
+        }
+        camera_control.end_task_gimbal_control();
+        task_gimbal_control_started = false;
+    }
+
+    void set_task_gimbal_angles_locked(std::optional<plane::camera::TaskGimbalAngles> angles) {
+        if (!task_gimbal_control_started || task_gimbal_manual_override) {
+            return;
+        }
+        if (camera_control.set_task_gimbal_angles(std::move(angles))) {
+            return;
+        }
+        task_gimbal_manual_override = true;
+        end_task_gimbal_control_locked();
+        SPDLOG_INFO("人工吊舱机械指令已接管，本次中制导停止算法云台控制");
+    }
+
+    void update_gimbal_locked(const plane::algorithm::MidcourseVehicleState& vehicle, std::int64_t now) {
+        if (!effective_config ||
+            effective_config->seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
+            !task_gimbal_control_started || task_gimbal_manual_override || task_auto_lock_requested) {
+            return;
+        }
+        plane::algorithm::TwoAxisGimbalState state;
+        if (const auto raw = camera_control.gimbal_state()) {
+            state.az_rad = raw->yaw_deg * kDegToRad;
+            state.el_rad = raw->pitch_deg * kDegToRad;
+            state.az_rate_rad_s = raw->yaw_rate_deg_s * kDegToRad;
+            state.el_rate_rad_s = raw->pitch_rate_deg_s * kDegToRad;
+            state.timestamp_ms = raw->timestamp_ms;
+            state.valid = true;
+        }
+
+        plane::algorithm::TwoAxisGimbalCommand output;
+        std::string gimbal_error;
+        const bool updated = session->algorithm.updateGimbal(vehicle, state, output, gimbal_error);
+        const bool known_mode = output.mode == plane::algorithm::TwoAxisGimbalControlMode::Hold ||
+                                output.mode == plane::algorithm::TwoAxisGimbalControlMode::AngleTrack;
+        const bool valid_angles = output.mode != plane::algorithm::TwoAxisGimbalControlMode::AngleTrack ||
+                                  (std::isfinite(output.az_rad) && std::isfinite(output.el_rad));
+        const bool valid_output = updated && known_mode && valid_angles;
+        if (!valid_output && gimbal_error.empty()) {
+            gimbal_error = known_mode ? "AngleTrack 角度必须为有限数" : "未知 TwoAxisGimbalControlMode";
+        }
+
+        const bool mode_changed = valid_output &&
+                                  (!session->last_gimbal_mode || *session->last_gimbal_mode != output.mode);
+        const bool periodic_log = !session->last_gimbal_log_ms ||
+                                  now - *session->last_gimbal_log_ms >= kUpdateLogIntervalMs;
+        if (valid_output && (periodic_log || mode_changed)) {
+            SPDLOG_INFO(
+                "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={{geoPos={} startPos={} "
+                "vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} yaw_rad={:.2f} quat_body_to_ned={}}} "
+                "gimbal_state={}",
+                geo_text(vehicle.geoPos), geo_text(vehicle.startPos),
+                plane::core::normalize_log_zero(vehicle.vn_m_s, 2),
+                plane::core::normalize_log_zero(vehicle.ve_m_s, 2),
+                plane::core::normalize_log_zero(vehicle.vd_m_s, 2),
+                plane::core::normalize_log_zero(vehicle.yaw_rad.value_or(0.0), 2),
+                quaternion_text(vehicle.quat_body_to_ned), gimbal_state_text(state));
+            if (output.mode == plane::algorithm::TwoAxisGimbalControlMode::AngleTrack) {
+                const plane::camera::TaskGimbalAngles angles{output.az_rad * kRadToDeg,
+                                                              output.el_rad * kRadToDeg};
+                SPDLOG_INFO(
+                    "中制导算法 MidcourseAlgorithm::updateGimbal 输出: 返回值=true output={} "
+                    "pod_angles={{yaw_deg={:.2f} pitch_deg={:.2f}}} error={}",
+                    gimbal_output_text(output), plane::core::normalize_log_zero(angles.yaw_deg, 2),
+                    plane::core::normalize_log_zero(angles.pitch_deg, 2), gimbal_error);
+            } else {
+                SPDLOG_INFO(
+                    "中制导算法 MidcourseAlgorithm::updateGimbal 输出: 返回值=true output={} "
+                    "pod_angles=nullopt error={}",
+                    gimbal_output_text(output), gimbal_error);
+            }
+            session->last_gimbal_log_ms = now;
+        } else if (!valid_output &&
+                   (!session->last_gimbal_warn_ms ||
+                    now - *session->last_gimbal_warn_ms >= kUpdateLogIntervalMs)) {
+            SPDLOG_WARN(
+                "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={{geoPos={} startPos={} "
+                "vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} yaw_rad={:.2f} quat_body_to_ned={}}} "
+                "gimbal_state={}",
+                geo_text(vehicle.geoPos), geo_text(vehicle.startPos),
+                plane::core::normalize_log_zero(vehicle.vn_m_s, 2),
+                plane::core::normalize_log_zero(vehicle.ve_m_s, 2),
+                plane::core::normalize_log_zero(vehicle.vd_m_s, 2),
+                plane::core::normalize_log_zero(vehicle.yaw_rad.value_or(0.0), 2),
+                quaternion_text(vehicle.quat_body_to_ned), gimbal_state_text(state));
+            SPDLOG_WARN(
+                "中制导算法 MidcourseAlgorithm::updateGimbal 输出: 返回值={} output=<无有效输出> "
+                "pod_angles=nullopt error={}",
+                updated, gimbal_error);
+            session->last_gimbal_warn_ms = now;
+        }
+
+        if (valid_output) {
+            session->last_gimbal_mode = output.mode;
+        }
+        if (!valid_output || output.mode == plane::algorithm::TwoAxisGimbalControlMode::Hold) {
+            set_task_gimbal_angles_locked(std::nullopt);
+            return;
+        }
+        set_task_gimbal_angles_locked(plane::camera::TaskGimbalAngles{output.az_rad * kRadToDeg,
+                                                                      output.el_rad * kRadToDeg});
     }
 
     void refresh_telemetry_locked(std::int64_t now) {
@@ -394,6 +543,8 @@ struct MidcourseController::Impl {
     bool initialized = false;
     bool target_update_logged = false;
     bool task_auto_lock_requested = false;
+    bool task_gimbal_control_started = false;
+    bool task_gimbal_manual_override = false;
     std::string requested_track_id;
     std::string locked_track_id;
     std::int64_t start_ms = 0;
@@ -442,9 +593,11 @@ bool MidcourseController::begin(const std::string& requested_track_id,
         error = "中制导配置非法";
         return false;
     }
+    impl_->end_task_gimbal_control_locked();
     impl_->initialized = false;
     impl_->target_update_logged = false;
     impl_->task_auto_lock_requested = false;
+    impl_->task_gimbal_manual_override = false;
     impl_->requested_track_id = requested_track_id;
     impl_->locked_track_id.clear();
     impl_->pending_targets.clear();
@@ -514,9 +667,13 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         error = "中制导本机实际航向 yaw_deg 必须为有限数";
         return TickResult::Failure;
     }
+    const bool uses_two_axis_gimbal =
+        impl_->effective_config &&
+        impl_->effective_config->seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
     const plane::algorithm::MidcourseVehicleState vehicle{
         own.geoPos, own.startPos, own.vn_m_s, own.ve_m_s, own.vd_m_s,
-        static_cast<double>(own.yaw_deg) * kPi / 180.0, std::nullopt};
+        static_cast<double>(own.yaw_deg) * kDegToRad,
+        uses_two_axis_gimbal ? body_to_ned_quaternion(own) : std::nullopt};
     if (!impl_->check_target_timeout_locked(error)) {
         impl_->latest_state.reset();
         return TickResult::Failure;
@@ -551,9 +708,12 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         return TickResult::Failure;
     }
     if (first_handover_ready) {
+        impl_->end_task_gimbal_control_locked();
         impl_->camera_control.set_task_auto_lock_enabled(true);
         impl_->task_auto_lock_requested = true;
         SPDLOG_INFO("中制导已请求导引头自动锁定");
+    } else {
+        impl_->update_gimbal_locked(vehicle, now);
     }
     if (!impl_->check_target_timeout_locked(error)) {
         impl_->latest_state.reset();
@@ -632,6 +792,7 @@ void MidcourseController::stop() {
         return;
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->end_task_gimbal_control_locked();
     impl_->initialized = false;
     impl_->target_update_logged = false;
     impl_->requested_track_id.clear();
@@ -640,6 +801,7 @@ void MidcourseController::stop() {
     impl_->last_measurement_timestamp_ms = 0;
     impl_->effective_config.reset();
     impl_->latest_state.reset();
+    impl_->task_gimbal_manual_override = false;
     impl_->session.reset();
 }
 

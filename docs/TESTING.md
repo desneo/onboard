@@ -88,7 +88,7 @@ python3 tools/fleetctl.py test-midcourse --count 1 --sitl-auto-target
 该模式使用场景正式的 `radar_manager.py` 和 `target_manager.py`，启动唯一 `xiaobianfu` 靶机，将雷达航迹
 发往板端 GCS 的 `192.168.1.100:7790`，并启动 PX4 `dyt_tg_sim success`。工具只在本次部署副本中把
 `terminal_guidance.enter_on_handover` 设为 `true`，运行包默认配置仍为 `false`。工具实际下发
-`AntiUav`，核对有效算法类型、初始化、Offboard、自动锁定请求与状态确认、PX4 交班、`Start`、
+`AntiUav`，核对有效算法类型、初始化、Offboard、平台式吊舱角度控制、自动锁定请求与状态确认、PX4 交班、`Start`、
 `Striking`、`Succeeded`、`Stop`、解锁请求与状态确认；任一环节缺失都不得报告通过。
 
 用户通过地面站自行下发反无任务时，使用人工发令模式：
@@ -102,7 +102,8 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 的实际吊舱遥测；自动锁定验收还须确认状态反馈和抓包证据。
 观测 GCS 不接管雷达 UDP 输入，不发布目标，也不发送 Task、Command 或 Task Stop。
 确认“环境已就绪，可以开始下发反无任务。”后，由用户保持目标雷达更新并下发任务，
-按实际 `taskId` 和目标航迹验证初始化、Offboard 持续控制及至少 5 秒稳定的 1 Hz 中制导日志与持续目标更新。
+按实际 `taskId` 和目标航迹验证初始化、Offboard 持续控制、平台式 `updateGimbal` 及至少 5 秒稳定的
+1 Hz 中制导日志与持续目标更新。
 `terminal_guidance.enter_on_handover=false` 时验证完整交班条件满足后仍持续中制导且未发送 `Start`；设为 `true` 时验证
 中末制导交班和打击状态。正常阶段通过后提示用户暂停该目标更新，验证严格超过配置阈值后的失败日志、Offboard 停止、
 会话清理和 `TaskState::Failed`；恢复目标数据后旧任务不得重启。报告及原始证据保存在
@@ -372,7 +373,8 @@ ctest --test-dir build -R '^route_preflight$' --output-on-failure
 
 ## 5. 相机／吊舱控制
 
-运行 `ctest --test-dir build --output-on-failure` 检查吊舱编解码、自动锁定及人工操作优先级、断流停转、
+运行 `ctest --test-dir build --output-on-failure` 检查吊舱编解码、任务角度最新值、人工机械指令接管、
+自动锁定及人工操作优先级、断流停转、
 北向报文、默认上报频率和配置回退。
 
 UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由系统分配临时源端口。缺失或非法地址
@@ -547,9 +549,11 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
    `aisheng_asd2` 和 `zhongke_d80` 映射为 `TwoAxisGimbal`，未知型号不得启动中制导。
    随包保留 D75 静态安装角/限位/角速度参数和 `enable_internal_terminal_confirmation=false`；
    验证初始化日志中的生效类型与部署预置品牌一致。
-   算法不得调用 `updateGimbal()`、消费吊舱姿态状态、下发角度指令或调用 `notifyHandoverConfirmed()`；
-   任务编排只允许在首次 `handover_ready=true` 时声明自动锁定期望，并由 Camera Control 使用现有
-   `AutoLockTarget`／`UnlockTarget` 能力完成重试和清理。
+   `TwoAxisGimbal` 每个成功 `update` 且尚未交班或人工接管的 tick 都须调用 `updateGimbal()`，输入实际
+   body→NED 四元数和吊舱角度／角速度；`Strapdown` 不得调用。验证反馈 yaw/pitch/rates 从 deg／deg/s
+   转为 az/el/rates 的 rad／rad/s，输出 `az_rad/el_rad` 直接转为右偏航、上俯仰为正的 `yaw_deg/pitch_deg`，
+   不交换轴、不反号。`AngleTrack` 只保留最新角度，`Hold` 不发送机械指令；调用或输出错误只产生限频告警，
+   飞行中制导仍继续。机载不得调用 `notifyHandoverConfirmed()`。
 6. 使用 `VelocityAcceleration` 时，SITL 实际进入 Offboard。检查发往 SITL 的 `SET_POSITION_TARGET_LOCAL_NED`，
    三轴速度和加速度均有效，跟踪时至少一帧具有非零加速度，位置字段无效，航向使用弧度。使用 `Attitude` 时，
    校验 body→NED 四元数及推力，横向推力接近零，使用换算后的姿态和推力设定值。
@@ -569,7 +573,8 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
    其中 `status = "Failed"`、`currentBehaviorTree = "AntiUav"`、`currentNode = "Midcourse"`。
 10. 按调用顺序检查 `[info]` 的算法输入输出日志：`MidcourseAlgorithm::init` 的全部 N 帧 `history`、
     `ned_ref`、完整 `MidCourseConfig`、返回值和原始 `error`；`MidcourseAlgorithm::update` 的完整
-    `vehicle`（含实际 `yaw_rad` 和 `quat_body_to_ned=nullopt`）和 `output`；
+    `vehicle`（含实际 `yaw_rad`；平台式为实际 body→NED 四元数，捷联式为 `quat_body_to_ned=nullopt`）和 `output`；
+    `MidcourseAlgorithm::updateGimbal` 的完整 `vehicle`、`gimbal_state`、返回值、`mode`、`az_rad/el_rad` 和原始 `error`；
     `MidcourseAlgorithm::updateTarget` 的 `measurement`、返回值和原始 `error`。
     检查所有地理点的 `latitude`、`longitude`、`height`、`altitude`，
     两种控制指令的全部字段、`yaw_rad=nullopt`、`eta_seconds`、`following`、`terminal_confirmed`、
@@ -587,20 +592,29 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     检查本项目人工编写的日志摘要中的速度、加速度、角度、角速度和 `eta_seconds` 固定显示 2 位小数，四元数固定显示
     4 位小数，`thrust_body` 固定显示 3 位小数；舍入为零的负数显示正零。协议 JSON、原始数据和
     业务计算保持原值及原格式。
-    `init/updateTarget` 每次调用均记录；`update` 输入输出成对按 1 Hz 记录，会话首次调用和调用失败立即记录，
+    `init/updateTarget` 每次调用均记录；`update` 和 `updateGimbal` 输入输出成对按 1 Hz 记录，会话首次调用、
+    云台模式变化和调用失败立即记录，
     可控时间验证首拍立即记录、500 ms 不增加日志、1000 ms 增加一对日志；不足 1000 ms 时发生 `update` 失败也立即记录，
-    stop／begin 后重新首拍记录。算法调用及控制下发仍逐 tick 执行，并通过调用计数核对。
+    stop／begin 后重新首拍记录。算法调用及控制下发仍逐 tick 执行，并通过调用计数核对；
+    `updateGimbal` 返回 false、姿态缺失或输出非法时须清除待发角度并记录 `[warn]`，随后仍下发本 tick 飞控指令。
     每组日志均保留返回值和原始 `error`，失败时不将出参标为有效值，
     高频日志不附加会话号、调用号或更新号；
-    机载不调用 `updateGimbal()` 或 `notifyHandoverConfirmed()`；每次有效 `update` 并下发控制后调用 `getTelemetry()` 刷新 `MidcourseState` 快照，按 `camera.pod_state_report_hz` 上报至 `sendToStation`，并在交班、失败、中止、人工接管或停止后立即清空快照停止上报。
+    首次 `handover_ready=true` 的 update 与后续 tick 均不得再调用 `updateGimbal()`，须先清除待发任务角度并请求
+    `AutoLockTarget`；每次有效 `update` 并下发控制后调用 `getTelemetry()` 刷新 `MidcourseState` 快照，按
+    `camera.pod_state_report_hz` 上报至 `sendToStation`，并在交班、失败、中止、人工接管或停止后立即清空快照停止上报。
     Camera Control 须验证任务自动锁定立即下发、250 ms 重试、按型号确认后停止、确认失效后恢复、
     1 秒后的 1 Hz 告警，以及人工优先操作取消任务期望；这些失败均不得直接使 `AntiUav` 失败。
+    Camera Control 还须验证任务角度不积压旧 tick、`Hold`／失败／会话结束清除待发角度、人工 `SetRate`／
+    单轴归零／`SetAngles` 锁存本会话接管、非机械指令不接管、新会话恢复算法控制，并确认人工接管后
+    `handover_ready=true` 仍能触发任务自动锁定。
     `agent_info` 覆盖 `MidcourseState` JSON 往返编解码（含非有限数清洗与非法输入拒绝）、无吊舱配置下按 `pod_state_report_hz` 上报以及退出中制导后停发；`midcourse_controller` 与 `midcourse_controller_log` 覆盖真实算法与替身场景下的快照映射、`getTelemetry()` 失败不中断控制和退出清空。
     在板端使用已部署的真实 ARM64 算法库运行 `config_simulation_test`、`midcourse_controller_test` 和
     `midcourse_controller_log_test`；这些测试使用模拟飞控，
     不向飞控发送控制指令，不能替代实际飞行任务验收。
 11. 将 `terminal_guidance.enter_on_handover=true` 并重启后，检查交班 tick 的日志、吊舱抓包和 uORB：
-    顺序必须为有效 update 输出 `handover_ready=true`、请求自动锁定、下发本周期最后一帧中制导设定值、
+    交班前须连续观察 `updateGimbal AngleTrack` 与对应 `SetAngles` 控制帧，使用吊舱实测角度确认转动方向和到位值；
+    顺序必须为有效 update 输出 `handover_ready=true`、停止 `updateGimbal` 和任务角度、请求自动锁定、
+    下发本周期最后一帧中制导设定值、
     读取有效 PX4 末制导状态，随后停止 MAVSDK 定时重发并发送首个
     `Start`；PX4 保持 Offboard，机载和末制导不得持续并发发布控制设定值。
 12. `Start` 每 50 ms 重发，200 ms 内进入 `Striking` 后停止重发；`Striking` 保持任务执行中，

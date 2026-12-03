@@ -1789,6 +1789,30 @@ def midcourse_timeout_evidence(text: str, track_id: str, timeout_ms: int) -> dic
     return evidence
 
 
+def midcourse_gimbal_evidence(text: str) -> dict[str, object] | None:
+    """核对平台式中制导云台调用成对出现，并至少产生一次可下发的角度指令。"""
+    pending = False
+    pairs = 0
+    angle_tracks = 0
+    for line in text.splitlines():
+        if "中制导算法 MidcourseAlgorithm::updateGimbal 输入:" in line:
+            if pending:
+                raise FleetError("中制导 updateGimbal 日志出现未配对输入")
+            pending = True
+            continue
+        if "中制导算法 MidcourseAlgorithm::updateGimbal 输出:" not in line:
+            continue
+        if not pending:
+            raise FleetError("中制导 updateGimbal 日志出现未配对输出")
+        pending = False
+        pairs += 1
+        if "返回值=true" in line and "mode=AngleTrack" in line and "pod_angles={" in line:
+            angle_tracks += 1
+    if pairs == 0 or angle_tracks == 0:
+        return None
+    return {"pairs": pairs, "angle_tracks": angle_tracks}
+
+
 def anti_uav_task_log(text: str, task_id: str) -> str:
     """从当前任务创建日志开始截取，避免历史任务造成假阳性。"""
     marker = f"AntiUav 任务已创建: taskId={task_id} "
@@ -1845,6 +1869,13 @@ def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, obj
         indices[name] = index
         cursor = index + len(marker)
 
+    gimbal = midcourse_gimbal_evidence(plane_text[:indices["handover_ready_output"]])
+    if gimbal is None:
+        return None
+    if "中制导算法 MidcourseAlgorithm::updateGimbal" in plane_text[
+            indices["handover_ready_output"]:indices["auto_lock_requested"]]:
+        return None
+
     dispatched_marker = "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true"
     dispatched_index = plane_text.find(dispatched_marker, indices["auto_lock_requested"])
     if dispatched_index < 0 or dispatched_index >= indices["handover_complete"]:
@@ -1875,6 +1906,7 @@ def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, obj
         return None
     return {
         "log_indices": indices,
+        "gimbal": gimbal,
         "pod_state_count": len(payloads),
         "locked_pod_state": payloads[enabled_index],
         "unlocked_pod_state": payloads[disabled_index],
@@ -2419,6 +2451,11 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         if f"seeker_type={seeker_type}" not in text_before_stop:
             raise FleetError(
                 f"本次任务未按 pod_model={pod_model} 使用 seeker_type={seeker_type}")
+        if seeker_type == "TwoAxisGimbal":
+            gimbal = midcourse_gimbal_evidence(text_before_stop)
+            if gimbal is None:
+                raise FleetError("平台式中制导未形成有效的 updateGimbal 角度控制证据")
+            report["gimbal_evidence"] = gimbal
 
         if sitl_auto_target:
             handover: dict[str, object] | None = None

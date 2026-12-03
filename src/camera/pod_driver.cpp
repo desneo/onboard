@@ -386,11 +386,15 @@ class MovingPodDriver : public FramePodDriver {
     }
 
    protected:
-    void set_measurement(PodTelemetry& telemetry, double yaw, double pitch) {
+    void set_measurement(PodTelemetry& telemetry, double yaw, double pitch, double yaw_rate,
+                         double pitch_rate) {
         measured_yaw_ = yaw;
         measured_pitch_ = pitch;
+        telemetry.gimbal = PodGimbalTelemetry{yaw, pitch, yaw_rate, pitch_rate};
         telemetry.fields.emplace("俯仰角（°）", pitch);
         telemetry.fields.emplace("偏航角（°）", yaw);
+        telemetry.fields.emplace("俯仰角速度（°/s）", pitch_rate);
+        telemetry.fields.emplace("偏航角速度（°/s）", yaw_rate);
     }
 
    private:
@@ -417,10 +421,9 @@ class AishengAsd2Driver final : public MovingPodDriver {
             return std::nullopt;
         }
         auto telemetry = aisheng_frame::decode_shared(frame);
-        set_measurement(telemetry, read_i16(frame, 7) / 100.0, read_i16(frame, 5) / 100.0);
+        set_measurement(telemetry, read_i16(frame, 7) / 100.0, read_i16(frame, 5) / 100.0,
+                        read_i16(frame, 15) / 100.0, read_i16(frame, 13) / 100.0);
         auto& fields = telemetry.fields;
-        fields.emplace("俯仰角速度（°/s）", read_i16(frame, 13) / 100.0);
-        fields.emplace("偏航角速度（°/s）", read_i16(frame, 15) / 100.0);
         fields.emplace("活动镜头", std::string((frame[76] & 0x10) != 0 ? "长焦" : "广角"));
         const unsigned servo = (frame[26] >> 5) & 0x07;
         servo_state_ = ServoState::Unknown;
@@ -705,7 +708,8 @@ class ZhongkeD80Driver final : public MovingPodDriver {
             return std::nullopt;
         }
         PodTelemetry telemetry;
-        set_measurement(telemetry, read_i16(frame, 14) / 100.0, read_i16(frame, 12) / 100.0);
+        set_measurement(telemetry, read_i16(frame, 14) / 100.0, read_i16(frame, 12) / 100.0,
+                        read_i16(frame, 24) / 100.0, read_i16(frame, 22) / 100.0);
         auto& fields = telemetry.fields;
         const bool tracking = (frame[2] & 0x04) != 0;
         telemetry.tracking_valid = tracking;
@@ -714,8 +718,6 @@ class ZhongkeD80Driver final : public MovingPodDriver {
         fields.emplace("电锁模式", (frame[3] & 0x02) != 0);
         fields.emplace("电机已使能", (frame[3] & 0x08) != 0);
         fields.emplace("变倍（×）", (frame[4] | ((frame[5] & 0x0F) << 8)) / 10.0);
-        fields.emplace("俯仰角速度（°/s）", read_i16(frame, 22) / 100.0);
-        fields.emplace("偏航角速度（°/s）", read_i16(frame, 24) / 100.0);
         fields.emplace("状态字 1", std::int64_t{frame[2]});
         fields.emplace("状态字 2", std::int64_t{frame[3]});
         fields.emplace("状态字 3", std::int64_t{frame[5]});

@@ -140,6 +140,10 @@ PodFrame aisheng_telemetry(bool locked, unsigned mode = 0, int target_count = 0)
     frame[6] = 0xFB;  // -12.00°
     frame[7] = 0xBC;
     frame[8] = 0x02;  // +7.00°
+    frame[13] = 0xBB;
+    frame[14] = 0xFE;  // -3.25°/s
+    frame[15] = 0xC2;
+    frame[16] = 0x01;  // +4.50°/s
     frame[26] = locked ? 0x20 : 0x80;
     frame[76] = static_cast<std::uint8_t>((mode & 0x03) << 2);
     for (int index = 0; index < target_count; ++index) {
@@ -163,6 +167,10 @@ PodFrame zhongke_telemetry() {
     frame[13] = 0xFC;  // -10.00°
     frame[14] = 0xC2;
     frame[15] = 0x06;  // +17.30°
+    frame[22] = 0x96;
+    frame[23] = 0xFF;  // -1.06°/s
+    frame[24] = 0xFA;
+    frame[25] = 0x00;  // +2.50°/s
     frame[28] = 0x80;
     seal(frame, 0);
     return frame;
@@ -224,6 +232,9 @@ void test_aisheng() {
     const auto telemetry = driver.tick(now + 10ms);
     require(telemetry && std::get<double>(telemetry->fields.at("俯仰角（°）")) == -12.0 &&
                 std::get<double>(telemetry->fields.at("偏航角（°）")) == 7.0 &&
+                telemetry->gimbal && telemetry->gimbal->pitch_deg == -12.0 &&
+                telemetry->gimbal->yaw_deg == 7.0 && telemetry->gimbal->pitch_rate_deg_s == -3.25 &&
+                telemetry->gimbal->yaw_rate_deg_s == 4.5 &&
                 std::get<std::string>(telemetry->fields.at("伺服状态")) == "电锁",
             "艾晟机械角或电锁解码错误");
     require(driver.apply(PodCommand{PodCommandType::ZeroPitch}, now + 11ms, fixture.error) &&
@@ -566,6 +577,9 @@ void test_zhongke() {
     const auto telemetry = driver.tick(now + 1ms);
     require(telemetry && std::get<double>(telemetry->fields.at("俯仰角（°）")) == -10.0 &&
                 std::get<double>(telemetry->fields.at("偏航角（°）")) == 17.3 &&
+                telemetry->gimbal && telemetry->gimbal->pitch_deg == -10.0 &&
+                telemetry->gimbal->yaw_deg == 17.3 && telemetry->gimbal->pitch_rate_deg_s == -1.06 &&
+                telemetry->gimbal->yaw_rate_deg_s == 2.5 &&
                 std::get<double>(telemetry->fields.at("俯仰失调角（°）")) == -1.0 &&
                 std::get<double>(telemetry->fields.at("偏航失调角（°）")) == 2.0 &&
                 std::get<bool>(telemetry->fields.at("自检完成")) &&

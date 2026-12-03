@@ -26,14 +26,17 @@ class FakePod final : public plane::camera::PodDriver {
     std::optional<plane::camera::PodTelemetry> tick(Clock::time_point) override {
         std::lock_guard<std::mutex> lock(mutex);
         if (!telemetry_enabled) return std::nullopt;
-        plane::camera::PodTelemetry telemetry{{{"俯仰角（°）", 5.0}}};
+        plane::camera::PodTelemetry telemetry;
+        telemetry.fields.emplace("俯仰角（°）", 5.0);
         telemetry.auto_lock_enabled = auto_lock_enabled;
         telemetry.tracking_valid = tracking_valid;
+        telemetry.gimbal = plane::camera::PodGimbalTelemetry{7.0, 5.0, 1.5, -2.5};
         return telemetry;
     }
     bool apply(const plane::model::PodCommand& command, Clock::time_point, std::string& error) override {
         std::lock_guard<std::mutex> lock(mutex);
         applied.push_back(command.type);
+        applied_commands.push_back(command);
         if (failed.count(command.type) != 0) {
             error = failure;
             return false;
@@ -57,6 +60,7 @@ class FakePod final : public plane::camera::PodDriver {
     int moving = 0;
     int stops = 0;
     std::vector<plane::model::PodCommandType> applied;
+    std::vector<plane::model::PodCommand> applied_commands;
     std::set<plane::model::PodCommandType> failed;
     std::string failure = "模拟吊舱拒绝指令";
 };
@@ -129,6 +133,53 @@ int main() {
         !connected->fields.count("俯仰角（°）")) {
         return 14;
     }
+    const auto gimbal = camera.gimbal_state();
+    if (!gimbal || gimbal->yaw_deg != 7.0 || gimbal->pitch_deg != 5.0 ||
+        gimbal->yaw_rate_deg_s != 1.5 || gimbal->pitch_rate_deg_s != -2.5 ||
+        gimbal->timestamp_ms <= 0) {
+        return 60;
+    }
+
+    camera.begin_task_gimbal_control();
+    if (!camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{10.0, -6.0}) ||
+        !camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{12.0, -8.0}) ||
+        !wait_for([&] {
+            std::lock_guard<std::mutex> lock(pod->mutex);
+            return !pod->applied_commands.empty() &&
+                   pod->applied_commands.back().type == plane::model::PodCommandType::SetAngles &&
+                   pod->applied_commands.back().yaw_deg == 12.0 && pod->applied_commands.back().pitch_deg == -8.0;
+        })) {
+        return 61;
+    }
+    camera.set_task_gimbal_angles(std::nullopt);
+
+    plane::model::PodCommand manual_angles;
+    manual_angles.type = plane::model::PodCommandType::SetAngles;
+    manual_angles.yaw_deg = 2.0;
+    manual_angles.pitch_deg = 3.0;
+    const auto before_manual_angles = count_applied(*pod, plane::model::PodCommandType::SetAngles);
+    camera.submit_command(manual_angles, Clock::now());
+    if (camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{14.0, -9.0}) ||
+        !wait_for([&] {
+            return count_applied(*pod, plane::model::PodCommandType::SetAngles) > before_manual_angles;
+        })) {
+        return 63;
+    }
+    camera.end_task_gimbal_control();
+    if (camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{14.0, -9.0})) return 64;
+
+    camera.begin_task_gimbal_control();
+    plane::model::PodCommand detection_during_task;
+    detection_during_task.type = plane::model::PodCommandType::EnableDetection;
+    camera.submit_command(detection_during_task, Clock::now());
+    const auto before_resumed_task_angles = count_applied(*pod, plane::model::PodCommandType::SetAngles);
+    if (!camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{15.0, -10.0}) ||
+        !wait_for([&] {
+            return count_applied(*pod, plane::model::PodCommandType::SetAngles) > before_resumed_task_angles;
+        })) {
+        return 65;
+    }
+    camera.end_task_gimbal_control();
 
     plane::model::PodCommand rate;
     rate.pitchRate_deg_s = 5.0;
@@ -161,7 +212,9 @@ int main() {
         pod->telemetry_enabled = false;
         movement_count = pod->moving;
     }
-    if (!wait_for([&] { return !camera.pod_state()->connected; }) || !camera.pod_state()->fields.empty()) return 19;
+    if (!wait_for([&] { return !camera.pod_state()->connected; }) || !camera.pod_state()->fields.empty() ||
+        camera.gimbal_state())
+        return 19;
     camera.submit_command(rate, Clock::now());
     if (!wait_for([&] { return camera.pod_state()->fields.count("控制提示") != 0; })) return 20;
     {
@@ -184,8 +237,9 @@ int main() {
     }
     plane::model::PodCommand detection;
     detection.type = plane::model::PodCommandType::EnableDetection;
+    const auto enabled_detection_count = count_applied(*pod, detection.type);
     camera.submit_command(detection, Clock::now());
-    if (!wait_for([&] { return count_applied(*pod, detection.type) == 1; })) return 23;
+    if (!wait_for([&] { return count_applied(*pod, detection.type) > enabled_detection_count; })) return 23;
     int after_detection = 0;
     {
         std::lock_guard<std::mutex> lock(pod->mutex);

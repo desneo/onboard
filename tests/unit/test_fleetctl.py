@@ -1137,9 +1137,28 @@ class FleetCtlTest(unittest.TestCase):
             with self.subTest(text=invalid), self.assertRaises(fleetctl.FleetError):
                 fleetctl.midcourse_timeout_evidence(invalid, "target", 5000)
 
+    def test_midcourse_gimbal_evidence_requires_pairs_and_angle_track_command(self):
+        text = "\n".join((
+            "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={} gimbal_state={}",
+            "中制导算法 MidcourseAlgorithm::updateGimbal 输出: 返回值=true "
+            "output={mode=Hold az_rad=0.00 el_rad=0.00} pod_angles=nullopt error=",
+            "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={} gimbal_state={}",
+            "中制导算法 MidcourseAlgorithm::updateGimbal 输出: 返回值=true "
+            "output={mode=AngleTrack az_rad=0.52 el_rad=-0.79} "
+            "pod_angles={yaw_deg=30.00 pitch_deg=-45.00} error=",
+        ))
+        self.assertEqual(fleetctl.midcourse_gimbal_evidence(text), {"pairs": 2, "angle_tracks": 1})
+        self.assertIsNone(fleetctl.midcourse_gimbal_evidence(text.splitlines()[0]))
+        with self.assertRaisesRegex(fleetctl.FleetError, "未配对输出"):
+            fleetctl.midcourse_gimbal_evidence(text.splitlines()[-1])
+
     def test_midcourse_handover_evidence_requires_order_and_real_pod_state_round_trip(self):
         plane_text = "\n".join((
             "AntiUav 任务已创建: taskId=task-1 targetTrackId=<自动>",
+            "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={} gimbal_state={}",
+            "中制导算法 MidcourseAlgorithm::updateGimbal 输出: 返回值=true "
+            "output={mode=AngleTrack az_rad=0.52 el_rad=-0.79} "
+            "pod_angles={yaw_deg=30.00 pitch_deg=-45.00} error=",
             "MidcourseAlgorithm::update 输出: 返回值=true output={handover_ready=true}",
             "中制导已请求导引头自动锁定",
             "导引头自动锁定触发拍中制导设定值已下发",
@@ -1163,6 +1182,7 @@ class FleetCtlTest(unittest.TestCase):
         self.assertIsNotNone(evidence)
         self.assertTrue(evidence["locked_pod_state"]["fields"]["自动锁定已启用"])
         self.assertFalse(evidence["unlocked_pod_state"]["fields"]["自动锁定已启用"])
+        self.assertEqual(evidence["gimbal"], {"pairs": 1, "angle_tracks": 1})
         self.assertEqual(fleetctl.anti_uav_task_log("old\n" + plane_text, "task-1"), plane_text)
         self.assertIsNone(fleetctl.midcourse_handover_evidence(
             plane_text.replace("导引头自动锁定触发拍中制导设定值已下发", "其他日志"), gcs_text))
@@ -1172,6 +1192,12 @@ class FleetCtlTest(unittest.TestCase):
                 "").replace(
                     "末制导 Start 已首次下发",
                     "末制导 Start 已首次下发\n任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true"),
+            gcs_text))
+        self.assertIsNone(fleetctl.midcourse_handover_evidence(
+            plane_text.replace(
+                "MidcourseAlgorithm::update 输出: 返回值=true output={handover_ready=true}",
+                "MidcourseAlgorithm::update 输出: 返回值=true output={handover_ready=true}\n"
+                "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={} gimbal_state={}"),
             gcs_text))
 
     def test_manual_midcourse_only_observes_user_task_without_control_or_radar_publication(self):

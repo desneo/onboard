@@ -2,6 +2,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "camera/pod_driver.h"
@@ -161,6 +163,9 @@ void CameraControlModule::stop() {
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
         commands_.clear();
+        task_gimbal_active_ = false;
+        task_gimbal_manual_override_ = false;
+        ++task_gimbal_generation_;
     }
     wake_.notify_one();
     if (worker_.joinable()) {
@@ -169,6 +174,7 @@ void CameraControlModule::stop() {
     std::lock_guard<std::mutex> lock(mutex_);
     task_auto_lock_desired_.reset();
     ++task_auto_lock_generation_;
+    gimbal_state_.reset();
     if (state_) {
         state_->connected = false;
         state_->fields.clear();
@@ -178,24 +184,92 @@ void CameraControlModule::stop() {
 void CameraControlModule::release() {}
 
 void CameraControlModule::submit_command(const model::PodCommand& command, Clock::time_point received_at) {
+    bool took_over_task_gimbal = false;
+    bool submitted = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (running_) {
-            if (!commands_.empty() && is_rate(command) && is_rate(commands_.back().command)) {
-                commands_.back() = {command, received_at};
+            if (is_motion_command(command) && task_gimbal_active_ && !task_gimbal_manual_override_) {
+                task_gimbal_manual_override_ = true;
+                ++task_gimbal_generation_;
+                commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
+                                               [](const auto& value) { return value.task_gimbal; }),
+                                commands_.end());
+                took_over_task_gimbal = true;
+            }
+            if (!commands_.empty() && !commands_.back().task_gimbal && is_rate(command) &&
+                is_rate(commands_.back().command)) {
+                commands_.back() = {command, received_at, false, 0};
             } else {
                 if (commands_.size() == kCommandQueueLimit) {
                     commands_.pop_front();
                 }
-                commands_.push_back({command, received_at});
+                commands_.push_back({command, received_at, false, 0});
             }
             wake_.notify_one();
-            return;
+            submitted = true;
         }
+    }
+    if (took_over_task_gimbal) {
+        SPDLOG_INFO("人工机械指令已接管本次任务吊舱控制: pod_model={}", config_.pod_model);
+    }
+    if (submitted) {
+        return;
     }
     if (!driver_ && config_.pod_model.empty()) {
         set_control_error("未配置吊舱");
     }
+}
+
+void CameraControlModule::begin_task_gimbal_control() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        task_gimbal_active_ = true;
+        task_gimbal_manual_override_ = false;
+        ++task_gimbal_generation_;
+        commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
+                                       [](const auto& value) { return value.task_gimbal; }),
+                        commands_.end());
+    }
+    wake_.notify_one();
+}
+
+bool CameraControlModule::set_task_gimbal_angles(std::optional<TaskGimbalAngles> angles) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!task_gimbal_active_ || task_gimbal_manual_override_) {
+            return false;
+        }
+        commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
+                                       [](const auto& value) { return value.task_gimbal; }),
+                        commands_.end());
+        if (angles) {
+            if (!std::isfinite(angles->yaw_deg) || !std::isfinite(angles->pitch_deg)) {
+                return true;
+            }
+            model::PodCommand command;
+            command.type = model::PodCommandType::SetAngles;
+            command.yaw_deg = angles->yaw_deg;
+            command.pitch_deg = angles->pitch_deg;
+            if (commands_.size() < kCommandQueueLimit) {
+                commands_.push_back({command, Clock::now(), true, task_gimbal_generation_});
+            }
+        }
+    }
+    wake_.notify_one();
+    return true;
+}
+
+void CameraControlModule::end_task_gimbal_control() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        task_gimbal_active_ = false;
+        ++task_gimbal_generation_;
+        commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
+                                       [](const auto& value) { return value.task_gimbal; }),
+                        commands_.end());
+    }
+    wake_.notify_one();
 }
 
 void CameraControlModule::set_task_auto_lock_enabled(bool enabled) {
@@ -224,6 +298,11 @@ std::optional<model::PodState> CameraControlModule::pod_state() const {
         result->fields["控制提示"] = control_error_;
     }
     return result;
+}
+
+std::optional<PodGimbalState> CameraControlModule::gimbal_state() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return gimbal_state_;
 }
 
 void CameraControlModule::set_control_error(std::string error) {
@@ -290,6 +369,7 @@ void CameraControlModule::worker_loop() {
                 std::lock_guard<std::mutex> lock(mutex_);
                 state_->connected = false;
                 state_->fields.clear();
+                gimbal_state_.reset();
             }
             SPDLOG_WARN("吊舱遥测超时: pod_model={}", config_.pod_model);
         }
@@ -297,10 +377,17 @@ void CameraControlModule::worker_loop() {
             send_stop(now);
         }
         for (const auto& input : commands) {
+            if (input.task_gimbal) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!task_gimbal_active_ || task_gimbal_manual_override_ ||
+                    input.task_gimbal_generation != task_gimbal_generation_) {
+                    continue;
+                }
+            }
             if (is_rate(input.command) && !is_stop(input.command) && now - input.received_at >= kRateTimeout) {
                 continue;
             }
-            if (cancels_task_auto_lock(input.command)) {
+            if (!input.task_gimbal && cancels_task_auto_lock(input.command)) {
                 bool canceled = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -366,6 +453,15 @@ void CameraControlModule::worker_loop() {
                 std::lock_guard<std::mutex> lock(mutex_);
                 state_->connected = true;
                 state_->timestamp_ms = core::now_ms();
+                if (telemetry->gimbal) {
+                    gimbal_state_ = PodGimbalState{telemetry->gimbal->yaw_deg,
+                                                   telemetry->gimbal->pitch_deg,
+                                                   telemetry->gimbal->yaw_rate_deg_s,
+                                                   telemetry->gimbal->pitch_rate_deg_s,
+                                                   state_->timestamp_ms};
+                } else {
+                    gimbal_state_.reset();
+                }
                 state_->fields = std::move(telemetry->fields);
             }
         }

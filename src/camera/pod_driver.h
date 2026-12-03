@@ -14,10 +14,18 @@ namespace plane::camera {
 
 class PodFrameForwarder;
 
+struct PodGimbalTelemetry {
+    double yaw_deg = 0.0;
+    double pitch_deg = 0.0;
+    double yaw_rate_deg_s = 0.0;
+    double pitch_rate_deg_s = 0.0;
+};
+
 struct PodTelemetry {
     std::map<std::string, plane::model::PodStateField> fields;
     std::optional<bool> auto_lock_enabled;
     bool tracking_valid = false;
+    std::optional<PodGimbalTelemetry> gimbal;
 };
 
 /// 单个型号的吊舱驱动，由相机工作线程串行调用。

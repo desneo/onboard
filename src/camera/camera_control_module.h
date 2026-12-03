@@ -33,11 +33,17 @@ class CameraControlModule final : public plane::core::IModule, public CameraCont
     void submit_command(const model::PodCommand& command, std::chrono::steady_clock::time_point received_at) override;
     void set_task_auto_lock_enabled(bool enabled) override;
     std::optional<model::PodState> pod_state() const override;
+    std::optional<PodGimbalState> gimbal_state() const override;
+    void begin_task_gimbal_control() override;
+    bool set_task_gimbal_angles(std::optional<TaskGimbalAngles> angles) override;
+    void end_task_gimbal_control() override;
 
    private:
     struct ReceivedCommand {
         model::PodCommand command;
         std::chrono::steady_clock::time_point received_at;
+        bool task_gimbal = false;
+        std::uint64_t task_gimbal_generation = 0;
     };
 
     void worker_loop();
@@ -48,8 +54,12 @@ class CameraControlModule final : public plane::core::IModule, public CameraCont
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     std::optional<model::PodState> state_;
+    std::optional<PodGimbalState> gimbal_state_;
     std::string control_error_;
     std::deque<ReceivedCommand> commands_;
+    bool task_gimbal_active_ = false;
+    bool task_gimbal_manual_override_ = false;
+    std::uint64_t task_gimbal_generation_ = 0;
     std::optional<bool> task_auto_lock_desired_;
     std::uint64_t task_auto_lock_generation_ = 0;
     bool running_ = false;

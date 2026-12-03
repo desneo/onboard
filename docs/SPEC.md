@@ -202,9 +202,11 @@
 - `MidcourseSeekerType` 是算法内部参数，不接受 INI 配置。机载在中制导初始化前按部署预置的
   `pod_model` 设置：`jielian_a2416a` 为 `Strapdown`，`aisheng_asd2` 和 `zhongke_d80` 为
   `TwoAxisGimbal`；未知或未配置的型号不得启动中制导。两轴模式使用配置的安装角、机械角限位和角速度能力
-  约束交班候选。该模式不接入吊舱角度闭环：算法不调用 `updateGimbal()`、不消费云台姿态状态，也不下发吊舱角度指令；
-  任务编排只在 `handover_ready=true` 时通过 Camera Control 请求自动锁定，`gimbal.state_timeout_s`
-  保留为公共配置但不参与当前控制闭环；
+  约束交班候选和吊舱角度跟踪。每个成功 `update` 且尚未请求自动锁定的 tick，机载使用本机实际姿态生成
+  body→NED 四元数，将艾晟或中科的实际偏航／俯仰角和角速度由 deg／deg/s 转换为 rad／rad/s，调用
+  `updateGimbal()`；`AngleTrack` 的 `az_rad/el_rad` 直接转换为右偏航为正、上俯仰为正的
+  `yaw_deg/pitch_deg`，通过 Camera Control 下发最新 `SetAngles`，不交换轴或反号。`Hold` 清除待发任务角度，
+  不发送回零或零速。`gimbal.state_timeout_s` 用于算法判定重复或失效的反馈并输出 `Hold`；
 - `update_dt_s` 须与行为树 tick 周期的秒值一致。省略时使用行为树 tick 周期；
 - 中制导应用 INI 或 PX4 限值后提前校验实际使用的 `MidCourseConfig`；本次任务的 N 帧数据就绪后调用聚合门面初始化，
   并在调用日志中记录完整生效配置。
@@ -214,15 +216,18 @@
   `yaw_rad` 或 `quat_body_to_ned` 为空时明确记录 `nullopt`，`update` 失败时标记无有效输出，
   不重复附加会话号、调用号或更新号。输出完整记录 `eta_seconds`、`following`、
   `terminal_confirmed` 和 `handover_ready`；
-  每个 BT tick 将飞控实际航向由度转换为弧度传给算法并调用 `update`；有效输出首次包含
-  `handover_ready=true` 时先请求导引头自动锁定，再下发本 tick 中制导控制，随后调用 `getTelemetry()`
+  每个 BT tick 将飞控实际航向由度转换为弧度传给算法并调用 `update`；两轴模式在尚未交班或人工接管时
+  按上述规则调用 `updateGimbal()`，调用返回 false、姿态缺失或输出非法时清除待发角度、限频记录 `[warn]`，
+  但不中断本 tick 飞行控制。有效输出首次包含 `handover_ready=true` 时本拍及后续不再调用 `updateGimbal()`，
+  先请求导引头自动锁定，再下发本 tick 中制导控制，随后调用 `getTelemetry()`
   刷新展示遥测快照，并按时间顺序用全部新雷达测量调用 `updateTarget`，使新估计在下一 tick 生效；
   `getTelemetry()` 失败时仅限频记录 `[warn]`，不中断中制导控制；
   中制导阶段按 `camera.pod_state_report_hz` 周期向 `sendToStation` 上报 `MidcourseState`（飞机 ID 取信封 `senderId`，保留算法原字段名，`phase` 与 `trajectory_kind` 使用枚举名字符串，`trajectory_points` 仅含前 `trajectory_point_count` 个有效采样点）；交班、失败、中止、人工接管或关闭退出中制导后立即清空快照并停止上报；
 - 默认的 `VelocityAcceleration` 档下发 NED 速度、加速度前馈及航向，算法未提供期望航向时保持当前航向。
   `Attitude` 档下发由四元数和推力换算得到的姿态及推力设定值；
-- 使用 PX4 限值时缓存未就绪，或配置校验、算法调用、输出校验或飞控下发错误时，
+- 使用 PX4 限值时缓存未就绪，或配置校验、`init/update/updateTarget` 调用、飞行控制输出校验或飞控下发错误时，
   整个 `AntiUav` 任务失败，停止 Offboard 并重置中制导会话。机载日志记录失败原因并向地面站上报任务失败状态；
+  `updateGimbal` 调用或云台输出错误按前述规则仅告警并停止本拍吊舱角度下发；
 - 第 N+1 帧到达前允许算法输出悬停。算法 `target_invalid_grace_s` 的预测宽限期默认 3 秒，
   宽限期结束后、机载目标更新超时前，继续执行算法返回的保持指令；
 - 目标更新超时以明确的中文日志记录 `trackId`、未更新时长和实际配置阈值，
@@ -236,8 +241,10 @@
   同一 `AntiUav` 只声明一次，`handover_ready` 持续为 true 或再次进入 true 均不重复声明。
   Camera Control 立即执行 `AutoLockTarget`，未确认时每 250 ms 重试：艾晟以
   `自动锁定已启用=true` 确认，捷联和中科以 `跟踪有效=true` 确认；1 秒仍未确认后按 1 Hz 限频告警，
-  不直接使任务失败。人工点选、机械控制、关闭检测、打开电锁或人工取消会取消任务自动锁定期望，
-  本次任务不再自动恢复；
+  不直接使任务失败。自动锁定触发前，人工 `SetRate`、单轴归零或 `SetAngles` 锁存为本次中制导会话人工接管，
+  清除待发任务角度并停止后续 `updateGimbal()` 调用；人工接管不阻止稍后由 `handover_ready=true` 触发的
+  `AutoLockTarget`，新中制导会话重新允许算法角度控制。自动锁定触发后的人工点选、机械控制、关闭检测、
+  打开电锁或人工取消仍会取消任务自动锁定期望，本次任务不再自动恢复；
 - 自动锁定请求后仍须下发本 tick 最后一帧中制导设定值，再读取飞控末制导状态。只有本 tick
   `handover_ready=true`，且状态属于当前连接、距最后接收不超过
   `terminal_guidance.status_validity_ms`（随包 200 ms）、
@@ -414,7 +421,7 @@
 - 任务优先级、暂停恢复、队列或并行执行；
 - 历史任务查询；
 - 雷达坐标转换、目标轨迹平滑或视觉目标地理定位；
-- 中制导对吊舱的闭环角度控制，以及飞控内部的末制导开始条件和控制算法；
+- 飞控内部的末制导开始条件和控制算法；
 - 盘旋半径、电子围栏和禁飞区；
 - 电量百分比；
 - 固定 CPU、内存、延迟或吞吐量指标。

@@ -103,11 +103,29 @@ class FakeCamera final : public plane::camera::CameraControlApi {
    public:
     void submit_command(const plane::model::PodCommand&, std::chrono::steady_clock::time_point) override {}
     std::optional<plane::model::PodState> pod_state() const override { return std::nullopt; }
+    std::optional<plane::camera::PodGimbalState> gimbal_state() const override { return state; }
+    void begin_task_gimbal_control() override {
+        ++begin_calls;
+        task_gimbal_active = true;
+    }
+    bool set_task_gimbal_angles(std::optional<plane::camera::TaskGimbalAngles> angles) override {
+        if (!task_gimbal_active) return false;
+        ++gimbal_set_calls;
+        last_angles = angles;
+        return true;
+    }
+    void end_task_gimbal_control() override { task_gimbal_active = false; }
     void set_task_auto_lock_enabled(bool enabled) override {
         if (enabled) ++enable_calls;
     }
 
     int enable_calls = 0;
+    int begin_calls = 0;
+    int gimbal_set_calls = 0;
+    bool task_gimbal_active = false;
+    std::optional<plane::camera::TaskGimbalAngles> last_angles;
+    std::optional<plane::camera::PodGimbalState> state =
+        plane::camera::PodGimbalState{7.0, -12.0, 1.5, -2.5, 123456};
 };
 
 plane::model::GcsTarget target(const std::string& id, int index) {
@@ -433,6 +451,9 @@ int main() {
                 "使用本次会话 20 帧初始化失败: " + error);
         require(flight.cached_flight_params_gets == 0 && flight.velocity_calls == 1,
                 "INI 限值模式不应读取 PX4 缓存，且应下发首个速度及加速度指令");
+        require(camera.begin_calls == 1 && camera.gimbal_set_calls == 1 && camera.last_angles &&
+                    std::isfinite(camera.last_angles->yaw_deg) && std::isfinite(camera.last_angles->pitch_deg),
+                "真实中制导 SO 未逐 tick 生成有限的两轴吊舱角度");
         constexpr double kPi = 3.14159265358979323846;
         const double actual_yaw_rad = 42.0 * kPi / 180.0;
         const double max_first_step_rad = config.midcourse_algorithm.yaw_rate_max_deg_s * kPi / 180.0 *
