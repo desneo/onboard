@@ -19,7 +19,7 @@
 ### 任务范围
 
 本版本完全移除本地视觉处理。`AntiUav` 任务执行中制导，并按配置决定满足交班条件后持续中制导或进入末制导；
-任务持续运行，直到末制导成功、目标雷达信息超时、任务失败、收到 Task Stop、新控制内容、人工接管或进程退出。
+任务持续运行，直到目标雷达信息超时、任务失败、收到 Task Stop、新控制内容、人工接管或进程退出。
 进入 Midcourse 前先由 `WaitTarget` 检查本次任务的首帧雷达信息，随包超时值为 5000 ms；
 任务启动后完全没有有效更新时停留在该门控并失败，不创建中制导会话。任务前缓存不参与本次算法初始化。
 从反无任务启动起累计 `midcourse.target_history_size` 指定数量的目标航迹有效数据，Arm／Takeoff 期间收到的数据有效；
@@ -78,8 +78,9 @@
 - 中制导规划限值默认来自 `[midcourse_algorithm]`；设置 `use_px4_limits = true` 后，会话使用飞控在连接阶段读取的四项 PX4 缓存值。
 - 配套 `gcs_sim` 监听 UDP 7790，将雷达 confirmed 航迹与 Zenoh 友机状态匹配，过滤友机后发布靶机。
 - 中制导默认下发 NED 速度、加速度前馈和航向，也支持 Attitude Offboard 的姿态与推力设定值。
-- 通过标准 MAVLink `TUNNEL` 接收飞控末制导 `ready/state`，并幂等下发 `Start/Stop`；应用负载只包含必要字段。
-- `TerminalGuidance` 将 `Striking` 保持为任务执行中，`Succeeded` 映射为完成，`Failed` 映射为失败；
+- 通过标准 MAVLink `TUNNEL` 接收飞控末制导 `ready/ready_msg/state`，并幂等下发 `Start/Stop`；应用负载只包含必要字段。
+- `TerminalGuidance` 将 `Striking` 保持为任务执行中，将 `Failed` 映射为失败；末制导不提供成功终态，
+  任务由 Task Stop、新控制内容、人工接管、异常或进程退出结束；
   启动确认、状态更新和清理均有明确超时。
 - 本版本已停用图像采集、检测/MOT 和视频推流。
 - 监测实机低电压并向地面站告警。
@@ -249,8 +250,11 @@ deg／deg/s 转换为 rad／rad/s 输入算法，`AngleTrack` 的 `az_rad/el_rad
 自动锁定确认失败只限频告警，不直接切换飞控模式或使任务失败；只有同时取得当前连接内有效的飞控末制导准备状态时才构成完整交班条件。
 `terminal_guidance.enter_on_handover=false` 时，条件每次由不满足变为满足均记录一次提示，中制导继续逐 tick
 调用算法和下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；设为 `true` 时才执行交班。
-末制导只在连接／订阅建立、`ready/state` 变化、交班、首次 `Start`、进入 `Striking/Succeeded/Failed`、
+末制导只在连接／订阅建立、`ready/ready_msg/state` 首次到达或变化、交班、首次 `Start`、进入 `Striking/Failed`、
 启动或状态超时及 `Stop/NotStarted` 清理时记录关键日志；普通停止记录 Hold，人工接管保留飞控实际模式。
+`ready` 是交班判断的唯一依据，`ready_msg` 低四位只翻译为目标识别、飞机解锁、高度条件和遥控器打击开关
+诊断。高度条件无论满足与否均附带当前连接最新 `geoPos.height`；位置遥测不可用时明确记录“不可用”，
+机载不按高度值复算飞控判断。
 周期状态和命令重试不逐帧记录，非法报文日志限频。
 每个被接受的 GCS 目标都立即打印，包含 `trackId`、`timestamp_ms`、`history_size`、`revision` 和完整
 `geoPos`；非法、重复或乱序目标分别记录忽略原因和原始字段。
@@ -319,7 +323,7 @@ cd build/plane
 profile = config/profiles/sitl_aisheng_asd2.ini
 ```
 
-预置使用飞机 ID 作为飞机节名，`board_ip` 和 `fc_url` 必填。UDP 飞控可填写 `udpout://192.168.1.56:14280`，串口可填写 `serial:///dev/ttyS0:57600`。使用 UDP 吊舱时须填写 `pod_local_ip`，并由 Ubuntu 网络配置在同一网口预先配置该地址。以下为默认预置中的地面站和一号机。
+预置使用飞机 ID 作为飞机节名，`board_ip` 和 `fc_url` 必填。UDP 飞控可填写 `udpout://192.168.1.56:14580`，串口可填写 `serial:///dev/ttyS0:57600`。使用 UDP 吊舱时须填写 `pod_local_ip`，并由 Ubuntu 网络配置在同一网口预先配置该地址。以下为默认预置中的地面站和一号机。
 
 ```ini
 [groundstation]
@@ -332,7 +336,7 @@ board_ip = 192.168.1.100
 # 用于吊舱 UDP 通信的板卡本地源 IPv4 地址
 pod_local_ip = 192.168.1.120
 # 飞控连接地址
-fc_url = udpout://192.168.1.56:14280
+fc_url = udpout://192.168.1.56:14580
 # 吊舱型号
 pod_model = aisheng_asd2
 # 吊舱视频流地址
@@ -450,8 +454,8 @@ D75 静态能力配置为 `mount_yaw_rad=0`、`mount_pitch_rad=1.570796326794896
 `[terminal_guidance]` 配置，随包值分别为 200、200、1000 和 200 ms。PX4 侧打击状态上报频率由
 `DYT_TG_STAT_HZ` 配置，默认 20 Hz；这是本功能唯一新增的 PX4 参数，不修改现有 PX4 参数。
 
-UDP 飞控端口位于场景 02 的 PX4 远端端口 `14030`～`14039`、本地端口
-`14280`～`14289`，或旧 SITL 的 `14580`～`14589`（`1458*`）时，程序将本机视为仿真飞机，
+UDP 飞控端口默认使用场景 02 的 API/Offboard 链路 `14580`～`14589`；`14280`～`14289` 为
+onboard payload 链路。连接到上述任一 SITL 端口时，程序将本机视为仿真飞机，
 并禁用低电压告警。仿真连接以 MAVSDK `GroundStation` 身份持续发送 GCS 心跳，满足 PX4 的
 GCS 预检；串口和其他 UDP 连接仍以 `CompanionComputer` 身份接入真实飞控。
 
@@ -502,7 +506,7 @@ UDP JSON 报文，每个扫描周期对应一个完整数据报；`tracks` 可�
 运行时每 5 秒至多输出一次雷达接收统计，分别记录 UDP 数据报、有效 `radar_tracks` 扫描、
 无靶机输出扫描和已发布靶机数量，用于区分网络未到达、空/保持扫描和 confirmed 靶机发布。
 
-按包内预置启动 `192.168.1.56` 的 PX4 SITL（默认一号机为 `14280` 端口）后，可执行：
+按包内预置启动 `192.168.1.56` 的 PX4 SITL（默认一号机为 `14580` 端口）后，可执行：
 
 ```bash
 python3 tools/fleetctl.py test-midcourse --count 1 --target-track-id <track_id>
@@ -521,10 +525,10 @@ python3 tools/fleetctl.py test-midcourse --count 1 --sitl-auto-target
 ```
 
 工具在仿真主机启动场景自带的 `radar_manager.py`、唯一 `xiaobianfu` 靶机和 PX4
-`dyt_tg_sim start -m success`，仅在本次部署副本中设置 `terminal_guidance.enter_on_handover=true`，不修改
+`dyt_tg_sim start -m striking`，仅在本次部署副本中设置 `terminal_guidance.enter_on_handover=true`，不修改
 运行包默认值。随后实际下发 `AntiUav`，并按日志和 GCS 收到的真实 `PodState` 核对
-`handover_ready=true → AutoLockTarget → 本 tick 中制导设定值 → PX4 状态检查 → Start → Striking → Succeeded`
-以及 `Stop → UnlockTarget → 自动锁定关闭确认` 的完整顺序。报告和原始证据保存在
+`handover_ready=true → AutoLockTarget → 本 tick 中制导设定值 → PX4 状态检查 → Start → Striking`，
+确认任务持续运行后下发 Task Stop，再核对 `Stop → UnlockTarget → 自动锁定关闭确认` 的完整顺序。报告和原始证据保存在
 `logs/fleet/<run_id>/`。
 
 由用户通过地面站下发任务并联合验收时，执行：
@@ -556,13 +560,13 @@ SITL 和用户雷达链路，只接收用户实际下发的任务及目标更新
 真实末制导算法不可用时，在 `192.168.1.56` 的 PX4 SITL 控制台启动 `dyt_tg_sim` 完成联调：
 
 ```bash
-dyt_tg_sim start -m success
+dyt_tg_sim start -m striking
 dyt_tg_sim start -m failed
 dyt_tg_sim start -m start_timeout
 dyt_tg_sim start -m status_timeout
 ```
 
-模拟模块使用正式 uORB 和 MAVLink 接口，不在机载侧伪造状态。四种场景分别验证任务完成、飞控打击失败、
+模拟模块使用正式 uORB 和 MAVLink 接口，不在机载侧伪造状态。四种场景分别验证持续打击、飞控打击失败、
 启动确认超时和运行状态更新超时；模拟模块只进入 SITL 构建，不在实机启动配置中运行。
 
 ## 测试

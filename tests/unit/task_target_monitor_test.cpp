@@ -193,7 +193,7 @@ class BlockedFlightControl final : public plane::flight_control::FlightControlAp
     }
     std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_guidance_status() const override {
         return plane::flight_control::TerminalGuidanceStatus{
-            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
             std::chrono::steady_clock::now()};
     }
     bool stop_terminal_guidance(std::string&) override {

@@ -63,7 +63,13 @@ class FakeStateStore final : public plane::state::StateStoreApi {
 
 plane::flight_control::TerminalGuidanceStatus status(plane::flight_control::TerminalGuidanceState state,
                                                      bool ready = true) {
-    return {ready, state, 1, std::chrono::steady_clock::now()};
+    plane::flight_control::TerminalGuidanceStatus value;
+    value.ready = ready;
+    value.ready_msg = ready ? 0x0F : 0;
+    value.state = state;
+    value.link_generation = 1;
+    value.received_at = std::chrono::steady_clock::now();
+    return value;
 }
 
 BT::NodeConfig node_config() {
@@ -72,7 +78,7 @@ BT::NodeConfig node_config() {
     return config;
 }
 
-void test_success_and_retry() {
+void test_start_and_retry() {
     plane::core::AppConfig config;
     config.bt_update_rate_hz = 20;
     FakeFlightControl flight;
@@ -89,8 +95,8 @@ void test_success_and_retry() {
             "末制导未开始时应按 50 ms 重发 Start");
     flight.terminal_status = status(plane::flight_control::TerminalGuidanceState::Striking);
     require(node.executeTick() == BT::NodeStatus::RUNNING, "Striking 应保持节点运行");
-    flight.terminal_status = status(plane::flight_control::TerminalGuidanceState::Succeeded);
-    require(node.executeTick() == BT::NodeStatus::SUCCESS, "Succeeded 应完成节点");
+    flight.terminal_status = status(plane::flight_control::TerminalGuidanceState::Striking);
+    require(node.executeTick() == BT::NodeStatus::RUNNING, "持续 Striking 时节点不得自行完成");
 }
 
 void test_failed_state() {
@@ -160,7 +166,7 @@ void test_status_must_belong_to_current_link() {
 }  // namespace
 
 int main() {
-    test_success_and_retry();
+    test_start_and_retry();
     test_failed_state();
     test_start_and_status_timeouts();
     test_stop_confirmation_requires_new_status();

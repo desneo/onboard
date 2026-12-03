@@ -26,8 +26,8 @@
 - CPU 架构：x86_64、ARM64；
 - 首要硬件平台：RK3588；
 - 第一版本飞控：PX4；
-- 飞控使用 UDP 且端口位于场景 02 的 PX4 远端端口 `14030`～`14039`、本地端口
-  `14280`～`14289`，或旧 SITL 的 `14580`～`14589`（`1458*`）时判定为仿真飞机，
+- 飞控 UDP 连接默认使用场景 02 的 API/Offboard 端口 `14580`～`14589`；连接端口位于
+  `14030`～`14039`、`14280`～`14289` 或 `14580`～`14589` 时判定为仿真飞机，
   判定结果通过 `AgentInfo.isSim` 上报。
 
 运行主日志默认直接写入 `logs/plane.log`，不按日期创建子目录；重启后追加。
@@ -96,7 +96,7 @@
 - 必须监测飞控连接建立、异常和恢复，并向业务模块提供当前链路状态。
 - 飞控异常不得导致业务模块直接依赖 MAVSDK 或 PX4 细节。
 - 必须将 MAVSDK 接收的 `STATUSTEXT` 以 `[info]` 写入运行日志，保留原始 `type` 和 `text`，不翻译飞控文本。
-- 场景 02 与旧 SITL 判定为仿真时，必须持续提供 MAVSDK `GroundStation` 心跳，以满足 PX4 的 GCS 预检；其他连接保持 `CompanionComputer` 身份。
+- 连接场景 02 的 SITL 端口并判定为仿真时，必须持续提供 MAVSDK `GroundStation` 心跳，以满足 PX4 的 GCS 预检；其他连接保持 `CompanionComputer` 身份。
 
 ### 3.2 飞机状态
 
@@ -257,11 +257,16 @@
   飞控末制导状态检查”的顺序完成处理，再停止
   机载设定值定时重发并发送 `Start`，但不主动退出 PX4 Offboard；任务随后进入 `TerminalGuidance`，不得让中制导和
   末制导持续并发写入控制设定值；
-- 飞控通过标准 MAVLink `TUNNEL` 周期上报 `ready/state`，应用负载只包含这两个字段；机载通过同一通道下发
-  只包含 `desired_state` 的 `Start/Stop`。命令为幂等期望状态，不增加业务序号或独立 ACK；
-- 打击状态包括 `NotStarted`、`Striking`、`Succeeded` 和 `Failed`。机载每 50 ms 重发 `Start`，超过
+- 飞控通过标准 MAVLink `TUNNEL` 周期上报 3 字节 `[ready,ready_msg,state]`；机载通过同一通道下发
+  只包含 `desired_state` 的 `Start/Stop`。命令为幂等期望状态，不增加业务序号或独立 ACK。`ready` 是交班判断的
+  唯一依据；`ready_msg` 低四位只用于目标识别、飞机解锁、高度条件和遥控器打击开关诊断，不参与交班判断；
+- 机载在首次收到状态或 `ready/ready_msg/state` 任一字段变化时记录状态。高度条件位无论为 0 或 1，均附带
+  当前飞控连接最新位置遥测的 `geoPos.height`；当前连接无有效位置遥测时记录“不可用”。机载不得按高度值复算
+  飞控算法的判断；`ready_msg` 保留位非零或与 `ready` 不一致时只告警，不拒绝状态；
+- 打击状态包括 `0=NotStarted`、`1=Striking` 和 `2=Failed`。机载每 50 ms 重发 `Start`，超过
   `terminal_guidance.start_timeout_ms`（随包 200 ms）未进入 `Striking` 则失败；`Striking` 保持任务执行中，
-  `Succeeded` 完成任务，`Failed` 或状态超过 `terminal_guidance.status_timeout_ms`（随包 1000 ms）未更新使任务失败；
+  直到 Task Stop、任务替换、人工接管、异常或进程退出；`Failed` 或状态超过
+  `terminal_guidance.status_timeout_ms`（随包 1000 ms）未更新使任务失败，`Failed` 保持到收到 `Stop`；
 - 飞控连接代次变化时旧打击状态立即失效。飞控只有收到新的末制导 uORB 状态后才允许按
   `DYT_TG_STAT_HZ` 限频上报，不得用缓存状态掩盖算法停发；该参数默认 20 Hz，是本功能唯一新增的 PX4 参数；
 - Stop、任务替换及异常退出必须先幂等发送 `Stop`；本任务触发过自动锁定时随后通过 `UnlockTarget`
@@ -271,7 +276,7 @@
   不得把清理前缓存的 `NotStarted` 当作确认；清理前已经为 `NotStarted` 时仍须在整个清理窗口重发，除非
   先观察到非 `NotStarted` 再恢复为 `NotStarted`。停止清理不构成下一任务启动中制导的前置门槛；
   中制导会话和设定值缓存同步清理；
-- 末制导算法未交付时，PX4 SITL 使用 `dyt_tg_sim` 按正式 uORB 契约模拟成功、失败、启动超时和状态更新超时。
+- 末制导算法未交付时，PX4 SITL 使用 `dyt_tg_sim` 按正式 uORB 契约模拟持续打击、失败、启动超时和状态更新超时。
   模拟模块不进入实机启动配置，也不作为生产降级能力。
 
 ## 6. 图像职责边界与目标管理

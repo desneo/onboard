@@ -49,9 +49,6 @@ BT::NodeStatus TerminalGuidanceNode::checkFinish() {
                     SPDLOG_INFO("末制导已进入打击状态: state=Striking");
                 }
                 return BT::NodeStatus::RUNNING;
-            case plane::flight_control::TerminalGuidanceState::Succeeded:
-                SPDLOG_INFO("末制导打击完成: state=Succeeded");
-                return BT::NodeStatus::SUCCESS;
             case plane::flight_control::TerminalGuidanceState::Failed:
                 record_failure("飞控上报末制导打击失败: state=Failed");
                 return BT::NodeStatus::FAILURE;

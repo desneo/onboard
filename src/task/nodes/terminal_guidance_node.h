@@ -7,7 +7,7 @@
 
 namespace plane::task {
 
-/// 末制导：维持 Start 期望状态，依据飞控状态决定任务终态。
+/// 末制导：维持 Start 期望状态，依据飞控状态保持运行或判定失败。
 class TerminalGuidanceNode final : public FlightActionNode {
    public:
     TerminalGuidanceNode(const std::string& name, const BT::NodeConfig& config,

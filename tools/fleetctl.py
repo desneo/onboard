@@ -1726,6 +1726,14 @@ def flight_system_connected(text: str) -> bool:
     return attached and connected
 
 
+def terminal_guidance_ready(text: str) -> bool:
+    """确认三字节末制导状态已上报 ready=true/state=NotStarted。"""
+    return re.search(
+        r"末制导状态变化: ready=true ready_msg=0x[0-9A-Fa-f]{2} .* state=NotStarted(?=\s|$)",
+        text,
+    ) is not None
+
+
 def midcourse_log_evidence(text: str) -> dict[str, object] | None:
     """从至少五秒的稳定窗口核对 2 Hz 成对日志和持续目标更新。"""
     pairs: list[dt.datetime] = []
@@ -1839,7 +1847,7 @@ def pod_auto_lock_payloads(text: str) -> list[dict[str, object]]:
 
 
 def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, object] | None:
-    """核对首次交班的调用顺序、PX4 接管、导引头确认和任务清理闭环。"""
+    """核对首次交班的调用顺序、PX4 接管和导引头确认。"""
     ordered = (
         ("handover_ready_output", "MidcourseAlgorithm::update 输出:"),
         ("auto_lock_requested", "中制导已请求导引头自动锁定"),
@@ -1877,8 +1885,11 @@ def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, obj
         return None
 
     dispatched_marker = "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true"
+    # set_task_auto_lock_enabled() 只负责提交异步请求；吊舱线程实际发送命令时，
+    # 交班线程可能已经完成 PX4 Start。这里验证请求先于交班，并验证命令最终发送、
+    # 收到真实状态确认，不对两个线程的日志先后作额外假设。
     dispatched_index = plane_text.find(dispatched_marker, indices["auto_lock_requested"])
-    if dispatched_index < 0 or dispatched_index >= indices["handover_complete"]:
+    if dispatched_index < 0:
         return None
     indices["auto_lock_command_sent"] = dispatched_index
 
@@ -1886,15 +1897,35 @@ def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, obj
         dispatched_marker,
         "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=true",
         "末制导已进入打击状态: state=Striking",
-        "末制导打击完成: state=Succeeded",
+    )
+    if any(marker not in plane_text for marker in required):
+        return None
+
+    payloads = pod_auto_lock_payloads(gcs_text)
+    states = [payload["fields"]["自动锁定已启用"] for payload in payloads]
+    try:
+        enabled_index = states.index(True)
+    except ValueError:
+        return None
+    return {
+        "log_indices": indices,
+        "gimbal": gimbal,
+        "pod_state_count": len(payloads),
+        "locked_pod_state": payloads[enabled_index],
+    }
+
+
+def midcourse_cleanup_evidence(plane_text: str, gcs_text: str) -> dict[str, object] | None:
+    """核对外部 Task Stop 后的末制导停止和导引头解锁顺序。"""
+    markers = (
         "末制导 Stop 已下发，开始清理自动控制",
         "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=false",
         "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=false",
     )
-    if any(marker not in plane_text for marker in required):
+    indices = [plane_text.find(marker) for marker in markers]
+    if any(index < 0 for index in indices):
         return None
-    cleanup = [plane_text.find(marker) for marker in required[-3:]]
-    if cleanup != sorted(cleanup):
+    if indices != sorted(indices):
         raise FleetError("任务清理顺序不是 Stop → UnlockTarget 请求 → 状态确认")
 
     payloads = pod_auto_lock_payloads(gcs_text)
@@ -1906,9 +1937,7 @@ def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, obj
         return None
     return {
         "log_indices": indices,
-        "gimbal": gimbal,
         "pod_state_count": len(payloads),
-        "locked_pod_state": payloads[enabled_index],
         "unlocked_pod_state": payloads[disabled_index],
     }
 
@@ -1988,7 +2017,7 @@ def prepare_sitl_handover_fixture(
         remote.run(
             simulator,
             f"cd {rootfs} && PX4_SIM_INSTANCE=0 {module} stop >/dev/null 2>&1 || true; "
-            f"cd {rootfs} && PX4_SIM_INSTANCE=0 {module} start -m success",
+            f"cd {rootfs} && PX4_SIM_INSTANCE=0 {module} start -m striking",
             timeout=20,
         )
     except (FleetError, OSError):
@@ -2208,8 +2237,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             return (flight_system_connected(text)
                     and (not use_px4_limits or "飞控系统参数已缓存" in text)
                     and f"收到有效吊舱遥测: pod_model={pod_model}" in text
-                    and (not sitl_auto_target or
-                         "末制导状态变化: ready=true state=NotStarted" in text)
+                    and (not sitl_auto_target or terminal_guidance_ready(text))
                     and remote.run(plane, "pgrep -x plane >/dev/null", check=False).returncode == 0)
 
         wait_until(
@@ -2383,12 +2411,12 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
                 "radar": "场景 02 官方 radar_manager.py",
                 "target": "xiaobianfu",
                 "station": f"{plane.host}:7790",
-                "terminal_guidance": "dyt_tg_sim success",
+                "terminal_guidance": "dyt_tg_sim striking",
             }
         save()
         if sitl_auto_target:
             print(
-                "\n[midcourse] 已启动官方雷达、唯一仿真靶机和 dyt_tg_sim success，"
+                "\n[midcourse] 已启动官方雷达、唯一仿真靶机和 dyt_tg_sim striking，"
                 "正在等待确认航迹后自动下发反无任务。",
                 flush=True,
             )
@@ -2469,12 +2497,56 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
                 return handover is not None
 
             wait_until(
-                "handover_ready 触发、导引头锁定、PX4 末制导接管和任务清理",
+                "handover_ready 触发、导引头锁定和 PX4 末制导接管",
                 handover_finished,
                 args.radar_timeout,
             )
             report["handover_evidence"] = handover
-            passed("SITL 中已完成自动锁定、中末制导交班、打击完成及解锁清理闭环")
+            passed("SITL 中已完成自动锁定和中末制导交班，PX4 已进入 Striking")
+
+            time.sleep(2)
+            striking_text = anti_uav_task_log(plane_log("striking-sustained"), task_id)
+            if "行为树结束: currentBehaviorTree=AntiUav" in striking_text:
+                raise FleetError("末制导进入 Striking 后在外部停止前自行结束")
+            if remote.run(plane, "pgrep -x plane >/dev/null", check=False).returncode != 0:
+                raise FleetError("末制导进入 Striking 后机载进程退出")
+            passed("末制导在外部停止前持续保持 Striking，AntiUav 任务仍在运行")
+
+            stop_command = shlex.join(
+                [
+                    test_dir + "/gcs_sim",
+                    "--plane-id",
+                    plane.plane_id,
+                    "--sender-id",
+                    midcourse_control_sender(run_id, "stop"),
+                    "--stop-task",
+                    "--task-id",
+                    task_id,
+                    "--listen-seconds",
+                    "1",
+                    "--no-radar-udp",
+                    "--no-presence",
+                    "--control-settle-ms",
+                    "500",
+                ]
+            )
+            stop_result = remote.run(
+                plane,
+                f"env LD_LIBRARY_PATH={shlex.quote(plane.runtime_dir + '/lib')} {stop_command}",
+                timeout=15,
+            )
+            (run_dir / "stop-gcs.log").write_text(stop_result.stdout, encoding="utf-8")
+            cleanup: dict[str, object] | None = None
+
+            def cleanup_finished() -> bool:
+                nonlocal cleanup
+                task_text = anti_uav_task_log(plane_log("cleanup-wait"), task_id)
+                cleanup = midcourse_cleanup_evidence(task_text, gcs_log("cleanup-wait"))
+                return cleanup is not None
+
+            wait_until("Task Stop 后末制导停止和导引头解锁清理", cleanup_finished, 15)
+            report["cleanup_evidence"] = cleanup
+            passed("Task Stop 已完成末制导停止和导引头解锁清理")
             stop_background_gcs()
             stop_sitl_handover_fixture(config, sitl_fixture, remote, run_dir)
             sitl_fixture = None

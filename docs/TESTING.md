@@ -67,7 +67,7 @@ SITL UDP 端口取包内预置，主机统一使用 `192.168.1.56`。
 再终止二号机进程以验证异常退出及恢复。初始和结束各观察 10 秒，检查重复上下线和位置更新日志。
 报告及各阶段原始日志保存在 `logs/fleet/<run_id>/`，成功后双机保持运行。
 
-用户按包内预置手动启动 `192.168.1.56` 的 PX4 SITL（默认一号机端口为 `14280`）后，部署一号机并验证中末制导：
+用户按包内预置手动启动 `192.168.1.56` 的 PX4 SITL（默认一号机端口为 `14580`）后，部署一号机并验证中末制导：
 
 ```bash
 python3 tools/fleetctl.py test-midcourse --count 1 --target-track-id <track_id>
@@ -86,10 +86,10 @@ python3 tools/fleetctl.py test-midcourse --count 1 --sitl-auto-target
 ```
 
 该模式使用场景正式的 `radar_manager.py` 和 `target_manager.py`，启动唯一 `xiaobianfu` 靶机，将雷达航迹
-发往板端 GCS 的 `192.168.1.100:7790`，并启动 PX4 `dyt_tg_sim success`。工具只在本次部署副本中把
+发往板端 GCS 的 `192.168.1.100:7790`，并启动 PX4 `dyt_tg_sim striking`。工具只在本次部署副本中把
 `terminal_guidance.enter_on_handover` 设为 `true`，运行包默认配置仍为 `false`。工具实际下发
 `AntiUav`，核对有效算法类型、初始化、Offboard、平台式吊舱角度控制、自动锁定请求与状态确认、PX4 交班、`Start`、
-`Striking`、`Succeeded`、`Stop`、解锁请求与状态确认；任一环节缺失都不得报告通过。
+`Striking` 持续运行、Task Stop、`Stop`、解锁请求与状态确认；任一环节缺失都不得报告通过。
 
 用户通过地面站自行下发反无任务时，使用人工发令模式：
 
@@ -194,7 +194,7 @@ cd build/plane
 
 ### 3.3 部署预置板端验收
 
-1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_seeker` 一号机，在 `192.168.1.56:14280` 提供飞控连接、`192.168.1.56:8001` 提供吊舱 UDP，并提供 `rtsp://192.168.1.56:8554/aisheng_seeker` 视频流。
+1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_seeker` 一号机，在 `192.168.1.56:14580` 提供飞控连接、`192.168.1.56:8001` 提供吊舱 UDP，并提供 `rtsp://192.168.1.56:8554/aisheng_seeker` 视频流。
 2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_aisheng_asd2.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
 3. 确认机载监听 `192.168.1.100:7447`，主动连接正在 TCP `7447` 监听的地面站 `192.168.1.41`，以及其他飞机。检查地面站收到 `uav1` 的 `AgentInfo` 和持续的 `VehicleState`。可从同一网络显式连接机载并查询。
 
@@ -202,7 +202,7 @@ cd build/plane
 ./build/gcs_sim --connect tcp/192.168.1.100:7447 --query AgentInfo --agent-id uav1 --no-radar-udp --listen-seconds 5
 ```
 
-通过标准为启动日志显示匹配 `uav1`、飞控实际连接到 `14280`、吊舱 UDP 使用本地源地址 `192.168.1.120` 连接远端 `8001`，并收到 `fcLinkState=connected` 的有效位置遥测。
+通过标准为启动日志显示匹配 `uav1`、飞控实际连接到 `14580`、吊舱 UDP 使用本地源地址 `192.168.1.120` 连接远端 `8001`，并收到 `fcLinkState=connected` 的有效位置遥测。
 查询结果应包含 `agentId=uav1`、`boardIp=192.168.1.100`、`videoUrl=rtsp://192.168.1.56:8554/aisheng_seeker` 和 `isSim=true`。
 
 ### 3.4 开机自启和崩溃恢复验收
@@ -248,7 +248,8 @@ cd build/plane
 
 
 `config_simulation` 验证场景 02 的 PX4 远端 UDP 端口 `14030`～`14039`、本地端口
-`14280`～`14289` 与旧 SITL 端口 `14580`～`14589` 为仿真，范围外端口和串口不判定为仿真。
+`14580`～`14589` 为默认 API/Offboard 仿真链路，`14280`～`14289` 为 onboard payload 仿真链路；
+范围外端口和串口不判定为仿真。
 配置测试还需覆盖同一预置按不同本机 `board_ip` 选择不同飞机 ID 和 RTSP、UDP 与串口飞控、
 仅包含一架飞机的预置，以及 `profile` 缺失或为空、配置读取失败、重复 ID/IP、必填项无效、零匹配和多匹配。
 `pod_local_ip` 测试覆盖正常读取，以及字段缺失、格式非法和地址未配置在本机时仍能完成主程序配置加载；
@@ -456,7 +457,7 @@ UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由
 | --- | --- |
 | UDP 连接 | 能发现 PX4，状态变为 connected，断开和恢复可识别 |
 | 飞控状态文本 | 飞控连接后产生 `STATUSTEXT`，在 `logs/plane.log` 中检查 `[info]` 的 `飞控 STATUSTEXT` 日志，`type` 和 `text` 与飞控消息一致，原文不翻译；不同类型的消息均输出 |
-| 仿真 GCS 预检 | 场景 02 或旧 SITL 中启动 plane 后，PX4 不再报告 `Preflight Fail: No connection to the GCS`；日志包含 `GroundStation` 身份，随后 Arm 可被接受 |
+| 仿真 GCS 预检 | 场景 02 SITL 中启动 plane 后，PX4 不再报告 `Preflight Fail: No connection to the GCS`；日志包含 `GroundStation` 身份，随后 Arm 可被接受 |
 | 串口连接 | 使用配置的设备和波特率连接 PX4 |
 | Arm/Disarm | 指令成功且以真实 armed 状态判定完成 |
 | SelfCheck | 实际解锁后自动恢复上锁，飞机保持在地面，地面端收到可关联的成功或失败结果 |
@@ -617,28 +618,33 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     下发本周期最后一帧中制导设定值、
     读取有效 PX4 末制导状态，随后停止 MAVSDK 定时重发并发送首个
     `Start`；PX4 保持 Offboard，机载和末制导不得持续并发发布控制设定值。
-12. `Start` 每 50 ms 重发，200 ms 内进入 `Striking` 后停止重发；`Striking` 保持任务执行中，
-    `Succeeded` 上报任务完成，`Failed` 上报任务失败。进入 `Striking` 后超过 1000 ms 未收到新状态时失败。
+12. PX4 状态应用负载为 3 字节 `[ready,ready_msg,state]`，状态值只接受 `0=NotStarted`、`1=Striking`、
+    `2=Failed`。`Start` 每 50 ms 重发，200 ms 内进入 `Striking` 后停止重发；`Striking` 保持任务执行中，
+    直到 Task Stop、任务替换、人工接管、异常或进程退出，`Failed` 上报任务失败并保持到 `Stop`。
+    进入 `Striking` 后超过 1000 ms 未收到新状态时失败。
+    首次状态或 `ready/ready_msg/state` 任一字段变化时须翻译 `ready_msg` 低四位记录日志；高度条件位为 0 和 1
+    时都须附带当前连接最新 `geoPos.height`，无有效位置遥测时记录“不可用”，且不得由机载复算高度条件。
 13. Task Stop、任务替换、异常和断连均先发送 `Stop`；已触发任务自动锁定时随后发送 `UnlockTarget`，
     再执行 Offboard 清理并进入 Hold。人工接管执行相同的末制导 Stop、导引头清理和机载设定值清理，
     但须保留飞控实际模式。未触发任务自动锁定以及独立 Command、自检不得误发 `UnlockTarget`。`Stop` 每 50 ms
     重发，最多 200 ms 或收到首次 `Stop` 后发布的 `NotStarted`；清理前缓存的 `NotStarted` 不得提前结束重试。
     清理前已经为 `NotStarted` 且没有观察到中间状态变化时，须重发满 200 ms，覆盖尚未被飞控处理的在途 `Start`。
-    断连重连后不得使用旧连接缓存的 `ready/state`。模拟上一任务仍为 `Striking` 以及末制导状态缺失时，
+    断连重连后不得使用旧连接缓存的 `ready/ready_msg/state`。模拟上一任务仍为 `Striking` 以及末制导状态缺失时，
     新任务须在 Midcourse 初始化阶段各输出一次 `[warn]`，并继续下发中制导设定值。
 14. PX4 `DYT_TG_STAT_HZ` 默认值为 20 Hz、范围为 10～50 Hz。状态桥只在收到新的末制导 uORB 样本后发送；
     停止 uORB 发布后，机载必须观察到状态更新超时，不能被重复缓存报文维持。
 15. 真实算法不可用时，在 `192.168.1.56` 的 PX4 SITL 控制台分别执行：
 
     ```bash
-    dyt_tg_sim start -m success
+    dyt_tg_sim start -m striking
     dyt_tg_sim start -m failed
     dyt_tg_sim start -m start_timeout
     dyt_tg_sim start -m status_timeout
     ```
 
-    每次场景前停止上一个模拟实例。`success` 验证完成，`failed` 验证飞控失败，`start_timeout` 验证 200 ms
-    启动超时，`status_timeout` 验证 1000 ms 状态更新超时。模拟模块使用正式 uORB/MAVLink 契约，进入
+    每次场景前停止上一个模拟实例。`striking` 验证进入打击后持续运行并由 Task Stop 清理，`failed` 验证飞控失败，
+    `start_timeout` 验证 200 ms 启动超时，`status_timeout` 验证 1000 ms 状态更新超时。模拟模块使用正式
+    uORB/MAVLink 契约，进入
     `Striking` 后以 100 Hz 接管交班前最后一帧姿态设定值，不发送模式切换命令，也不进入实机启动配置。
 
 板端验收只有在用户确认 SITL 已启动后才允许发送控制；网络、权限或仿真环境缺失时必须报告阻塞。

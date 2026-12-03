@@ -93,7 +93,7 @@ class FleetCtlTest(unittest.TestCase):
         for index in range(1, 5):
             entry = profile[f"uav{index}"]
             self.assertEqual(entry["pod_model"], "aisheng_asd2")
-            self.assertEqual(entry["fc_url"], f"udpout://192.168.1.56:{14279 + index}")
+            self.assertEqual(entry["fc_url"], f"udpout://192.168.1.56:{14579 + index}")
             self.assertEqual(entry["pod_control_url"], f"udp://192.168.1.56:{8000 + index}")
             self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.1.56:{8553 + index}/aisheng_seeker")
             self.assertEqual(entry["pod_status_forward_enabled"], "true")
@@ -1095,6 +1095,19 @@ class FleetCtlTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(fleetctl.flight_system_connected(text))
 
+    def test_terminal_guidance_ready_matches_three_byte_status_log(self):
+        self.assertTrue(fleetctl.terminal_guidance_ready(
+            "[info] 末制导状态变化: ready=true ready_msg=0x0F "
+            "ready_msg翻译=[目标已识别] state=NotStarted"
+        ))
+        self.assertFalse(fleetctl.terminal_guidance_ready(
+            "[info] 末制导状态变化: ready=false ready_msg=0x07 "
+            "ready_msg翻译=[高度条件已满足] state=NotStarted"
+        ))
+        self.assertFalse(fleetctl.terminal_guidance_ready(
+            "[info] 末制导状态变化: ready=true state=NotStarted"
+        ))
+
     def test_midcourse_log_evidence_requires_five_seconds_of_pairs_and_target_updates(self):
         evidence = fleetctl.midcourse_log_evidence(self.midcourse_update_logs())
         self.assertEqual(evidence["window_ms"], 5000)
@@ -1168,7 +1181,6 @@ class FleetCtlTest(unittest.TestCase):
             "末制导 Start 已首次下发",
             "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=true",
             "末制导已进入打击状态: state=Striking",
-            "末制导打击完成: state=Succeeded",
             "末制导 Stop 已下发，开始清理自动控制",
             "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=false",
             "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=false",
@@ -1181,18 +1193,19 @@ class FleetCtlTest(unittest.TestCase):
         evidence = fleetctl.midcourse_handover_evidence(plane_text, gcs_text)
         self.assertIsNotNone(evidence)
         self.assertTrue(evidence["locked_pod_state"]["fields"]["自动锁定已启用"])
-        self.assertFalse(evidence["unlocked_pod_state"]["fields"]["自动锁定已启用"])
         self.assertEqual(evidence["gimbal"], {"pairs": 1, "angle_tracks": 1})
+        cleanup = fleetctl.midcourse_cleanup_evidence(plane_text, gcs_text)
+        self.assertIsNotNone(cleanup)
+        self.assertFalse(cleanup["unlocked_pod_state"]["fields"]["自动锁定已启用"])
         self.assertEqual(fleetctl.anti_uav_task_log("old\n" + plane_text, "task-1"), plane_text)
         self.assertIsNone(fleetctl.midcourse_handover_evidence(
             plane_text.replace("导引头自动锁定触发拍中制导设定值已下发", "其他日志"), gcs_text))
-        self.assertIsNone(fleetctl.midcourse_handover_evidence(
-            plane_text.replace(
-                "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true\n",
-                "").replace(
-                    "末制导 Start 已首次下发",
-                    "末制导 Start 已首次下发\n任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true"),
-            gcs_text))
+        late_dispatch_text = plane_text.replace(
+            "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true\n",
+            "").replace(
+                "末制导 Start 已首次下发",
+                "末制导 Start 已首次下发\n任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true")
+        self.assertIsNotNone(fleetctl.midcourse_handover_evidence(late_dispatch_text, gcs_text))
         self.assertIsNone(fleetctl.midcourse_handover_evidence(
             plane_text.replace(
                 "MidcourseAlgorithm::update 输出: 返回值=true output={handover_ready=true}",

@@ -18,6 +18,7 @@ inline constexpr std::uint8_t kStart = 1;
 
 struct DecodedStatus {
     bool ready = false;
+    std::uint8_t ready_msg = 0;
     TerminalGuidanceState state = TerminalGuidanceState::NotStarted;
 };
 
@@ -34,11 +35,12 @@ inline std::optional<DecodedStatus> decode_status(const mavlink_message_t& messa
     const bool directed_target = tunnel.target_system == own_system &&
                                  (tunnel.target_component == 0 || tunnel.target_component == own_component);
     if ((!broadcast_target && !directed_target) || tunnel.payload_type != kStatusPayloadType ||
-        tunnel.payload_length != 2 || tunnel.payload[0] > 1 ||
-        tunnel.payload[1] > static_cast<std::uint8_t>(TerminalGuidanceState::Failed)) {
+        tunnel.payload_length != 3 || tunnel.payload[0] > 1 ||
+        tunnel.payload[2] > static_cast<std::uint8_t>(TerminalGuidanceState::Failed)) {
         return std::nullopt;
     }
-    return DecodedStatus{tunnel.payload[0] != 0, static_cast<TerminalGuidanceState>(tunnel.payload[1])};
+    return DecodedStatus{tunnel.payload[0] != 0, tunnel.payload[1],
+                         static_cast<TerminalGuidanceState>(tunnel.payload[2])};
 }
 
 inline mavlink_message_t make_command(MavlinkAddress address, std::uint8_t channel, std::uint8_t target_system,

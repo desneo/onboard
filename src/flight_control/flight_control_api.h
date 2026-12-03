@@ -69,12 +69,12 @@ using AttitudeSetpoint = plane::algorithm::AttitudeCommand;
 enum class TerminalGuidanceState : std::uint8_t {
     NotStarted = 0,
     Striking = 1,
-    Succeeded = 2,
-    Failed = 3,
+    Failed = 2,
 };
 
 struct TerminalGuidanceStatus {
     bool ready = false;
+    std::uint8_t ready_msg = 0;
     TerminalGuidanceState state = TerminalGuidanceState::NotStarted;
     std::uint64_t link_generation = 0;
     std::chrono::steady_clock::time_point received_at{};

@@ -78,7 +78,7 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     }
     std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_guidance_status() const override {
         return plane::flight_control::TerminalGuidanceStatus{
-            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
             std::chrono::steady_clock::now()};
     }
     void clear_offboard() override { ++clear_calls; }

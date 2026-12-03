@@ -402,7 +402,7 @@ int main() {
         config.midcourse_algorithm.handover_ready_exit_scale = 1.2;
         FakeFlightControl flight;
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
-            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
             std::chrono::steady_clock::now()};
         FakeStateStore state;
         state.value.geoPos = target(0).geoPos;
@@ -604,7 +604,7 @@ int main() {
         config.midcourse_algorithm.control_output_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
         test_now_ms = 1'004'000;
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
-            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
             std::chrono::steady_clock::now()};
         const int auto_lock_before_handover_session = camera.enable_calls;
         require(controller.begin("log-target", store.gcs_target_revision(), error), "交班条件测试会话启动失败");
@@ -716,19 +716,21 @@ int main() {
                 "首次 handover_ready=true 的顺序必须为自动锁定请求、中制导设定值、PX4 状态检查");
 
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
-            true, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            true, 0x0F, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
             std::chrono::steady_clock::now() -
                 std::chrono::milliseconds(config.terminal_guidance_status_validity_ms + 1)};
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "超过有效期的飞控末制导状态不得交班");
 
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
-            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1, std::chrono::steady_clock::now()};
+            false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "ready=false 时不得交班");
 
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
-            true, plane::flight_control::TerminalGuidanceState::NotStarted, 1, std::chrono::steady_clock::now()};
+            true, 0x0F, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
         test_now_ms += 1000;
         const auto operations_before_disabled_handover = flight.operations.size();
         const auto disabled_logs_before = sink->matching("terminal_guidance.enter_on_handover=false").size();
@@ -745,11 +747,13 @@ int main() {
                 "持续满足交班条件时禁止交班提示应只记录一次");
 
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
-            false, plane::flight_control::TerminalGuidanceState::NotStarted, 1, std::chrono::steady_clock::now()};
+            false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "交班条件退出时中制导应持续运行");
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
-            true, plane::flight_control::TerminalGuidanceState::NotStarted, 1, std::chrono::steady_clock::now()};
+            true, 0x0F, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "交班条件再次满足时中制导应持续运行");
         require(sink->matching("terminal_guidance.enter_on_handover=false").size() == disabled_logs_before + 2,
@@ -805,7 +809,8 @@ int main() {
         controller.stop();
 
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
-            false, plane::flight_control::TerminalGuidanceState::Striking, 1, std::chrono::steady_clock::now()};
+            false, 0, plane::flight_control::TerminalGuidanceState::Striking, 1,
+            std::chrono::steady_clock::now()};
         require(controller.begin("log-target", store.gcs_target_revision(), error), "末制导未复位场景会话启动失败");
         publish_session_history();
         const int setpoint_calls_before_unreset = flight.velocity_calls + flight.attitude_calls;

@@ -17,6 +17,7 @@
 #include "core/time_utils.h"
 #include "flight_control/attitude_conversion.h"
 #include "flight_control/flight_control_events.h"
+#include "flight_control/terminal_guidance_diagnostics.h"
 #include "flight_control/terminal_guidance_protocol.h"
 
 namespace plane::flight_control {
@@ -99,8 +100,6 @@ const char* terminal_guidance_state_text(TerminalGuidanceState state) {
             return "NotStarted";
         case TerminalGuidanceState::Striking:
             return "Striking";
-        case TerminalGuidanceState::Succeeded:
-            return "Succeeded";
         case TerminalGuidanceState::Failed:
             return "Failed";
     }
@@ -340,6 +339,10 @@ void FlightControlModule::monitor_loop() {
 void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& system) {
     system_ = system;
     const auto generation = ++connection_generation_;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        cache_.position_updated = {};
+    }
     // subscribe_is_connected 只保证通知后续变化；接入时系统可能已经连接，
     // 因此必须先同步当前状态，避免 connected_ 永久保留默认 false。
     action_ = std::make_unique<mavsdk::Action>(system_);
@@ -393,10 +396,12 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
 
             TerminalGuidanceStatus status;
             status.ready = decoded->ready;
+            status.ready_msg = decoded->ready_msg;
             status.state = decoded->state;
             status.link_generation = observed_link_generation;
             status.received_at = std::chrono::steady_clock::now();
             bool changed = false;
+            std::optional<float> relative_altitude_m;
             {
                 std::lock_guard<std::mutex> lock(cache_mutex_);
                 if (!connected_ || connection_generation_ != generation ||
@@ -404,12 +409,31 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
                     return;
                 }
                 changed = !terminal_guidance_status_ || terminal_guidance_status_->ready != status.ready ||
+                          terminal_guidance_status_->ready_msg != status.ready_msg ||
                           terminal_guidance_status_->state != status.state;
                 terminal_guidance_status_ = status;
+                if (cache_.position_updated != std::chrono::steady_clock::time_point{} &&
+                    std::isfinite(cache_.relative_altitude_m)) {
+                    relative_altitude_m = cache_.relative_altitude_m;
+                }
             }
             if (changed) {
-                SPDLOG_INFO("末制导状态变化: ready={} state={}", status.ready,
+                SPDLOG_INFO("末制导状态变化: ready={} ready_msg=0x{:02X} ready_msg翻译=[{}] state={}",
+                            status.ready, static_cast<unsigned int>(status.ready_msg),
+                            terminal_guidance_ready_msg_text(status.ready_msg, relative_altitude_m),
                             terminal_guidance_state_text(status.state));
+                const auto unknown_bits = static_cast<std::uint8_t>(status.ready_msg & ~kTerminalGuidanceReadyMask);
+                if (unknown_bits != 0) {
+                    SPDLOG_WARN("末制导 ready_msg 含未定义高位: ready_msg=0x{:02X} 未定义位掩码=0x{:02X}",
+                                static_cast<unsigned int>(status.ready_msg),
+                                static_cast<unsigned int>(unknown_bits));
+                }
+                const bool all_conditions_ready =
+                    (status.ready_msg & kTerminalGuidanceReadyMask) == kTerminalGuidanceReadyMask;
+                if (status.state == TerminalGuidanceState::NotStarted && status.ready != all_conditions_ready) {
+                    SPDLOG_WARN("末制导 ready 与 ready_msg 不一致: ready={} ready_msg=0x{:02X}", status.ready,
+                                static_cast<unsigned int>(status.ready_msg));
+                }
             }
         });
     const bool connected = system_->is_connected();

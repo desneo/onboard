@@ -297,7 +297,7 @@ if(BUILD_TESTING)
   add_executable(terminal_guidance_protocol_test tests/unit/terminal_guidance_protocol_test.cpp)
   target_include_directories(terminal_guidance_protocol_test PRIVATE src)
   target_compile_options(terminal_guidance_protocol_test PRIVATE -Wall -Wextra)
-  target_link_libraries(terminal_guidance_protocol_test PRIVATE plane::common_include MAVSDK::mavsdk)
+  target_link_libraries(terminal_guidance_protocol_test PRIVATE plane::common_include MAVSDK::mavsdk fmt::fmt)
   add_test(NAME terminal_guidance_protocol COMMAND terminal_guidance_protocol_test)
 
   add_executable(route_preflight_test

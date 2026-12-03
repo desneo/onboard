@@ -84,7 +84,7 @@ Midcourse Controller 通过 Camera Control 声明任务自动锁定期望：有�
 | Task Execution Engine | 创建并运行任务树和指令树 |
 | Target Management | 雷达／地面站目标的最新值与按配置保留的严格递增历史 |
 | Midcourse Controller | 会话内持有聚合门面 `MidcourseAlgorithm`，完成初始化、输入量测、飞行及平台式吊舱控制和规划状态记录；首次 `handover_ready=true` 时停止算法角度控制并声明任务自动锁定期望 |
-| TerminalGuidance 节点 | 依据飞控打击状态完成启动确认、运行监测、任务终态映射和清理，不实现末制导算法 |
+| TerminalGuidance 节点 | 依据飞控打击状态完成启动确认、持续运行监测、失败映射和清理，不实现末制导算法 |
 | Camera Control | 相机链路、状态和控制能力 |
 | Geographic Tool | 地理距离和方位计算 |
 
@@ -285,17 +285,20 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
   严格超过阈值时由 BT tick 返回失败，沿用执行引擎清理、取消目标需求和 `Failed` 上报链路。
   收齐本次任务 N 帧后才调用算法初始化并启动 Offboard；30 秒初始化上限从进入 Midcourse 起独立生效。
   这些检查覆盖初始化等待，不扩展到 Arm／Takeoff；目标管理的 2 秒接收提示和算法预测宽限期保持各自职责。
-- Flight Control 使用标准 MAVLink `TUNNEL` 适配飞控末制导 uORB。状态应用负载为 `ready/state`，命令应用负载为
+- Flight Control 使用标准 MAVLink `TUNNEL` 适配飞控末制导 uORB。状态应用负载为 `ready/ready_msg/state`，命令应用负载为
   `desired_state`；完整契约见
   [`../../common/docs/onboard-px4-terminal-guidance.md`](../../common/docs/onboard-px4-terminal-guidance.md)。状态使用
-  `payload_type=32768` 和 2 字节 `[ready,state]`，命令使用 `payload_type=32769`
-  和 1 字节 `[desired_state]`。`state` 依次定义 `NotStarted/Striking/Succeeded/Failed`，`desired_state`
+  `payload_type=32768` 和 3 字节 `[ready,ready_msg,state]`，命令使用 `payload_type=32769`
+  和 1 字节 `[desired_state]`。`state` 依次定义 `0=NotStarted/1=Striking/2=Failed`，`desired_state`
   定义 `Stop/Start`。状态缓存绑定飞控连接代次并记录本机单调接收时间，连接变化立即使旧状态失效。
+  `ready` 是交班判断的唯一依据；`ready_msg` 低四位只用于诊断，首次状态或任一状态字段变化时翻译记录。
+  高度条件位无论满足与否均附带当前连接最新 `geoPos.height`，没有有效位置遥测时记录“不可用”；机载不复算
+  飞控算法的高度判断。保留位或 `ready` 与位图不一致只告警，不拒绝状态。
 - `terminal_guidance.enter_on_handover` 缺省及随包值为 `false`，且不热加载。完整交班条件满足后继续中制导，
   不释放 MAVSDK 设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；条件每次由不满足变为满足时记录一次提示。
   设为 `true` 时，中末制导交班在一个 BT tick 内完成最后一帧中制导下发、停止 MAVSDK 设定值重发和首个 `Start`，
   保持 PX4 Offboard 供飞控末制导接管。`TerminalGuidance` 负责 50 ms 命令重试，按 `[terminal_guidance]` 配置判断状态有效期、
-  启动确认、运行状态更新和停止清理超时，并映射 `Succeeded/Failed` 任务终态。所有退出路径先发 `Stop`，
+  启动确认、运行状态更新和停止清理超时；`Striking` 持续运行，`Failed` 映射任务失败。所有退出路径先发 `Stop`，
   再清理机载设定值；普通停止进入 Hold，人工接管保留飞控实际模式。只有首次 `Stop` 后收到的
   `NotStarted` 才构成停止确认。Midcourse 初始化
   前若已经缓存 `NotStarted`，则持续重发满清理窗口，除非状态先变化再恢复。Midcourse 初始化算法和启动
