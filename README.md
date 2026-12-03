@@ -46,8 +46,10 @@
 
 机载通过 UDP 接入 D75 平台式导引头（艾晟 ASD-2-075-DD0）、中科 D80 和捷联 A2416A 吊舱。UDP socket 绑定预置中的
 `pod_local_ip`，使吊舱流量使用板卡上与组网地址分离的本地源地址。艾晟和中科支持双轴连续转动、
-单轴归零和指定机械角，固定光轴的捷联支持状态上报。机载按配置频率向 `sendToStation` 发布
-`PodState`，`fields` 提供中文展示键和值。视频流地址随 `AgentInfo` 发布。
+单轴归零和指定机械角；三款型号均支持点选锁定、取消锁定和目标检测开关；艾晟和中科支持电锁控制，
+固定光轴的捷联明确拒绝机械与电锁指令。机载按配置频率向 `sendToStation` 发布 `PodState`，`fields`
+提供中文展示键和值。视频流地址随 `AgentInfo` 发布。厂商接口来源、命令映射和 SITL 支持边界见
+[`docs/POD_PROTOCOLS.md`](docs/POD_PROTOCOLS.md)。
 
 ### 地面站与机间通信
 

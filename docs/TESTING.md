@@ -381,6 +381,41 @@ UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由
 
 再分别使用 `--pod-zero-pitch`、`--pod-zero-yaw`、`--pod-rate 8,-5,1500` 和 `--pod-rate-timeout -8,5,1500`。
 验收以 `PodState` 的实测角度和速度确认到位、另一轴保持及停止。使用 `gcs_sim` 日志时间核对 `plane.ini` 配置的发布频率，随包配置为 5 Hz。捷联反馈应显示 `canMove=false`，并省略机械框架角。
+
+点选锁定、取消锁定、目标检测和电锁控制使用以下参数，每个离散动作单独启动一次 `gcs_sim`，收到
+`Ack` 后仍须等待对应抓包或 `PodState` 状态再执行下一动作：
+
+```bash
+./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+  --control-settle-ms 700 --listen-seconds 4 --pod-lock-click-target 0.5,0.5
+./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+  --control-settle-ms 700 --listen-seconds 4 --pod-unlock-target
+./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+  --control-settle-ms 700 --listen-seconds 4 --pod-enable-detection
+./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+  --control-settle-ms 700 --listen-seconds 4 --pod-disable-detection
+./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+  --control-settle-ms 700 --listen-seconds 4 --pod-enable-electric-lock
+./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+  --control-settle-ms 700 --listen-seconds 4 --pod-disable-electric-lock
+```
+
+三款型号分别使用包内 `sitl_aisheng_asd2.ini`、`sitl_jielian_a2416a.ini` 和
+`sitl_zhongke_d80.ini` 全量部署，并将 SITL 模型切换为 `rocket_aisheng_seeker`、
+`rocket_jielian_a2416a` 和 `rocket_zhongke_d80`。艾晟和捷联在仿真主机抓取发往 `8001` 的 UDP，
+中科抓取发往 `8880` 的 UDP；过滤源地址 `192.168.1.120`，按单条指令时间窗保存 pcap 和十六进制证据。
+
+- 艾晟验证电锁状态下点选先连续收到三帧 `0x9E`，遥测进入自稳或自由后连续收到三帧
+  `0xB7(960,540)`；取消、检测开关和电锁开关各收到三帧对应命令。网关未模拟的检测开关只检查帧。
+- 捷联验证点选、取消和检测开关各连续收到三帧；电锁指令虽有机载 `Ack`，但不得出现 `0xE9/0x9E`
+  控制帧，`PodState.fields["控制提示"]` 应说明不支持电锁。
+- 中科验证点选、取消、检测开关和电锁开关各收到一帧 16 字节控制帧；中心点坐标为 `(0,0)`。
+  网关未模拟的检测和电锁只检查帧，不将仿真状态未变化报告为失败或通过。
+
+抓包须排除 `0x00` 心跳，并逐帧校验帧长、命令字、参数、时间戳和校验和。`Ack` 只表示机载收到并
+解码报文，不作为导引头执行证据。每轮还须确认飞控实际连接、有效位置遥测、吊舱 UDP 使用 `.120`
+源地址且 `PodState.connected=true`。
+
 板端将 `logging.level` 临时调整为 `debug` 后，检查“已上报 `PodState`”日志的完整
 `payload`：`connected=true` 时 `fields` 应包含当前型号的实测键值，且日志频率与
 `camera.pod_state_report_hz` 一致。取证后将日志级别恢复为 `info`。

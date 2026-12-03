@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <spdlog/spdlog.h>
 #include <utility>
 
 namespace plane::camera {
@@ -18,6 +19,28 @@ using plane::model::PodCommandType;
 
 constexpr auto kTelemetryTimeout = 1s;
 constexpr int kMaxFramesPerTick = 64;
+constexpr long kStandardImageWidth = 1920;
+constexpr long kStandardImageHeight = 1080;
+
+struct PixelPoint {
+    long x;
+    long y;
+};
+
+bool is_non_motion_command(PodCommandType type) {
+    return type == PodCommandType::LockClickTarget || type == PodCommandType::UnlockTarget ||
+           type == PodCommandType::EnableDetection || type == PodCommandType::DisableDetection ||
+           type == PodCommandType::EnableElectricLock || type == PodCommandType::DisableElectricLock;
+}
+
+bool valid_normalized_point(double x, double y) {
+    return std::isfinite(x) && std::isfinite(y) && x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0;
+}
+
+PixelPoint normalized_to_top_left_px(double x, double y) {
+    return {std::clamp(std::lround(x * (kStandardImageWidth - 1)), 0L, kStandardImageWidth - 1),
+            std::clamp(std::lround(y * (kStandardImageHeight - 1)), 0L, kStandardImageHeight - 1)};
+}
 
 std::uint8_t checksum(const PodFrame& frame, std::size_t offset) {
     unsigned sum = 0;
@@ -53,9 +76,15 @@ void write_u32(PodFrame& frame, std::size_t offset, std::uint32_t value) {
 
 namespace aisheng_frame {
 
-constexpr std::uint8_t kUnlock = 0x9E;
+constexpr std::uint8_t kElectricLockOn = 0xE9;
+constexpr std::uint8_t kElectricLockOff = 0x9E;
+constexpr std::uint8_t kPointLock = 0xB7;
+constexpr std::uint8_t kCancelLock = 0x8E;
+constexpr std::uint8_t kDetectionOn = 0x3F;
+constexpr std::uint8_t kDetectionOff = 0xF3;
 constexpr std::uint8_t kSetRate = 0xB1;
 constexpr std::uint8_t kSetAngles = 0x90;
+constexpr int kDiscreteBurstCount = 3;
 
 PodFrame encode(std::uint8_t command, long yaw = 0, long pitch = 0, std::uint32_t timestamp_ms = 0) {
     PodFrame frame(45, 0);
@@ -70,6 +99,11 @@ PodFrame encode(std::uint8_t command, long yaw = 0, long pitch = 0, std::uint32_
     return frame;
 }
 
+PodFrame encode_at(std::uint8_t command, long parameter1, long parameter2, Clock::time_point now) {
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
+    return encode(command, parameter1, parameter2, static_cast<std::uint32_t>(milliseconds.count()));
+}
+
 bool valid(const PodFrame& frame) {
     return frame.size() == 104 && frame[0] == 0x55 && frame[1] == 0xAA && frame[2] == 0x68 &&
            frame.back() == checksum(frame, 3);
@@ -78,6 +112,7 @@ bool valid(const PodFrame& frame) {
 PodTelemetry decode_shared(const PodFrame& frame) {
     const bool tracking = (frame[4] & 0x01) != 0;
     const int zoom = frame[76] & 0x03;
+    const char* modes[] = {"无", "背景锁定", "自主识别", "自动锁定"};
     const char* self_check = "未知";
     switch (frame[3]) {
         case 1: self_check = "正常"; break;
@@ -92,7 +127,13 @@ PodTelemetry decode_shared(const PodFrame& frame) {
     fields.emplace("工作状态字", std::int64_t{frame[4]});
     fields.emplace("视频推流已启用", (frame[4] & 0x80) != 0);
     fields.emplace("自动锁定已启用", frame[27] == 1);
+    fields.emplace("导引头模式", std::string(modes[(frame[76] >> 2) & 0x03]));
     fields.emplace("设备上电时长（ms）", std::int64_t{read_u32(frame, 99)});
+    std::int64_t target_count = 0;
+    for (std::size_t offset = 28; offset <= 64; offset += 12) {
+        target_count += frame[offset] != 0;
+    }
+    fields.emplace("有效目标数", target_count);
     if (zoom != 0) {
         fields.emplace("变倍（×）", std::int64_t{1} << (zoom - 1));
     }
@@ -112,6 +153,12 @@ PodTelemetry decode_shared(const PodFrame& frame) {
 
 namespace zhongke_frame {
 
+constexpr std::uint8_t kDetectionOn = 0x07;
+constexpr std::uint8_t kDetectionOff = 0x08;
+constexpr std::uint8_t kPointTrack = 0x0D;
+constexpr std::uint8_t kStopTrack = 0x0E;
+constexpr std::uint8_t kElectricLockOn = 0x30;
+constexpr std::uint8_t kElectricLockOff = 0x31;
 constexpr std::uint8_t kSetRate = 0x24;
 constexpr std::uint8_t kSetAngles = 0x26;
 
@@ -196,8 +243,64 @@ class FramePodDriver : public PodDriver {
 
     bool send(const PodFrame& frame, std::string& error) { return transport_->send(frame, error); }
 
+    bool send_repeat(const PodFrame& frame, int count, std::string& error) {
+        for (int index = 0; index < count; ++index) {
+            if (!send(frame, error)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool apply_non_motion(const PodCommand& command, Clock::time_point now, std::string& error) {
+        if (command.type == PodCommandType::LockClickTarget &&
+            !valid_normalized_point(command.targetX, command.targetY)) {
+            error = "点选目标坐标必须为 [0, 1] 范围内的有限数值";
+            return false;
+        }
+        if (!fresh(now)) {
+            error = "吊舱遥测未就绪";
+            return false;
+        }
+        switch (command.type) {
+            case PodCommandType::LockClickTarget: {
+                const auto point = normalized_to_top_left_px(command.targetX, command.targetY);
+                return lock_target(point.x, point.y, now, error);
+            }
+            case PodCommandType::UnlockTarget:
+                return unlock_target(now, error);
+            case PodCommandType::EnableDetection:
+                return set_detection(true, now, error);
+            case PodCommandType::DisableDetection:
+                return set_detection(false, now, error);
+            case PodCommandType::EnableElectricLock:
+                return set_electric_lock(true, now, error);
+            case PodCommandType::DisableElectricLock:
+                return set_electric_lock(false, now, error);
+            default:
+                error = "不支持的吊舱控制指令";
+                return false;
+        }
+    }
+
    private:
     virtual std::optional<PodTelemetry> decode(const PodFrame& frame) = 0;
+    virtual bool lock_target(long, long, Clock::time_point, std::string& error) {
+        error = "该型号不支持点选锁定";
+        return false;
+    }
+    virtual bool unlock_target(Clock::time_point, std::string& error) {
+        error = "该型号不支持取消锁定";
+        return false;
+    }
+    virtual bool set_detection(bool, Clock::time_point, std::string& error) {
+        error = "该型号不支持目标检测控制";
+        return false;
+    }
+    virtual bool set_electric_lock(bool, Clock::time_point, std::string& error) {
+        error = "该型号不支持电锁控制";
+        return false;
+    }
     virtual void on_telemetry_lost() {}
     virtual void after_receive(Clock::time_point) {}
 
@@ -224,6 +327,9 @@ class MovingPodDriver : public FramePodDriver {
     bool can_move() const override { return true; }
 
     bool apply(const PodCommand& command, Clock::time_point now, std::string& error) override {
+        if (is_non_motion_command(command.type)) {
+            return apply_non_motion(command, now, error);
+        }
         if (command.type == PodCommandType::SetRate) {
             if (!std::isfinite(command.yawRate_deg_s) || !std::isfinite(command.pitchRate_deg_s)) {
                 error = "吊舱转速必须是有限数值";
@@ -329,28 +435,47 @@ class AishengAsd2Driver final : public MovingPodDriver {
     bool set_rate(double yaw, double pitch, Clock::time_point now, std::string& error) override {
         const long raw_yaw = std::lround(yaw / 0.6);
         const long raw_pitch = std::lround(pitch / 0.6);
-        const auto frame = encode(aisheng_frame::kSetRate, raw_yaw, raw_pitch, now);
+        const auto frame = aisheng_frame::encode_at(aisheng_frame::kSetRate, raw_yaw, raw_pitch, now);
         if (raw_yaw == 0 && raw_pitch == 0) {
-            pending_.clear();
+            clear_pending();
             return send(frame, error);
         }
         return send_motion(frame, now, 500ms, error);
     }
 
     bool set_angles(double yaw, double pitch, Clock::time_point now, std::string& error) override {
-        const auto frame = encode(aisheng_frame::kSetAngles, std::lround(yaw * 100.0), std::lround(pitch * 100.0), now);
+        const auto frame = aisheng_frame::encode_at(aisheng_frame::kSetAngles, std::lround(yaw * 100.0),
+                                                     std::lround(pitch * 100.0), now);
         return send_motion(frame, now, 1s, error);
     }
 
-    static PodFrame encode(std::uint8_t command, long yaw, long pitch, Clock::time_point now) {
-        const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
-        return aisheng_frame::encode(command, yaw, pitch, static_cast<std::uint32_t>(milliseconds.count()));
+    bool lock_target(long x, long y, Clock::time_point now, std::string& error) override {
+        return send_motion(aisheng_frame::encode_at(aisheng_frame::kPointLock, x, y, now), now, 1s, error,
+                           aisheng_frame::kDiscreteBurstCount);
     }
 
-    bool send_motion(const PodFrame& frame, Clock::time_point now, Clock::duration expiry, std::string& error) {
-        pending_.clear();
+    bool unlock_target(Clock::time_point now, std::string& error) override {
+        clear_pending();
+        return send_repeat(aisheng_frame::encode_at(aisheng_frame::kCancelLock, 0, 0, now),
+                           aisheng_frame::kDiscreteBurstCount, error);
+    }
+
+    bool set_detection(bool enabled, Clock::time_point now, std::string& error) override {
+        const auto command = enabled ? aisheng_frame::kDetectionOn : aisheng_frame::kDetectionOff;
+        return send_repeat(aisheng_frame::encode_at(command, 0, 0, now), aisheng_frame::kDiscreteBurstCount, error);
+    }
+
+    bool set_electric_lock(bool enabled, Clock::time_point now, std::string& error) override {
+        clear_pending();
+        const auto command = enabled ? aisheng_frame::kElectricLockOn : aisheng_frame::kElectricLockOff;
+        return send_repeat(aisheng_frame::encode_at(command, 0, 0, now), aisheng_frame::kDiscreteBurstCount, error);
+    }
+
+    bool send_motion(const PodFrame& frame, Clock::time_point now, Clock::duration expiry, std::string& error,
+                     int send_count = 1) {
+        clear_pending();
         if (servo_state_ == ServoState::Ready) {
-            return send(frame, error);
+            return send_repeat(frame, send_count, error);
         }
         if (servo_state_ == ServoState::Unknown) {
             error = "艾晟伺服状态未知";
@@ -360,8 +485,15 @@ class AishengAsd2Driver final : public MovingPodDriver {
             return false;
         }
         pending_ = frame;
+        pending_send_count_ = send_count;
         pending_deadline_ = now + expiry;
         return true;
+    }
+
+    void clear_pending() {
+        pending_.clear();
+        pending_send_count_ = 0;
+        pending_deadline_ = Clock::time_point{};
     }
 
     bool request_unlock(Clock::time_point now, std::string& error) {
@@ -369,12 +501,13 @@ class AishengAsd2Driver final : public MovingPodDriver {
             return true;
         }
         next_unlock_ = now + 200ms;
-        return send(encode(aisheng_frame::kUnlock, 0, 0, now), error);
+        return send_repeat(aisheng_frame::encode_at(aisheng_frame::kElectricLockOff, 0, 0, now),
+                           aisheng_frame::kDiscreteBurstCount, error);
     }
 
     void on_telemetry_lost() override {
         servo_state_ = ServoState::Unknown;
-        pending_.clear();
+        clear_pending();
         next_unlock_ = Clock::time_point::min();
     }
 
@@ -383,19 +516,26 @@ class AishengAsd2Driver final : public MovingPodDriver {
             return;
         }
         if (now >= pending_deadline_ || !fresh(now) || servo_state_ == ServoState::Unknown) {
-            pending_.clear();
+            clear_pending();
             return;
         }
         std::string error;
         if (servo_state_ == ServoState::Locked) {
-            request_unlock(now, error);
-        } else if (send(pending_, error)) {
-            pending_.clear();
+            if (!request_unlock(now, error)) {
+                SPDLOG_WARN("艾晟解除电锁控制帧发送失败，取消待发指令：{}", error);
+                clear_pending();
+            }
+        } else {
+            if (!send_repeat(pending_, pending_send_count_, error)) {
+                SPDLOG_WARN("艾晟待发控制帧发送失败，取消剩余发送：{}", error);
+            }
+            clear_pending();
         }
     }
 
     ServoState servo_state_ = ServoState::Unknown;
     PodFrame pending_;
+    int pending_send_count_ = 0;
     Clock::time_point pending_deadline_{};
     Clock::time_point next_unlock_ = Clock::time_point::min();
 };
@@ -406,7 +546,10 @@ class JielianA2416aDriver final : public FramePodDriver {
 
     bool can_move() const override { return false; }
 
-    bool apply(const PodCommand&, Clock::time_point, std::string& error) override {
+    bool apply(const PodCommand& command, Clock::time_point now, std::string& error) override {
+        if (is_non_motion_command(command.type)) {
+            return apply_non_motion(command, now, error);
+        }
         error = "捷联 A2416A 不支持机械转动";
         return false;
     }
@@ -416,13 +559,27 @@ class JielianA2416aDriver final : public FramePodDriver {
         if (!aisheng_frame::valid(frame)) {
             return std::nullopt;
         }
-        auto telemetry = aisheng_frame::decode_shared(frame);
-        std::int64_t target_count = 0;
-        for (std::size_t offset = 28; offset <= 64; offset += 12) {
-            target_count += frame[offset] != 0;
-        }
-        telemetry.fields.emplace("有效目标数", target_count);
-        return telemetry;
+        return aisheng_frame::decode_shared(frame);
+    }
+
+    bool lock_target(long x, long y, Clock::time_point now, std::string& error) override {
+        return send_repeat(aisheng_frame::encode_at(aisheng_frame::kPointLock, x, y, now),
+                           aisheng_frame::kDiscreteBurstCount, error);
+    }
+
+    bool unlock_target(Clock::time_point now, std::string& error) override {
+        return send_repeat(aisheng_frame::encode_at(aisheng_frame::kCancelLock, 0, 0, now),
+                           aisheng_frame::kDiscreteBurstCount, error);
+    }
+
+    bool set_detection(bool enabled, Clock::time_point now, std::string& error) override {
+        const auto command = enabled ? aisheng_frame::kDetectionOn : aisheng_frame::kDetectionOff;
+        return send_repeat(aisheng_frame::encode_at(command, 0, 0, now), aisheng_frame::kDiscreteBurstCount, error);
+    }
+
+    bool set_electric_lock(bool, Clock::time_point, std::string& error) override {
+        error = "捷联 A2416A 不支持电锁控制";
+        return false;
     }
 };
 
@@ -443,6 +600,8 @@ class ZhongkeD80Driver final : public MovingPodDriver {
         auto& fields = telemetry.fields;
         const bool tracking = (frame[2] & 0x04) != 0;
         fields.emplace("跟踪有效", tracking);
+        fields.emplace("目标自动提示", (frame[2] & 0x08) != 0);
+        fields.emplace("电锁模式", (frame[3] & 0x02) != 0);
         fields.emplace("电机已使能", (frame[3] & 0x08) != 0);
         fields.emplace("变倍（×）", (frame[4] | ((frame[5] & 0x0F) << 8)) / 10.0);
         fields.emplace("俯仰角速度（°/s）", read_i16(frame, 22) / 100.0);
@@ -468,6 +627,26 @@ class ZhongkeD80Driver final : public MovingPodDriver {
     bool set_angles(double yaw, double pitch, Clock::time_point, std::string& error) override {
         return send(zhongke_frame::encode(zhongke_frame::kSetAngles, std::lround(yaw * 100.0),
                                           std::lround(pitch * 100.0)), error);
+    }
+
+    bool lock_target(long x, long y, Clock::time_point, std::string& error) override {
+        return send(zhongke_frame::encode(zhongke_frame::kPointTrack, x - kStandardImageWidth / 2,
+                                          y - kStandardImageHeight / 2),
+                    error);
+    }
+
+    bool unlock_target(Clock::time_point, std::string& error) override {
+        return send(zhongke_frame::encode(zhongke_frame::kStopTrack), error);
+    }
+
+    bool set_detection(bool enabled, Clock::time_point, std::string& error) override {
+        return send(zhongke_frame::encode(enabled ? zhongke_frame::kDetectionOn : zhongke_frame::kDetectionOff),
+                    error);
+    }
+
+    bool set_electric_lock(bool enabled, Clock::time_point, std::string& error) override {
+        return send(
+            zhongke_frame::encode(enabled ? zhongke_frame::kElectricLockOn : zhongke_frame::kElectricLockOff), error);
     }
 };
 

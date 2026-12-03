@@ -1,8 +1,11 @@
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "camera/camera_control_module.h"
 #include "camera/pod_driver.h"
@@ -16,29 +19,47 @@ using Clock = std::chrono::steady_clock;
 
 class FakePod final : public plane::camera::PodDriver {
    public:
-    bool can_move() const override { return true; }
+    explicit FakePod(bool movable = true) : movable(movable) {}
+
+    bool can_move() const override { return movable; }
     bool start(std::string&) override { return true; }
     std::optional<plane::camera::PodTelemetry> tick(Clock::time_point) override {
         std::lock_guard<std::mutex> lock(mutex);
         if (!telemetry_enabled) return std::nullopt;
         return plane::camera::PodTelemetry{{{"俯仰角（°）", 5.0}}};
     }
-    bool apply(const plane::model::PodCommand& command, Clock::time_point, std::string&) override {
+    bool apply(const plane::model::PodCommand& command, Clock::time_point, std::string& error) override {
         std::lock_guard<std::mutex> lock(mutex);
-        if (command.pitchRate_deg_s != 0.0 || command.yawRate_deg_s != 0.0) {
-            ++moving;
-        } else {
-            ++stops;
+        applied.push_back(command.type);
+        if (failed.count(command.type) != 0) {
+            error = failure;
+            return false;
+        }
+        if (command.type == plane::model::PodCommandType::SetRate) {
+            if (command.pitchRate_deg_s != 0.0 || command.yawRate_deg_s != 0.0) {
+                ++moving;
+            } else {
+                ++stops;
+            }
         }
         return true;
     }
     void stop() override {}
 
     std::mutex mutex;
+    bool movable = true;
     bool telemetry_enabled = true;
     int moving = 0;
     int stops = 0;
+    std::vector<plane::model::PodCommandType> applied;
+    std::set<plane::model::PodCommandType> failed;
+    std::string failure = "模拟吊舱拒绝指令";
 };
+
+int count_applied(FakePod& pod, plane::model::PodCommandType type) {
+    std::lock_guard<std::mutex> lock(pod.mutex);
+    return static_cast<int>(std::count(pod.applied.begin(), pod.applied.end(), type));
+}
 
 template <typename Predicate>
 bool wait_for(Predicate predicate, Clock::duration timeout = 1500ms) {
@@ -137,14 +158,129 @@ int main() {
         pod->telemetry_enabled = true;
     }
     if (!wait_for([&] { return camera.pod_state()->connected; })) return 21;
+
+    int before_detection = 0;
+    {
+        std::lock_guard<std::mutex> lock(pod->mutex);
+        before_detection = pod->moving;
+    }
+    camera.submit_command(rate, Clock::now());
+    if (!wait_for([&] {
+            std::lock_guard<std::mutex> lock(pod->mutex);
+            return pod->moving > before_detection;
+        })) {
+        return 22;
+    }
+    plane::model::PodCommand detection;
+    detection.type = plane::model::PodCommandType::EnableDetection;
+    camera.submit_command(detection, Clock::now());
+    if (!wait_for([&] { return count_applied(*pod, detection.type) == 1; })) return 23;
+    int after_detection = 0;
+    {
+        std::lock_guard<std::mutex> lock(pod->mutex);
+        after_detection = pod->moving;
+    }
+    if (!wait_for([&] {
+            std::lock_guard<std::mutex> lock(pod->mutex);
+            return pod->moving > after_detection;
+        }, 250ms)) {
+        return 24;
+    }
+
+    detection.type = plane::model::PodCommandType::DisableDetection;
+    camera.submit_command(detection, Clock::now());
+    if (!wait_for([&] { return count_applied(*pod, detection.type) == 1; })) return 25;
+    int after_detection_disabled = 0;
+    {
+        std::lock_guard<std::mutex> lock(pod->mutex);
+        after_detection_disabled = pod->moving;
+    }
+    if (!wait_for([&] {
+            std::lock_guard<std::mutex> lock(pod->mutex);
+            return pod->moving > after_detection_disabled;
+        }, 250ms)) {
+        return 26;
+    }
+
+    plane::model::PodCommand lock_target;
+    lock_target.type = plane::model::PodCommandType::LockClickTarget;
+    lock_target.targetX = 0.5;
+    lock_target.targetY = 0.5;
+    const auto stops_rate = [&](const plane::model::PodCommand& command) {
+        int before_rate = 0;
+        {
+            std::lock_guard<std::mutex> lock(pod->mutex);
+            before_rate = pod->moving;
+        }
+        camera.submit_command(rate, Clock::now());
+        if (!wait_for([&] {
+                std::lock_guard<std::mutex> lock(pod->mutex);
+                return pod->moving > before_rate;
+            })) {
+            return false;
+        }
+        camera.submit_command(command, Clock::now());
+        if (!wait_for([&] { return count_applied(*pod, command.type) == 1; })) return false;
+        int after_command = 0;
+        {
+            std::lock_guard<std::mutex> lock(pod->mutex);
+            after_command = pod->moving;
+        }
+        std::this_thread::sleep_for(180ms);
+        std::lock_guard<std::mutex> lock(pod->mutex);
+        return pod->moving == after_command;
+    };
+    if (!stops_rate(lock_target)) return 27;
+    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::UnlockTarget})) return 28;
+    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::EnableElectricLock})) return 29;
+    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::DisableElectricLock})) return 30;
     camera.stop();
-    if (camera.pod_state()->connected || pod->moving != movement_count) return 22;
+    {
+        std::lock_guard<std::mutex> lock(pod->mutex);
+        if (camera.pod_state()->connected || pod->moving < movement_count) return 31;
+    }
+
+    auto fixed = std::make_unique<FakePod>(false);
+    auto* fixed_pod = fixed.get();
+    fixed_pod->failed.insert(plane::model::PodCommandType::EnableElectricLock);
+    fixed_pod->failure = "捷联 A2416A 不支持电锁控制";
+    auto fixed_config = config;
+    fixed_config.pod_model = "jielian_a2416a";
+    plane::camera::CameraControlModule fixed_camera(fixed_config, std::move(fixed));
+    if (!fixed_camera.init() || !fixed_camera.start() ||
+        !wait_for([&] { return fixed_camera.pod_state()->connected; })) {
+        return 32;
+    }
+    fixed_camera.submit_command(plane::model::PodCommand{plane::model::PodCommandType::ZeroPitch}, Clock::now());
+    if (!wait_for([&] {
+            const auto state = fixed_camera.pod_state();
+            const auto hint = state->fields.find("控制提示");
+            return hint != state->fields.end() && std::get<std::string>(hint->second) == "该型号不支持机械转向";
+        }) ||
+        count_applied(*fixed_pod, plane::model::PodCommandType::ZeroPitch) != 0) {
+        return 33;
+    }
+    fixed_camera.submit_command(lock_target, Clock::now());
+    if (!wait_for([&] { return count_applied(*fixed_pod, lock_target.type) == 1; })) return 34;
+    plane::model::PodCommand electric_lock;
+    electric_lock.type = plane::model::PodCommandType::EnableElectricLock;
+    fixed_camera.submit_command(electric_lock, Clock::now());
+    if (!wait_for([&] {
+            const auto state = fixed_camera.pod_state();
+            const auto hint = state->fields.find("控制提示");
+            return hint != state->fields.end() &&
+                   std::get<std::string>(hint->second) == "捷联 A2416A 不支持电锁控制";
+        }) ||
+        count_applied(*fixed_pod, electric_lock.type) != 1) {
+        return 35;
+    }
+    fixed_camera.stop();
 
     auto unavailable_config = config;
     unavailable_config.pod_local_ip = "192.0.2.1";
     unavailable_config.pod_control_url = "udp://192.0.2.2:8001";
     plane::camera::CameraControlModule unavailable(unavailable_config);
-    if (!unavailable.init() || !unavailable.start()) return 23;
+    if (!unavailable.init() || !unavailable.start()) return 36;
     if (!wait_for([&] {
             const auto state = unavailable.pod_state();
             if (!state) return false;
@@ -152,7 +288,7 @@ int main() {
             return !state->connected && hint != state->fields.end() &&
                    std::get<std::string>(hint->second).find("吊舱控制无法使用") != std::string::npos;
         })) {
-        return 24;
+        return 37;
     }
     unavailable.stop();
     return 0;

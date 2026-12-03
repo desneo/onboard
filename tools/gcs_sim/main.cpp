@@ -130,6 +130,12 @@ void print_usage() {
         "  --pod-zero-pitch                   俯仰归零\n"
         "  --pod-zero-yaw                     偏航归零\n"
         "  --pod-angles <pitch,yaw>           指定机械俯仰角、偏航角 (度)\n"
+        "  --pod-lock-click-target <x,y>      按归一化图像坐标点选锁定目标\n"
+        "  --pod-unlock-target                取消目标锁定\n"
+        "  --pod-enable-detection             开启目标检测\n"
+        "  --pod-disable-detection            关闭目标检测\n"
+        "  --pod-enable-electric-lock         打开电锁\n"
+        "  --pod-disable-electric-lock        关闭电锁\n"
         "\n"
         "任务 (按出现顺序发往 sendToPlane/<plane-id>):\n"
         "  --anti-uav               下发反无人机中制导任务 (TaskAction=Start)\n"
@@ -232,6 +238,39 @@ Action parse_pod_action(const std::string& option, const std::string& value) {
     return action;
 }
 
+Action parse_pod_lock_click_target(const std::string& value) {
+    std::stringstream stream(value);
+    std::vector<std::string> fields;
+    std::string field;
+    while (std::getline(stream, field, ',')) {
+        fields.push_back(field);
+    }
+    if (fields.size() != 2 || value.empty() || value.back() == ',') {
+        throw std::invalid_argument("--pod-lock-click-target 格式应为 x,y");
+    }
+    const auto parse_coordinate = [](const std::string& text, const char* name) {
+        std::size_t end = 0;
+        double coordinate = 0.0;
+        try {
+            coordinate = std::stod(text, &end);
+        } catch (const std::exception&) {
+            throw std::invalid_argument(std::string("--pod-lock-click-target ") + name +
+                                        " 必须为 [0, 1] 范围内的有限数值");
+        }
+        if (end != text.size() || !std::isfinite(coordinate) || coordinate < 0.0 || coordinate > 1.0) {
+            throw std::invalid_argument(std::string("--pod-lock-click-target ") + name +
+                                        " 必须为 [0, 1] 范围内的有限数值");
+        }
+        return coordinate;
+    };
+
+    Action action{ActionKind::PodCommand, {}, {}};
+    action.pod.type = plane::model::PodCommandType::LockClickTarget;
+    action.pod.targetX = parse_coordinate(fields[0], "x");
+    action.pod.targetY = parse_coordinate(fields[1], "y");
+    return action;
+}
+
 Options parse_options(int argc, char** argv) {
     Options options;
     std::string pending_task_code = "AntiUav";
@@ -323,6 +362,25 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--pod-angles" || arg == "--pod-rate" || arg == "--pod-rate-timeout") {
             if (i + 1 >= argc) throw std::invalid_argument(arg + " 缺少参数");
             options.actions.push_back(parse_pod_action(arg, argv[++i]));
+        } else if (arg == "--pod-lock-click-target") {
+            if (i + 1 >= argc) throw std::invalid_argument(arg + " 缺少参数");
+            options.actions.push_back(parse_pod_lock_click_target(argv[++i]));
+        } else if (arg == "--pod-unlock-target" || arg == "--pod-enable-detection" ||
+                   arg == "--pod-disable-detection" || arg == "--pod-enable-electric-lock" ||
+                   arg == "--pod-disable-electric-lock") {
+            Action action{ActionKind::PodCommand, {}, {}};
+            if (arg == "--pod-unlock-target") {
+                action.pod.type = plane::model::PodCommandType::UnlockTarget;
+            } else if (arg == "--pod-enable-detection") {
+                action.pod.type = plane::model::PodCommandType::EnableDetection;
+            } else if (arg == "--pod-disable-detection") {
+                action.pod.type = plane::model::PodCommandType::DisableDetection;
+            } else if (arg == "--pod-enable-electric-lock") {
+                action.pod.type = plane::model::PodCommandType::EnableElectricLock;
+            } else {
+                action.pod.type = plane::model::PodCommandType::DisableElectricLock;
+            }
+            options.actions.push_back(action);
         } else if (arg == "--anti-uav") {
             options.actions.push_back({ActionKind::Task, pending_task_code, "Start"});
         } else if (arg == "--stop-task") {

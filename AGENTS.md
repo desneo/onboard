@@ -10,6 +10,7 @@
 | [机载与 PX4 末制导协议](../common/docs/onboard-px4-terminal-guidance.md) | 末制导 uORB、MAVLink 负载和状态机 | 修改或联调中末制导交班 |
 | `docs/ARCHITECTURE.md` | 架构、目录、编码、依赖和交付规范 | 修改代码、结构、依赖或构建系统 |
 | `docs/TESTING.md` | 测试环境、场景、方法和通过标准 | 测试、仿真、多机启动与验证、板端联调和验收 |
+| `docs/POD_PROTOCOLS.md` | 导引头厂商协议来源、指令映射和仿真边界 | 修改或联调吊舱控制与遥测 |
 
 ## Git 规范
 

@@ -117,6 +117,10 @@ ZenohTransport 管理原生 queryable 的生命周期和带超时的 get。`Comm
 
 `PodCommand` 使用指定飞机单播，Communication 校验报文并向 Camera 交接指令，设备 I/O 在 Camera 工作线程执行。Communication 读取 Camera 与 Task Execution Engine（经 `MidcourseStateProvider`）的最新快照，按必填的 `camera.pod_state_report_hz` 配置频率向 `sendToStation` 分别上报 `PodState` 和中制导阶段的 `MidcourseState`；无吊舱配置时仍可独立上报 `MidcourseState`。
 
+Camera 只对机械指令检查 `PodDriver::can_move()`；点选、取消、检测和电锁指令由型号驱动判断能力。
+艾晟和捷联按厂商要求将离散控制帧同步发送三次，中科触发式控制帧发送一次。驱动映射和协议来源见
+[`POD_PROTOCOLS.md`](POD_PROTOCOLS.md)。
+
 型号驱动只在 `decode` 验证成功后将原始状态帧提交给转发器，因此一次 tick 内的多个有效帧
 会逐帧输出，而非只转发 `PodState` 保留的最新遥测。转发器使用独立工作线程和有界队列；
 目的链路打开、重试、部分串口写入和丢帧统计不阻塞 Camera 工作线程。失败会清理过期队列并限频记录中文日志，

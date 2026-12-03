@@ -78,8 +78,22 @@ bool to_payload(const plane::model::PodCommand& value, std::string& out, std::st
                 payload["pitch_deg"] = value.pitch_deg;
                 payload["yaw_deg"] = value.yaw_deg;
                 break;
+            case PodCommandType::LockClickTarget:
+                if (!std::isfinite(value.targetX) || !std::isfinite(value.targetY) || value.targetX < 0.0 ||
+                    value.targetX > 1.0 || value.targetY < 0.0 || value.targetY > 1.0) {
+                    error = "PodCommand.targetX/targetY 必须为 [0, 1] 范围内的有限数值";
+                    return false;
+                }
+                payload["targetX"] = value.targetX;
+                payload["targetY"] = value.targetY;
+                break;
             case PodCommandType::ZeroPitch:
             case PodCommandType::ZeroYaw:
+            case PodCommandType::UnlockTarget:
+            case PodCommandType::EnableDetection:
+            case PodCommandType::DisableDetection:
+            case PodCommandType::EnableElectricLock:
+            case PodCommandType::DisableElectricLock:
                 break;
             default:
                 error = "未知 PodCommandType";
@@ -125,8 +139,22 @@ bool from_payload(const std::string& payload, plane::model::PodCommand& out, std
                     return false;
                 }
                 break;
+            case PodCommandType::LockClickTarget:
+                if (!read_number("targetX", value.targetX) || !read_number("targetY", value.targetY)) {
+                    return false;
+                }
+                if (value.targetX < 0.0 || value.targetX > 1.0 || value.targetY < 0.0 || value.targetY > 1.0) {
+                    error = "PodCommand.targetX/targetY 必须在 [0, 1] 范围内";
+                    return false;
+                }
+                break;
             case PodCommandType::ZeroPitch:
             case PodCommandType::ZeroYaw:
+            case PodCommandType::UnlockTarget:
+            case PodCommandType::EnableDetection:
+            case PodCommandType::DisableDetection:
+            case PodCommandType::EnableElectricLock:
+            case PodCommandType::DisableElectricLock:
                 break;
         }
         out = value;

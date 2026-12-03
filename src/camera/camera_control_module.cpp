@@ -27,6 +27,49 @@ bool is_stop(const model::PodCommand& command) {
     return is_rate(command) && command.pitchRate_deg_s == 0.0 && command.yawRate_deg_s == 0.0;
 }
 
+bool is_motion_command(const model::PodCommand& command) {
+    return command.type == model::PodCommandType::SetRate || command.type == model::PodCommandType::ZeroPitch ||
+           command.type == model::PodCommandType::ZeroYaw || command.type == model::PodCommandType::SetAngles;
+}
+
+bool is_detection_command(const model::PodCommand& command) {
+    return command.type == model::PodCommandType::EnableDetection ||
+           command.type == model::PodCommandType::DisableDetection;
+}
+
+bool stops_active_rate_before_apply(const model::PodCommand& command) {
+    return command.type == model::PodCommandType::LockClickTarget ||
+           command.type == model::PodCommandType::UnlockTarget ||
+           command.type == model::PodCommandType::EnableElectricLock ||
+           command.type == model::PodCommandType::DisableElectricLock;
+}
+
+void log_discrete_command(const std::string& pod_model, const model::PodCommand& command) {
+    switch (command.type) {
+        case model::PodCommandType::LockClickTarget:
+            SPDLOG_INFO("吊舱点选锁定目标: pod_model={} targetX={:.4f} targetY={:.4f}", pod_model, command.targetX,
+                        command.targetY);
+            break;
+        case model::PodCommandType::UnlockTarget:
+            SPDLOG_INFO("吊舱取消目标锁定: pod_model={}", pod_model);
+            break;
+        case model::PodCommandType::EnableDetection:
+            SPDLOG_INFO("吊舱开启目标检测: pod_model={}", pod_model);
+            break;
+        case model::PodCommandType::DisableDetection:
+            SPDLOG_INFO("吊舱关闭目标检测: pod_model={}", pod_model);
+            break;
+        case model::PodCommandType::EnableElectricLock:
+            SPDLOG_INFO("吊舱打开电锁: pod_model={}", pod_model);
+            break;
+        case model::PodCommandType::DisableElectricLock:
+            SPDLOG_INFO("吊舱关闭电锁: pod_model={}", pod_model);
+            break;
+        default:
+            break;
+    }
+}
+
 }  // namespace
 
 CameraControlModule::CameraControlModule(const core::AppConfig& config) : CameraControlModule(config, nullptr) {}
@@ -187,7 +230,7 @@ void CameraControlModule::worker_loop() {
             if (is_rate(input.command) && !is_stop(input.command) && now - input.received_at >= kRateTimeout) {
                 continue;
             }
-            if (!driver_->can_move()) {
+            if (is_motion_command(input.command) && !driver_->can_move()) {
                 set_control_error("该型号不支持机械转向");
                 continue;
             }
@@ -198,16 +241,24 @@ void CameraControlModule::worker_loop() {
             if (is_stop(input.command)) {
                 active_rate.reset();
             }
+            // 点选、取消和电锁命令一旦进入执行阶段就终止旧速度流。即使设备发送过程中失败，也不得恢复
+            // 先前的速度重发，以免部分生效的锁定或电锁动作被覆盖。
+            if (stops_active_rate_before_apply(input.command)) {
+                active_rate.reset();
+            }
             std::string error;
             if (!driver_->apply(input.command, now, error)) {
                 set_control_error(std::move(error));
                 continue;
             }
             set_control_error({});
-            active_rate.reset();
-            if (is_rate(input.command) && !is_stop(input.command)) {
-                active_rate = input;
-                last_rate_sent = now;
+            log_discrete_command(config_.pod_model, input.command);
+            if (!is_detection_command(input.command)) {
+                active_rate.reset();
+                if (is_rate(input.command) && !is_stop(input.command)) {
+                    active_rate = input;
+                    last_rate_sent = now;
+                }
             }
         }
         if (active_rate && now - last_rate_sent >= kRatePeriod) {

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -348,6 +349,56 @@ int main() {
     require(!from_payload(R"({"type":"SetRate","pitchRate_deg_s":1e999,"yawRate_deg_s":0})", decoded_pod_command,
                           error),
             "接受超出表示范围的吊舱角速度");
+    require(!from_payload(R"({"type":"LockClickTarget","targetX":0.5})", decoded_pod_command, error),
+            "接受缺少 targetY 的点选锁定指令");
+    require(!from_payload(R"({"type":"LockClickTarget","targetX":true,"targetY":0.5})", decoded_pod_command,
+                          error),
+            "接受布尔值作为 targetX");
+    require(!from_payload(R"({"type":"LockClickTarget","targetX":"0.5","targetY":0.5})", decoded_pod_command,
+                          error),
+            "接受字符串作为 targetX");
+    require(!from_payload(R"({"type":"LockClickTarget","targetX":null,"targetY":0.5})", decoded_pod_command,
+                          error),
+            "接受 null 作为 targetX");
+    require(!from_payload(R"({"type":"LockClickTarget","targetX":-0.001,"targetY":0.5})", decoded_pod_command,
+                          error),
+            "接受小于零的 targetX");
+    require(!from_payload(R"({"type":"LockClickTarget","targetX":0.5,"targetY":1.001})", decoded_pod_command,
+                          error),
+            "接受大于一的 targetY");
+
+    const std::vector<PodCommand> new_pod_commands{
+        [] {
+            PodCommand command;
+            command.type = PodCommandType::LockClickTarget;
+            command.targetX = 0.25;
+            command.targetY = 0.75;
+            return command;
+        }(),
+        PodCommand{PodCommandType::UnlockTarget},
+        PodCommand{PodCommandType::EnableDetection},
+        PodCommand{PodCommandType::DisableDetection},
+        PodCommand{PodCommandType::EnableElectricLock},
+        PodCommand{PodCommandType::DisableElectricLock},
+    };
+    for (const auto& command : new_pod_commands) {
+        std::string payload;
+        PodCommand round_trip;
+        require(to_payload(command, payload, error) && from_payload(payload, round_trip, error),
+                "新增吊舱指令 JSON 往返失败");
+        require(round_trip.type == command.type && round_trip.targetX == command.targetX &&
+                    round_trip.targetY == command.targetY,
+                "新增吊舱指令 JSON 往返结果错误");
+    }
+    PodCommand invalid_target;
+    invalid_target.type = PodCommandType::LockClickTarget;
+    invalid_target.targetX = std::numeric_limits<double>::infinity();
+    invalid_target.targetY = 0.5;
+    std::string invalid_target_payload;
+    require(!to_payload(invalid_target, invalid_target_payload, error), "序列化接受非有限 targetX");
+    invalid_target.targetX = 0.5;
+    invalid_target.targetY = -0.01;
+    require(!to_payload(invalid_target, invalid_target_payload, error), "序列化接受越界 targetY");
 
     const Message zero_pitch{"pod-station", "zero-pitch", MessageType::PodCommand, R"({"type":"ZeroPitch"})"};
     const Message zero_yaw{"pod-station", "zero-yaw", MessageType::PodCommand, R"({"type":"ZeroYaw"})"};
@@ -357,10 +408,29 @@ int main() {
                          encode_envelope({"pod-station", "bad-angle", MessageType::PodCommand,
                                           R"({"type":"SetAngles","pitch_deg":3})"}), error),
             error);
+    require(observer.put(command_topic,
+                         encode_envelope({"pod-station", "bad-target", MessageType::PodCommand,
+                                          R"({"type":"LockClickTarget","targetX":0.5,"targetY":false})"}),
+                         error),
+            error);
     send_and_wait_for_ack(zero_pitch);
     send_and_wait_for_ack(zero_pitch);
     send_and_wait_for_ack({"another-pod-station", zero_pitch.messageId, MessageType::PodCommand, zero_pitch.payload});
     send_and_wait_for_ack(zero_yaw);
+
+    const std::vector<Message> new_pod_messages{
+        {"pod-station", "lock-click-target", MessageType::PodCommand,
+         R"({"type":"LockClickTarget","targetX":0.25,"targetY":0.75})"},
+        {"pod-station", "unlock-target", MessageType::PodCommand, R"({"type":"UnlockTarget"})"},
+        {"pod-station", "enable-detection", MessageType::PodCommand, R"({"type":"EnableDetection"})"},
+        {"pod-station", "disable-detection", MessageType::PodCommand, R"({"type":"DisableDetection"})"},
+        {"pod-station", "enable-electric-lock", MessageType::PodCommand, R"({"type":"EnableElectricLock"})"},
+        {"pod-station", "disable-electric-lock", MessageType::PodCommand, R"({"type":"DisableElectricLock"})"},
+    };
+    for (const auto& message : new_pod_messages) {
+        send_and_wait_for_ack(message);
+        send_and_wait_for_ack(message);
+    }
 
     auto publish_rate = [&](const std::string& id, double pitch, double yaw) {
         Message message{"pod-station", id, MessageType::PodCommand, {}};
@@ -376,19 +446,30 @@ int main() {
         std::unique_lock<std::mutex> lock(mutex);
         require(changed.wait_for(lock, std::chrono::seconds(4), [&]() { return pod_states.size() >= 3; }),
                 "缺少周期吊舱状态");
-        require(camera.commands.size() == 6 && camera.commands[0].type == PodCommandType::ZeroPitch &&
+        require(camera.commands.size() == 12 && camera.commands[0].type == PodCommandType::ZeroPitch &&
                     camera.commands[1].type == PodCommandType::ZeroPitch &&
                     camera.commands[2].type == PodCommandType::ZeroYaw &&
-                    camera.commands[3].type == PodCommandType::SetRate && camera.commands[3].pitchRate_deg_s == 2.5 &&
-                    camera.commands[3].yawRate_deg_s == -3.5 && camera.commands[4].type == PodCommandType::SetRate &&
-                    camera.commands[4].pitchRate_deg_s == 0.0 && camera.commands[4].yawRate_deg_s == 0.0 &&
-                    camera.commands[5].type == PodCommandType::SetAngles && camera.commands[5].pitch_deg == -12.0 &&
-                    camera.commands[5].yaw_deg == 20.0 && camera.received_times[3] >= before_rate &&
-                    camera.received_times[4] >= camera.received_times[3],
+                    camera.commands[3].type == PodCommandType::LockClickTarget &&
+                    camera.commands[3].targetX == 0.25 && camera.commands[3].targetY == 0.75 &&
+                    camera.commands[4].type == PodCommandType::UnlockTarget &&
+                    camera.commands[5].type == PodCommandType::EnableDetection &&
+                    camera.commands[6].type == PodCommandType::DisableDetection &&
+                    camera.commands[7].type == PodCommandType::EnableElectricLock &&
+                    camera.commands[8].type == PodCommandType::DisableElectricLock &&
+                    camera.commands[9].type == PodCommandType::SetRate && camera.commands[9].pitchRate_deg_s == 2.5 &&
+                    camera.commands[9].yawRate_deg_s == -3.5 && camera.commands[10].type == PodCommandType::SetRate &&
+                    camera.commands[10].pitchRate_deg_s == 0.0 && camera.commands[10].yawRate_deg_s == 0.0 &&
+                    camera.commands[11].type == PodCommandType::SetAngles && camera.commands[11].pitch_deg == -12.0 &&
+                    camera.commands[11].yaw_deg == 20.0 && camera.received_times[9] >= before_rate &&
+                    camera.received_times[10] >= camera.received_times[9],
                 "吊舱指令单播、解码、去重或顺序有误");
         require(ack_ids == std::vector<std::string>{"command-message", "task-message", "command-message",
                                                     "task-message", "self-check", "self-check", "zero-pitch",
-                                                    "zero-pitch", "zero-pitch", "zero-yaw", "angles"},
+                                                    "zero-pitch", "zero-pitch", "zero-yaw", "lock-click-target",
+                                                    "lock-click-target", "unlock-target", "unlock-target",
+                                                    "enable-detection", "enable-detection", "disable-detection",
+                                                    "disable-detection", "enable-electric-lock", "enable-electric-lock",
+                                                    "disable-electric-lock", "disable-electric-lock", "angles"},
                 "飞行控制或吊舱指令回执有误");
         require(command_count == 1 && task_count == 1, "吊舱操作误入飞行指令或任务流程");
         require(pod_states.back().planeId == expected_pod_state.planeId &&
