@@ -131,6 +131,7 @@ void print_usage() {
         "  --pod-zero-yaw                     偏航归零\n"
         "  --pod-angles <pitch,yaw>           指定机械俯仰角、偏航角 (度)\n"
         "  --pod-lock-click-target <x,y>      按归一化图像坐标点选锁定目标\n"
+        "  --pod-auto-lock-target             自动锁定目标\n"
         "  --pod-unlock-target                取消目标锁定\n"
         "  --pod-enable-detection             开启目标检测\n"
         "  --pod-disable-detection            关闭目标检测\n"
@@ -365,11 +366,14 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--pod-lock-click-target") {
             if (i + 1 >= argc) throw std::invalid_argument(arg + " 缺少参数");
             options.actions.push_back(parse_pod_lock_click_target(argv[++i]));
-        } else if (arg == "--pod-unlock-target" || arg == "--pod-enable-detection" ||
+        } else if (arg == "--pod-auto-lock-target" || arg == "--pod-unlock-target" ||
+                   arg == "--pod-enable-detection" ||
                    arg == "--pod-disable-detection" || arg == "--pod-enable-electric-lock" ||
                    arg == "--pod-disable-electric-lock") {
             Action action{ActionKind::PodCommand, {}, {}};
-            if (arg == "--pod-unlock-target") {
+            if (arg == "--pod-auto-lock-target") {
+                action.pod.type = plane::model::PodCommandType::AutoLockTarget;
+            } else if (arg == "--pod-unlock-target") {
                 action.pod.type = plane::model::PodCommandType::UnlockTarget;
             } else if (arg == "--pod-enable-detection") {
                 action.pod.type = plane::model::PodCommandType::EnableDetection;

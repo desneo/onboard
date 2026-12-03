@@ -28,7 +28,8 @@ struct PixelPoint {
 };
 
 bool is_non_motion_command(PodCommandType type) {
-    return type == PodCommandType::LockClickTarget || type == PodCommandType::UnlockTarget ||
+    return type == PodCommandType::LockClickTarget || type == PodCommandType::AutoLockTarget ||
+           type == PodCommandType::UnlockTarget ||
            type == PodCommandType::EnableDetection || type == PodCommandType::DisableDetection ||
            type == PodCommandType::EnableElectricLock || type == PodCommandType::DisableElectricLock;
 }
@@ -79,6 +80,8 @@ namespace aisheng_frame {
 constexpr std::uint8_t kElectricLockOn = 0xE9;
 constexpr std::uint8_t kElectricLockOff = 0x9E;
 constexpr std::uint8_t kPointLock = 0xB7;
+constexpr std::uint8_t kAutoLock = 0x5F;
+constexpr std::uint8_t kAutoLockOff = 0xF5;
 constexpr std::uint8_t kCancelLock = 0x8E;
 constexpr std::uint8_t kDetectionOn = 0x3F;
 constexpr std::uint8_t kDetectionOff = 0xF3;
@@ -156,6 +159,7 @@ namespace zhongke_frame {
 constexpr std::uint8_t kDetectionOn = 0x07;
 constexpr std::uint8_t kDetectionOff = 0x08;
 constexpr std::uint8_t kPointTrack = 0x0D;
+constexpr std::uint8_t kAutoTrack = 0x0F;
 constexpr std::uint8_t kStopTrack = 0x0E;
 constexpr std::uint8_t kElectricLockOn = 0x30;
 constexpr std::uint8_t kElectricLockOff = 0x31;
@@ -267,6 +271,8 @@ class FramePodDriver : public PodDriver {
                 const auto point = normalized_to_top_left_px(command.targetX, command.targetY);
                 return lock_target(point.x, point.y, now, error);
             }
+            case PodCommandType::AutoLockTarget:
+                return auto_lock_target(now, error);
             case PodCommandType::UnlockTarget:
                 return unlock_target(now, error);
             case PodCommandType::EnableDetection:
@@ -287,6 +293,10 @@ class FramePodDriver : public PodDriver {
     virtual std::optional<PodTelemetry> decode(const PodFrame& frame) = 0;
     virtual bool lock_target(long, long, Clock::time_point, std::string& error) {
         error = "该型号不支持点选锁定";
+        return false;
+    }
+    virtual bool auto_lock_target(Clock::time_point, std::string& error) {
+        error = "该型号不支持自动锁定";
         return false;
     }
     virtual bool unlock_target(Clock::time_point, std::string& error) {
@@ -433,6 +443,9 @@ class AishengAsd2Driver final : public MovingPodDriver {
     }
 
     bool set_rate(double yaw, double pitch, Clock::time_point now, std::string& error) override {
+        if (!prepare_manual_command(now, error)) {
+            return false;
+        }
         const long raw_yaw = std::lround(yaw / 0.6);
         const long raw_pitch = std::lround(pitch / 0.6);
         const auto frame = aisheng_frame::encode_at(aisheng_frame::kSetRate, raw_yaw, raw_pitch, now);
@@ -444,38 +457,69 @@ class AishengAsd2Driver final : public MovingPodDriver {
     }
 
     bool set_angles(double yaw, double pitch, Clock::time_point now, std::string& error) override {
+        if (!prepare_manual_command(now, error)) {
+            return false;
+        }
         const auto frame = aisheng_frame::encode_at(aisheng_frame::kSetAngles, std::lround(yaw * 100.0),
                                                      std::lround(pitch * 100.0), now);
         return send_motion(frame, now, 1s, error);
     }
 
     bool lock_target(long x, long y, Clock::time_point now, std::string& error) override {
+        if (!prepare_manual_command(now, error)) {
+            return false;
+        }
         return send_motion(aisheng_frame::encode_at(aisheng_frame::kPointLock, x, y, now), now, 1s, error,
                            aisheng_frame::kDiscreteBurstCount);
     }
 
+    bool auto_lock_target(Clock::time_point now, std::string& error) override {
+        if (!send_repeat(aisheng_frame::encode_at(aisheng_frame::kDetectionOn, 0, 0, now),
+                         aisheng_frame::kDiscreteBurstCount, error)) {
+            return false;
+        }
+        return send_motion(aisheng_frame::encode_at(aisheng_frame::kAutoLock, 0, 0, now), now, 1s, error,
+                           aisheng_frame::kDiscreteBurstCount, true);
+    }
+
     bool unlock_target(Clock::time_point now, std::string& error) override {
         clear_pending();
+        if (!exit_auto_lock(now, error, true)) {
+            return false;
+        }
         return send_repeat(aisheng_frame::encode_at(aisheng_frame::kCancelLock, 0, 0, now),
                            aisheng_frame::kDiscreteBurstCount, error);
     }
 
     bool set_detection(bool enabled, Clock::time_point now, std::string& error) override {
+        if (!enabled) {
+            clear_pending();
+            if (!exit_auto_lock(now, error)) {
+                return false;
+            }
+        }
         const auto command = enabled ? aisheng_frame::kDetectionOn : aisheng_frame::kDetectionOff;
         return send_repeat(aisheng_frame::encode_at(command, 0, 0, now), aisheng_frame::kDiscreteBurstCount, error);
     }
 
     bool set_electric_lock(bool enabled, Clock::time_point now, std::string& error) override {
         clear_pending();
+        if (enabled && !exit_auto_lock(now, error)) {
+            return false;
+        }
         const auto command = enabled ? aisheng_frame::kElectricLockOn : aisheng_frame::kElectricLockOff;
         return send_repeat(aisheng_frame::encode_at(command, 0, 0, now), aisheng_frame::kDiscreteBurstCount, error);
     }
 
     bool send_motion(const PodFrame& frame, Clock::time_point now, Clock::duration expiry, std::string& error,
-                     int send_count = 1) {
+                     int send_count = 1, bool enters_auto_lock = false) {
         clear_pending();
         if (servo_state_ == ServoState::Ready) {
-            return send_repeat(frame, send_count, error);
+            const bool sent = send_repeat(frame, send_count, error);
+            if (sent && enters_auto_lock) {
+                auto_lock_active_ = true;
+            }
+            return sent;
         }
         if (servo_state_ == ServoState::Unknown) {
             error = "艾晟伺服状态未知";
@@ -486,13 +530,32 @@ class AishengAsd2Driver final : public MovingPodDriver {
         }
         pending_ = frame;
         pending_send_count_ = send_count;
+        pending_enters_auto_lock_ = enters_auto_lock;
         pending_deadline_ = now + expiry;
+        return true;
+    }
+
+    bool prepare_manual_command(Clock::time_point now, std::string& error) {
+        clear_pending();
+        return exit_auto_lock(now, error);
+    }
+
+    bool exit_auto_lock(Clock::time_point now, std::string& error, bool force = false) {
+        if (!force && !auto_lock_active_) {
+            return true;
+        }
+        if (!send_repeat(aisheng_frame::encode_at(aisheng_frame::kAutoLockOff, 0, 0, now),
+                         aisheng_frame::kDiscreteBurstCount, error)) {
+            return false;
+        }
+        auto_lock_active_ = false;
         return true;
     }
 
     void clear_pending() {
         pending_.clear();
         pending_send_count_ = 0;
+        pending_enters_auto_lock_ = false;
         pending_deadline_ = Clock::time_point{};
     }
 
@@ -526,8 +589,11 @@ class AishengAsd2Driver final : public MovingPodDriver {
                 clear_pending();
             }
         } else {
+            const bool enters_auto_lock = pending_enters_auto_lock_;
             if (!send_repeat(pending_, pending_send_count_, error)) {
                 SPDLOG_WARN("艾晟待发控制帧发送失败，取消剩余发送：{}", error);
+            } else if (enters_auto_lock) {
+                auto_lock_active_ = true;
             }
             clear_pending();
         }
@@ -536,6 +602,8 @@ class AishengAsd2Driver final : public MovingPodDriver {
     ServoState servo_state_ = ServoState::Unknown;
     PodFrame pending_;
     int pending_send_count_ = 0;
+    bool pending_enters_auto_lock_ = false;
+    bool auto_lock_active_ = false;
     Clock::time_point pending_deadline_{};
     Clock::time_point next_unlock_ = Clock::time_point::min();
 };
@@ -563,24 +631,63 @@ class JielianA2416aDriver final : public FramePodDriver {
     }
 
     bool lock_target(long x, long y, Clock::time_point now, std::string& error) override {
+        if (!exit_auto_lock(now, error)) {
+            return false;
+        }
         return send_repeat(aisheng_frame::encode_at(aisheng_frame::kPointLock, x, y, now),
                            aisheng_frame::kDiscreteBurstCount, error);
     }
 
+    bool auto_lock_target(Clock::time_point now, std::string& error) override {
+        if (!send_repeat(aisheng_frame::encode_at(aisheng_frame::kDetectionOn, 0, 0, now),
+                         aisheng_frame::kDiscreteBurstCount, error)) {
+            return false;
+        }
+        const bool sent = send_repeat(aisheng_frame::encode_at(aisheng_frame::kAutoLock, 0, 0, now),
+                                      aisheng_frame::kDiscreteBurstCount, error);
+        if (sent) {
+            auto_lock_active_ = true;
+        }
+        return sent;
+    }
+
     bool unlock_target(Clock::time_point now, std::string& error) override {
+        if (!exit_auto_lock(now, error, true)) {
+            return false;
+        }
         return send_repeat(aisheng_frame::encode_at(aisheng_frame::kCancelLock, 0, 0, now),
                            aisheng_frame::kDiscreteBurstCount, error);
     }
 
     bool set_detection(bool enabled, Clock::time_point now, std::string& error) override {
+        if (!enabled && !exit_auto_lock(now, error)) {
+            return false;
+        }
         const auto command = enabled ? aisheng_frame::kDetectionOn : aisheng_frame::kDetectionOff;
         return send_repeat(aisheng_frame::encode_at(command, 0, 0, now), aisheng_frame::kDiscreteBurstCount, error);
     }
 
-    bool set_electric_lock(bool, Clock::time_point, std::string& error) override {
+    bool set_electric_lock(bool enabled, Clock::time_point now, std::string& error) override {
+        if (enabled && !exit_auto_lock(now, error)) {
+            return false;
+        }
         error = "捷联 A2416A 不支持电锁控制";
         return false;
     }
+
+    bool exit_auto_lock(Clock::time_point now, std::string& error, bool force = false) {
+        if (!force && !auto_lock_active_) {
+            return true;
+        }
+        if (!send_repeat(aisheng_frame::encode_at(aisheng_frame::kAutoLockOff, 0, 0, now),
+                         aisheng_frame::kDiscreteBurstCount, error)) {
+            return false;
+        }
+        auto_lock_active_ = false;
+        return true;
+    }
+
+    bool auto_lock_active_ = false;
 };
 
 class ZhongkeD80Driver final : public MovingPodDriver {
@@ -620,34 +727,77 @@ class ZhongkeD80Driver final : public MovingPodDriver {
     }
 
     bool set_rate(double yaw, double pitch, Clock::time_point, std::string& error) override {
+        if (!exit_auto_lock(error)) {
+            return false;
+        }
         return send(zhongke_frame::encode(zhongke_frame::kSetRate, std::lround(yaw * 10.0), std::lround(pitch * 10.0)),
                     error);
     }
 
     bool set_angles(double yaw, double pitch, Clock::time_point, std::string& error) override {
+        if (!exit_auto_lock(error)) {
+            return false;
+        }
         return send(zhongke_frame::encode(zhongke_frame::kSetAngles, std::lround(yaw * 100.0),
                                           std::lround(pitch * 100.0)), error);
     }
 
     bool lock_target(long x, long y, Clock::time_point, std::string& error) override {
+        if (!exit_auto_lock(error)) {
+            return false;
+        }
         return send(zhongke_frame::encode(zhongke_frame::kPointTrack, x - kStandardImageWidth / 2,
                                           y - kStandardImageHeight / 2),
                     error);
     }
 
+    bool auto_lock_target(Clock::time_point, std::string& error) override {
+        if (!send(zhongke_frame::encode(zhongke_frame::kDetectionOn), error)) {
+            return false;
+        }
+        const bool sent = send(zhongke_frame::encode(zhongke_frame::kAutoTrack), error);
+        if (sent) {
+            auto_lock_active_ = true;
+        }
+        return sent;
+    }
+
     bool unlock_target(Clock::time_point, std::string& error) override {
-        return send(zhongke_frame::encode(zhongke_frame::kStopTrack), error);
+        const bool sent = send(zhongke_frame::encode(zhongke_frame::kStopTrack), error);
+        if (sent) {
+            auto_lock_active_ = false;
+        }
+        return sent;
     }
 
     bool set_detection(bool enabled, Clock::time_point, std::string& error) override {
+        if (!enabled && !exit_auto_lock(error)) {
+            return false;
+        }
         return send(zhongke_frame::encode(enabled ? zhongke_frame::kDetectionOn : zhongke_frame::kDetectionOff),
                     error);
     }
 
     bool set_electric_lock(bool enabled, Clock::time_point, std::string& error) override {
+        if (enabled && !exit_auto_lock(error)) {
+            return false;
+        }
         return send(
             zhongke_frame::encode(enabled ? zhongke_frame::kElectricLockOn : zhongke_frame::kElectricLockOff), error);
     }
+
+    bool exit_auto_lock(std::string& error) {
+        if (!auto_lock_active_) {
+            return true;
+        }
+        if (!send(zhongke_frame::encode(zhongke_frame::kStopTrack), error)) {
+            return false;
+        }
+        auto_lock_active_ = false;
+        return true;
+    }
+
+    bool auto_lock_active_ = false;
 };
 
 }  // namespace

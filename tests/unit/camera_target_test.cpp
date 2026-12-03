@@ -231,13 +231,14 @@ int main() {
         return pod->moving == after_command;
     };
     if (!stops_rate(lock_target)) return 27;
-    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::UnlockTarget})) return 28;
-    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::EnableElectricLock})) return 29;
-    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::DisableElectricLock})) return 30;
+    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::AutoLockTarget})) return 28;
+    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::UnlockTarget})) return 29;
+    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::EnableElectricLock})) return 30;
+    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::DisableElectricLock})) return 31;
     camera.stop();
     {
         std::lock_guard<std::mutex> lock(pod->mutex);
-        if (camera.pod_state()->connected || pod->moving < movement_count) return 31;
+        if (camera.pod_state()->connected || pod->moving < movement_count) return 32;
     }
 
     auto fixed = std::make_unique<FakePod>(false);
@@ -249,7 +250,7 @@ int main() {
     plane::camera::CameraControlModule fixed_camera(fixed_config, std::move(fixed));
     if (!fixed_camera.init() || !fixed_camera.start() ||
         !wait_for([&] { return fixed_camera.pod_state()->connected; })) {
-        return 32;
+        return 33;
     }
     fixed_camera.submit_command(plane::model::PodCommand{plane::model::PodCommandType::ZeroPitch}, Clock::now());
     if (!wait_for([&] {
@@ -258,10 +259,10 @@ int main() {
             return hint != state->fields.end() && std::get<std::string>(hint->second) == "该型号不支持机械转向";
         }) ||
         count_applied(*fixed_pod, plane::model::PodCommandType::ZeroPitch) != 0) {
-        return 33;
+        return 34;
     }
     fixed_camera.submit_command(lock_target, Clock::now());
-    if (!wait_for([&] { return count_applied(*fixed_pod, lock_target.type) == 1; })) return 34;
+    if (!wait_for([&] { return count_applied(*fixed_pod, lock_target.type) == 1; })) return 35;
     plane::model::PodCommand electric_lock;
     electric_lock.type = plane::model::PodCommandType::EnableElectricLock;
     fixed_camera.submit_command(electric_lock, Clock::now());
@@ -272,7 +273,7 @@ int main() {
                    std::get<std::string>(hint->second) == "捷联 A2416A 不支持电锁控制";
         }) ||
         count_applied(*fixed_pod, electric_lock.type) != 1) {
-        return 35;
+        return 36;
     }
     fixed_camera.stop();
 
@@ -280,7 +281,7 @@ int main() {
     unavailable_config.pod_local_ip = "192.0.2.1";
     unavailable_config.pod_control_url = "udp://192.0.2.2:8001";
     plane::camera::CameraControlModule unavailable(unavailable_config);
-    if (!unavailable.init() || !unavailable.start()) return 36;
+    if (!unavailable.init() || !unavailable.start()) return 37;
     if (!wait_for([&] {
             const auto state = unavailable.pod_state();
             if (!state) return false;
@@ -288,7 +289,7 @@ int main() {
             return !state->connected && hint != state->fields.end() &&
                    std::get<std::string>(hint->second).find("吊舱控制无法使用") != std::string::npos;
         })) {
-        return 37;
+        return 38;
     }
     unavailable.stop();
     return 0;

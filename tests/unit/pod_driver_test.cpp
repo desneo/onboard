@@ -168,9 +168,9 @@ PodFrame zhongke_telemetry() {
     return frame;
 }
 
-void require_aisheng_burst(const MemoryTransport& transport, std::size_t begin, std::uint8_t command,
-                           std::uint16_t parameter1, std::uint16_t parameter2, const char* detail) {
-    require(transport.outgoing.size() == begin + 3, detail);
+void require_aisheng_burst_at(const MemoryTransport& transport, std::size_t begin, std::uint8_t command,
+                              std::uint16_t parameter1, std::uint16_t parameter2, const char* detail) {
+    require(transport.outgoing.size() >= begin + 3, detail);
     const auto& first = transport.outgoing[begin];
     require(first.size() == 45 && first[3] == command && first[4] == static_cast<std::uint8_t>(parameter1) &&
                 first[5] == static_cast<std::uint8_t>(parameter1 >> 8) &&
@@ -180,9 +180,15 @@ void require_aisheng_burst(const MemoryTransport& transport, std::size_t begin, 
             detail);
 }
 
-void require_zhongke_command(const MemoryTransport& transport, std::size_t begin, std::uint8_t command,
-                             std::int16_t parameter1, std::int16_t parameter2, const char* detail) {
-    require(transport.outgoing.size() == begin + 1, detail);
+void require_aisheng_burst(const MemoryTransport& transport, std::size_t begin, std::uint8_t command,
+                           std::uint16_t parameter1, std::uint16_t parameter2, const char* detail) {
+    require(transport.outgoing.size() == begin + 3, detail);
+    require_aisheng_burst_at(transport, begin, command, parameter1, parameter2, detail);
+}
+
+void require_zhongke_command_at(const MemoryTransport& transport, std::size_t begin, std::uint8_t command,
+                                std::int16_t parameter1, std::int16_t parameter2, const char* detail) {
+    require(transport.outgoing.size() >= begin + 1, detail);
     const auto& frame = transport.outgoing[begin];
     const auto raw1 = static_cast<std::uint16_t>(parameter1);
     const auto raw2 = static_cast<std::uint16_t>(parameter2);
@@ -190,6 +196,12 @@ void require_zhongke_command(const MemoryTransport& transport, std::size_t begin
                 frame[4] == static_cast<std::uint8_t>(raw1 >> 8) && frame[5] == static_cast<std::uint8_t>(raw2) &&
                 frame[6] == static_cast<std::uint8_t>(raw2 >> 8) && frame.back() == frame_checksum(frame, 0),
             detail);
+}
+
+void require_zhongke_command(const MemoryTransport& transport, std::size_t begin, std::uint8_t command,
+                             std::int16_t parameter1, std::int16_t parameter2, const char* detail) {
+    require(transport.outgoing.size() == begin + 1, detail);
+    require_zhongke_command_at(transport, begin, command, parameter1, parameter2, detail);
 }
 
 void test_aisheng() {
@@ -310,7 +322,9 @@ void test_aisheng_discrete_commands() {
     begin = transport.outgoing.size();
     require(driver.apply(PodCommand{PodCommandType::UnlockTarget}, now + 8ms, fixture.error),
             "艾晟拒绝取消锁定");
-    require_aisheng_burst(transport, begin, 0x8E, 0, 0, "艾晟取消锁定三连发错误");
+    require(transport.outgoing.size() == begin + 6, "艾晟取消锁定控制帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "艾晟取消锁定前未退出自动锁定");
+    require_aisheng_burst_at(transport, begin + 3, 0x8E, 0, 0, "艾晟取消锁定三连发错误");
     begin = transport.outgoing.size();
     require(driver.apply(PodCommand{PodCommandType::EnableDetection}, now + 9ms, fixture.error),
             "艾晟拒绝开启目标检测");
@@ -334,7 +348,10 @@ void test_aisheng_discrete_commands() {
     begin = transport.outgoing.size();
     require(driver.apply(PodCommand{PodCommandType::UnlockTarget}, now + 15ms, fixture.error),
             "艾晟拒绝用取消锁定清理待发点选命令");
-    require_aisheng_burst(transport, begin, 0x8E, 0, 0, "艾晟清理待发点选命令时取消锁定帧错误");
+    require(transport.outgoing.size() == begin + 6, "艾晟清理待发点选命令时控制帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "艾晟清理待发点选命令时未退出自动锁定");
+    require_aisheng_burst_at(transport, begin + 3, 0x8E, 0, 0,
+                             "艾晟清理待发点选命令时取消锁定帧错误");
     const auto cancelled_size = transport.outgoing.size();
     transport.incoming.push_back(aisheng_telemetry(false));
     driver.tick(now + 16ms);
@@ -347,6 +364,82 @@ void test_aisheng_discrete_commands() {
         require(sample && std::get<std::string>(sample->fields.at("导引头模式")) == expected_modes[mode],
                 "艾晟导引头模式枚举解码错误");
     }
+}
+
+void test_aisheng_auto_lock() {
+    DriverFixture fixture("aisheng_asd2");
+    auto& driver = *fixture.driver;
+    auto& transport = *fixture.transport;
+    const auto now = fixture.now;
+
+    transport.incoming.push_back(aisheng_telemetry(true));
+    driver.tick(now);
+    auto begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::AutoLockTarget}, now + 1ms, fixture.error),
+            "艾晟拒绝等待解锁的自动锁定");
+    require(transport.outgoing.size() == begin + 6, "艾晟电锁状态下自动锁定控制帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0x3F, 0, 0, "艾晟自动锁定前未开启检测");
+    require_aisheng_burst_at(transport, begin + 3, 0x9E, 0, 0, "艾晟自动锁定前未解除电锁");
+
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::DisableDetection}, now + 2ms, fixture.error),
+            "艾晟拒绝用关闭检测覆盖待发自动锁定");
+    require_aisheng_burst(transport, begin, 0xF3, 0, 0, "艾晟关闭检测帧错误");
+    const auto cancelled_size = transport.outgoing.size();
+    transport.incoming.push_back(aisheng_telemetry(false));
+    driver.tick(now + 3ms);
+    require(transport.outgoing.size() == cancelled_size, "艾晟关闭检测后仍发送待发自动锁定");
+
+    const auto apply_auto_lock = [&](Clock::time_point at) {
+        const auto offset = transport.outgoing.size();
+        require(driver.apply(PodCommand{PodCommandType::AutoLockTarget}, at, fixture.error), "艾晟拒绝自动锁定");
+        require(transport.outgoing.size() == offset + 6, "艾晟自动锁定控制帧数量错误");
+        require_aisheng_burst_at(transport, offset, 0x3F, 0, 0, "艾晟自动锁定未先开启检测");
+        require_aisheng_burst_at(transport, offset + 3, 0x5F, 0, 0, "艾晟自动锁定帧错误");
+    };
+
+    apply_auto_lock(now + 4ms);
+    begin = transport.outgoing.size();
+    const PodCommand rate{PodCommandType::SetRate, 6, -6};
+    require(driver.apply(rate, now + 5ms, fixture.error), "艾晟自动锁定后拒绝连续速度");
+    require(transport.outgoing.size() == begin + 4, "艾晟连续速度首次退出自动锁定帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "艾晟连续速度前未退出自动锁定");
+    require(transport.outgoing[begin + 3][3] == 0xB1, "艾晟退出自动锁定后未发送连续速度");
+    begin = transport.outgoing.size();
+    require(driver.apply(rate, now + 6ms, fixture.error) && transport.outgoing.size() == begin + 1 &&
+                transport.outgoing.back()[3] == 0xB1,
+            "艾晟连续速度重复退出自动锁定");
+
+    apply_auto_lock(now + 7ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(point_command(0.5, 0.5), now + 8ms, fixture.error), "艾晟自动锁定后拒绝人工点选");
+    require(transport.outgoing.size() == begin + 6, "艾晟人工点选退出自动锁定帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "艾晟人工点选前未退出自动锁定");
+    require_aisheng_burst_at(transport, begin + 3, 0xB7, 960, 540, "艾晟人工点选帧错误");
+
+    apply_auto_lock(now + 9ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::DisableDetection}, now + 10ms, fixture.error),
+            "艾晟自动锁定后拒绝关闭检测");
+    require(transport.outgoing.size() == begin + 6, "艾晟关闭检测退出自动锁定帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "艾晟关闭检测前未退出自动锁定");
+    require_aisheng_burst_at(transport, begin + 3, 0xF3, 0, 0, "艾晟关闭检测帧错误");
+
+    apply_auto_lock(now + 11ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::UnlockTarget}, now + 12ms, fixture.error),
+            "艾晟自动锁定后拒绝取消锁定");
+    require(transport.outgoing.size() == begin + 6, "艾晟取消自动锁定帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "艾晟取消锁定前未退出自动锁定");
+    require_aisheng_burst_at(transport, begin + 3, 0x8E, 0, 0, "艾晟取消跟踪帧错误");
+
+    apply_auto_lock(now + 13ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::EnableElectricLock}, now + 14ms, fixture.error),
+            "艾晟自动锁定后拒绝打开电锁");
+    require(transport.outgoing.size() == begin + 6, "艾晟打开电锁退出自动锁定帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "艾晟打开电锁前未退出自动锁定");
+    require_aisheng_burst_at(transport, begin + 3, 0xE9, 0, 0, "艾晟打开电锁帧错误");
 }
 
 void test_repeat_send_failure() {
@@ -369,6 +462,51 @@ void test_repeat_send_failure() {
             require(frame[3] == 0x3F && frame.back() == frame_checksum(frame, 3),
                     "离散指令发送失败前已发帧内容错误");
         }
+    }
+
+    {
+        DriverFixture fixture("jielian_a2416a");
+        auto& transport = *fixture.transport;
+        transport.incoming.push_back(aisheng_telemetry(false));
+        fixture.driver->tick(fixture.now);
+        const auto begin = transport.outgoing.size();
+        const auto attempts_before = transport.send_attempts;
+        transport.fail_on_send_attempt = attempts_before + 2;
+        require(!fixture.driver->apply(PodCommand{PodCommandType::AutoLockTarget}, fixture.now + 1ms,
+                                       fixture.error) &&
+                    transport.outgoing.size() == begin + 1 && transport.outgoing.back()[3] == 0x3F &&
+                    transport.send_attempts == attempts_before + 2,
+                "捷联自动锁定开启检测失败后仍发送了自动锁定帧");
+    }
+
+    {
+        DriverFixture fixture("zhongke_d80");
+        auto& transport = *fixture.transport;
+        transport.incoming.push_back(zhongke_telemetry());
+        fixture.driver->tick(fixture.now);
+        const auto begin = transport.outgoing.size();
+        const auto attempts_before = transport.send_attempts;
+        transport.fail_on_send_attempt = attempts_before + 1;
+        require(!fixture.driver->apply(PodCommand{PodCommandType::AutoLockTarget}, fixture.now + 1ms,
+                                       fixture.error) &&
+                    transport.outgoing.size() == begin && transport.send_attempts == attempts_before + 1,
+                "中科自动锁定开启检测失败后仍发送了自动锁定帧");
+    }
+
+    {
+        DriverFixture fixture("aisheng_asd2");
+        auto& transport = *fixture.transport;
+        transport.incoming.push_back(aisheng_telemetry(false));
+        fixture.driver->tick(fixture.now);
+        require(fixture.driver->apply(PodCommand{PodCommandType::AutoLockTarget}, fixture.now + 1ms,
+                                      fixture.error),
+                "艾晟未进入自动锁定测试状态");
+        const auto begin = transport.outgoing.size();
+        const auto attempts_before = transport.send_attempts;
+        transport.fail_on_send_attempt = attempts_before + 1;
+        require(!fixture.driver->apply(point_command(0.5, 0.5), fixture.now + 2ms, fixture.error) &&
+                    transport.outgoing.size() == begin && transport.send_attempts == attempts_before + 1,
+                "艾晟退出自动锁定失败后仍发送了人工点选帧");
     }
 
     {
@@ -474,6 +612,55 @@ void test_zhongke() {
             "中科拒绝关闭电锁");
     require_zhongke_command(transport, begin, 0x31, 0, 0, "中科关闭电锁帧错误");
 
+    const auto apply_auto_lock = [&](Clock::time_point at) {
+        const auto offset = transport.outgoing.size();
+        require(driver.apply(PodCommand{PodCommandType::AutoLockTarget}, at, fixture.error), "中科拒绝自动锁定");
+        require(transport.outgoing.size() == offset + 2, "中科自动锁定控制帧数量错误");
+        require_zhongke_command_at(transport, offset, 0x07, 0, 0, "中科自动锁定未先开启检测");
+        require_zhongke_command_at(transport, offset + 1, 0x0F, 0, 0, "中科自动锁定帧错误");
+    };
+
+    apply_auto_lock(now + 14ms);
+    begin = transport.outgoing.size();
+    const PodCommand auto_rate{PodCommandType::SetRate, 5, -5};
+    require(driver.apply(auto_rate, now + 15ms, fixture.error), "中科自动锁定后拒绝连续速度");
+    require(transport.outgoing.size() == begin + 2, "中科连续速度首次退出自动锁定帧数量错误");
+    require_zhongke_command_at(transport, begin, 0x0E, 0, 0, "中科连续速度前未退出自动锁定");
+    require_zhongke_command_at(transport, begin + 1, 0x24, -50, 50, "中科退出自动锁定后速度帧错误");
+    begin = transport.outgoing.size();
+    require(driver.apply(auto_rate, now + 16ms, fixture.error) && transport.outgoing.size() == begin + 1,
+            "中科连续速度重复退出自动锁定");
+    require_zhongke_command_at(transport, begin, 0x24, -50, 50, "中科连续速度帧错误");
+
+    apply_auto_lock(now + 17ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(point_command(0.5, 0.5), now + 18ms, fixture.error), "中科自动锁定后拒绝人工点选");
+    require(transport.outgoing.size() == begin + 2, "中科人工点选退出自动锁定帧数量错误");
+    require_zhongke_command_at(transport, begin, 0x0E, 0, 0, "中科人工点选前未退出自动锁定");
+    require_zhongke_command_at(transport, begin + 1, 0x0D, 0, 0, "中科人工点选帧错误");
+
+    apply_auto_lock(now + 19ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::DisableDetection}, now + 20ms, fixture.error),
+            "中科自动锁定后拒绝关闭检测");
+    require(transport.outgoing.size() == begin + 2, "中科关闭检测退出自动锁定帧数量错误");
+    require_zhongke_command_at(transport, begin, 0x0E, 0, 0, "中科关闭检测前未退出自动锁定");
+    require_zhongke_command_at(transport, begin + 1, 0x08, 0, 0, "中科关闭检测帧错误");
+
+    apply_auto_lock(now + 21ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::EnableElectricLock}, now + 22ms, fixture.error),
+            "中科自动锁定后拒绝打开电锁");
+    require(transport.outgoing.size() == begin + 2, "中科打开电锁退出自动锁定帧数量错误");
+    require_zhongke_command_at(transport, begin, 0x0E, 0, 0, "中科打开电锁前未退出自动锁定");
+    require_zhongke_command_at(transport, begin + 1, 0x30, 0, 0, "中科打开电锁帧错误");
+
+    apply_auto_lock(now + 23ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::UnlockTarget}, now + 24ms, fixture.error),
+            "中科自动锁定后拒绝取消锁定");
+    require_zhongke_command(transport, begin, 0x0E, 0, 0, "中科取消自动锁定帧错误");
+
     require(!driver.apply(PodCommand{PodCommandType::ZeroPitch}, now + 1001ms, fixture.error), "中科使用过期遥测归零");
     require(driver.apply(PodCommand{PodCommandType::SetRate}, now + 1002ms, fixture.error) &&
                 transport.outgoing.back()[2] == 0x24 && transport.outgoing.back()[3] == 0 &&
@@ -508,7 +695,9 @@ void test_jielian() {
     begin = transport.outgoing.size();
     require(fixture.driver->apply(PodCommand{PodCommandType::UnlockTarget}, now + 2ms, fixture.error),
             "捷联拒绝取消锁定");
-    require_aisheng_burst(transport, begin, 0x8E, 0, 0, "捷联取消锁定三连发错误");
+    require(transport.outgoing.size() == begin + 6, "捷联取消锁定控制帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "捷联取消锁定前未退出自动锁定");
+    require_aisheng_burst_at(transport, begin + 3, 0x8E, 0, 0, "捷联取消锁定三连发错误");
     begin = transport.outgoing.size();
     require(fixture.driver->apply(PodCommand{PodCommandType::EnableDetection}, now + 3ms, fixture.error),
             "捷联拒绝开启目标检测");
@@ -517,8 +706,49 @@ void test_jielian() {
     require(fixture.driver->apply(PodCommand{PodCommandType::DisableDetection}, now + 4ms, fixture.error),
             "捷联拒绝关闭目标检测");
     require_aisheng_burst(transport, begin, 0xF3, 0, 0, "捷联关闭目标检测三连发错误");
+
+    const auto apply_auto_lock = [&](Clock::time_point at) {
+        const auto offset = transport.outgoing.size();
+        require(fixture.driver->apply(PodCommand{PodCommandType::AutoLockTarget}, at, fixture.error),
+                "捷联拒绝自动锁定");
+        require(transport.outgoing.size() == offset + 6, "捷联自动锁定控制帧数量错误");
+        require_aisheng_burst_at(transport, offset, 0x3F, 0, 0, "捷联自动锁定未先开启检测");
+        require_aisheng_burst_at(transport, offset + 3, 0x5F, 0, 0, "捷联自动锁定帧错误");
+    };
+
+    apply_auto_lock(now + 5ms);
+    begin = transport.outgoing.size();
+    require(fixture.driver->apply(point_command(0.5, 0.5), now + 6ms, fixture.error),
+            "捷联自动锁定后拒绝人工点选");
+    require(transport.outgoing.size() == begin + 6, "捷联人工点选退出自动锁定帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "捷联人工点选前未退出自动锁定");
+    require_aisheng_burst_at(transport, begin + 3, 0xB7, 960, 540, "捷联人工点选帧错误");
+
+    apply_auto_lock(now + 7ms);
+    begin = transport.outgoing.size();
+    require(fixture.driver->apply(PodCommand{PodCommandType::DisableDetection}, now + 8ms, fixture.error),
+            "捷联自动锁定后拒绝关闭检测");
+    require(transport.outgoing.size() == begin + 6, "捷联关闭检测退出自动锁定帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "捷联关闭检测前未退出自动锁定");
+    require_aisheng_burst_at(transport, begin + 3, 0xF3, 0, 0, "捷联关闭检测帧错误");
+
+    apply_auto_lock(now + 9ms);
+    begin = transport.outgoing.size();
+    require(!fixture.driver->apply(PodCommand{PodCommandType::EnableElectricLock}, now + 10ms, fixture.error) &&
+                fixture.error == "捷联 A2416A 不支持电锁控制",
+            "捷联错误接受电锁控制");
+    require_aisheng_burst(transport, begin, 0xF5, 0, 0, "捷联拒绝电锁前未退出自动锁定");
+
+    apply_auto_lock(now + 11ms);
+    begin = transport.outgoing.size();
+    require(fixture.driver->apply(PodCommand{PodCommandType::UnlockTarget}, now + 12ms, fixture.error),
+            "捷联自动锁定后拒绝取消锁定");
+    require(transport.outgoing.size() == begin + 6, "捷联取消自动锁定帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "捷联取消锁定前未退出自动锁定");
+    require_aisheng_burst_at(transport, begin + 3, 0x8E, 0, 0, "捷联取消跟踪帧错误");
+
     const auto supported_size = transport.outgoing.size();
-    require(!fixture.driver->apply(PodCommand{PodCommandType::EnableElectricLock}, now + 5ms, fixture.error) &&
+    require(!fixture.driver->apply(PodCommand{PodCommandType::EnableElectricLock}, now + 13ms, fixture.error) &&
                 fixture.error == "捷联 A2416A 不支持电锁控制" && transport.outgoing.size() == supported_size,
             "捷联接受电锁控制或发送了控制帧");
     require(!fixture.driver->apply(point_command(0.5, 0.5), now + 1001ms, fixture.error) &&
@@ -651,6 +881,7 @@ void test_udp() {
 int main() {
     test_aisheng();
     test_aisheng_discrete_commands();
+    test_aisheng_auto_lock();
     test_zhongke();
     test_jielian();
     test_repeat_send_failure();

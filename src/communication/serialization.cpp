@@ -89,6 +89,7 @@ bool to_payload(const plane::model::PodCommand& value, std::string& out, std::st
                 break;
             case PodCommandType::ZeroPitch:
             case PodCommandType::ZeroYaw:
+            case PodCommandType::AutoLockTarget:
             case PodCommandType::UnlockTarget:
             case PodCommandType::EnableDetection:
             case PodCommandType::DisableDetection:
@@ -150,6 +151,7 @@ bool from_payload(const std::string& payload, plane::model::PodCommand& out, std
                 break;
             case PodCommandType::ZeroPitch:
             case PodCommandType::ZeroYaw:
+            case PodCommandType::AutoLockTarget:
             case PodCommandType::UnlockTarget:
             case PodCommandType::EnableDetection:
             case PodCommandType::DisableDetection:

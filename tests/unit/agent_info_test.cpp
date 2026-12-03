@@ -375,6 +375,7 @@ int main() {
             command.targetY = 0.75;
             return command;
         }(),
+        PodCommand{PodCommandType::AutoLockTarget},
         PodCommand{PodCommandType::UnlockTarget},
         PodCommand{PodCommandType::EnableDetection},
         PodCommand{PodCommandType::DisableDetection},
@@ -421,6 +422,7 @@ int main() {
     const std::vector<Message> new_pod_messages{
         {"pod-station", "lock-click-target", MessageType::PodCommand,
          R"({"type":"LockClickTarget","targetX":0.25,"targetY":0.75})"},
+        {"pod-station", "auto-lock-target", MessageType::PodCommand, R"({"type":"AutoLockTarget"})"},
         {"pod-station", "unlock-target", MessageType::PodCommand, R"({"type":"UnlockTarget"})"},
         {"pod-station", "enable-detection", MessageType::PodCommand, R"({"type":"EnableDetection"})"},
         {"pod-station", "disable-detection", MessageType::PodCommand, R"({"type":"DisableDetection"})"},
@@ -446,27 +448,30 @@ int main() {
         std::unique_lock<std::mutex> lock(mutex);
         require(changed.wait_for(lock, std::chrono::seconds(4), [&]() { return pod_states.size() >= 3; }),
                 "缺少周期吊舱状态");
-        require(camera.commands.size() == 12 && camera.commands[0].type == PodCommandType::ZeroPitch &&
+        require(camera.commands.size() == 13 && camera.commands[0].type == PodCommandType::ZeroPitch &&
                     camera.commands[1].type == PodCommandType::ZeroPitch &&
                     camera.commands[2].type == PodCommandType::ZeroYaw &&
                     camera.commands[3].type == PodCommandType::LockClickTarget &&
                     camera.commands[3].targetX == 0.25 && camera.commands[3].targetY == 0.75 &&
-                    camera.commands[4].type == PodCommandType::UnlockTarget &&
-                    camera.commands[5].type == PodCommandType::EnableDetection &&
-                    camera.commands[6].type == PodCommandType::DisableDetection &&
-                    camera.commands[7].type == PodCommandType::EnableElectricLock &&
-                    camera.commands[8].type == PodCommandType::DisableElectricLock &&
-                    camera.commands[9].type == PodCommandType::SetRate && camera.commands[9].pitchRate_deg_s == 2.5 &&
-                    camera.commands[9].yawRate_deg_s == -3.5 && camera.commands[10].type == PodCommandType::SetRate &&
-                    camera.commands[10].pitchRate_deg_s == 0.0 && camera.commands[10].yawRate_deg_s == 0.0 &&
-                    camera.commands[11].type == PodCommandType::SetAngles && camera.commands[11].pitch_deg == -12.0 &&
-                    camera.commands[11].yaw_deg == 20.0 && camera.received_times[9] >= before_rate &&
-                    camera.received_times[10] >= camera.received_times[9],
+                    camera.commands[4].type == PodCommandType::AutoLockTarget &&
+                    camera.commands[5].type == PodCommandType::UnlockTarget &&
+                    camera.commands[6].type == PodCommandType::EnableDetection &&
+                    camera.commands[7].type == PodCommandType::DisableDetection &&
+                    camera.commands[8].type == PodCommandType::EnableElectricLock &&
+                    camera.commands[9].type == PodCommandType::DisableElectricLock &&
+                    camera.commands[10].type == PodCommandType::SetRate &&
+                    camera.commands[10].pitchRate_deg_s == 2.5 && camera.commands[10].yawRate_deg_s == -3.5 &&
+                    camera.commands[11].type == PodCommandType::SetRate &&
+                    camera.commands[11].pitchRate_deg_s == 0.0 && camera.commands[11].yawRate_deg_s == 0.0 &&
+                    camera.commands[12].type == PodCommandType::SetAngles && camera.commands[12].pitch_deg == -12.0 &&
+                    camera.commands[12].yaw_deg == 20.0 && camera.received_times[10] >= before_rate &&
+                    camera.received_times[11] >= camera.received_times[10],
                 "吊舱指令单播、解码、去重或顺序有误");
         require(ack_ids == std::vector<std::string>{"command-message", "task-message", "command-message",
                                                     "task-message", "self-check", "self-check", "zero-pitch",
                                                     "zero-pitch", "zero-pitch", "zero-yaw", "lock-click-target",
-                                                    "lock-click-target", "unlock-target", "unlock-target",
+                                                    "lock-click-target", "auto-lock-target", "auto-lock-target",
+                                                    "unlock-target", "unlock-target",
                                                     "enable-detection", "enable-detection", "disable-detection",
                                                     "disable-detection", "enable-electric-lock", "enable-electric-lock",
                                                     "disable-electric-lock", "disable-electric-lock", "angles"},

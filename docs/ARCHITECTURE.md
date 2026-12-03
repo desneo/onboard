@@ -117,8 +117,11 @@ ZenohTransport 管理原生 queryable 的生命周期和带超时的 get。`Comm
 
 `PodCommand` 使用指定飞机单播，Communication 校验报文并向 Camera 交接指令，设备 I/O 在 Camera 工作线程执行。Communication 读取 Camera 与 Task Execution Engine（经 `MidcourseStateProvider`）的最新快照，按必填的 `camera.pod_state_report_hz` 配置频率向 `sendToStation` 分别上报 `PodState` 和中制导阶段的 `MidcourseState`；无吊舱配置时仍可独立上报 `MidcourseState`。
 
-Camera 只对机械指令检查 `PodDriver::can_move()`；点选、取消、检测和电锁指令由型号驱动判断能力。
-艾晟和捷联按厂商要求将离散控制帧同步发送三次，中科触发式控制帧发送一次。驱动映射和协议来源见
+Camera 只对机械指令检查 `PodDriver::can_move()`；点选、自动锁定、取消、检测和电锁指令由型号驱动判断能力。
+`AutoLockTarget` 由驱动顺序下发检测开启和自动锁定；`UnlockTarget` 顺序退出自动模式并取消当前跟踪。
+自动模式运行时，点选、机械控制、关闭检测和打开电锁先退出自动模式再执行；连续 `SetRate` 只在首帧
+执行一次退出动作。艾晟和捷联按厂商要求将每个单次动作控制帧同步发送三次，中科每个触发式控制帧发送一次。
+驱动映射和协议来源见
 [`POD_PROTOCOLS.md`](POD_PROTOCOLS.md)。
 
 型号驱动只在 `decode` 验证成功后将原始状态帧提交给转发器，因此一次 tick 内的多个有效帧
@@ -331,7 +334,8 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
   保留其中的日志和 `logs/core/`。整目录回退备份独立保存，不作为配置来源。
 - SITL 部署使用包内预置声明的 UDP 端口和 `tests/fleet.ini` 的 `simulator.host`，
   必须验证对应端口实际监听以及启动后的飞控连接和遥测；串口连接按包内预置执行。
-- 修改后直接使用 AArch64 工具链构建算法库、相关测试程序和完整运行包，不以 x64 构建结果替代交付验证。
+- 修改后直接使用 AArch64（ARM64）工具链构建算法库、相关测试程序和完整运行包。
+  除非用户明确要求，无需对 x86_64（x64）版本执行构建或测试验证，也不以其结果替代交付验证。
 - ARM64 测试程序和完整运行包部署到 `tests/fleet.ini` 的 uav1 验证；动态库解析和
   `./plane --deps-check` 必须在板端执行。
 - 优先运行与改动直接相关的现有测试，测试选择和命令见 `TESTING.md`。

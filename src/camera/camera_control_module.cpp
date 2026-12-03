@@ -39,6 +39,7 @@ bool is_detection_command(const model::PodCommand& command) {
 
 bool stops_active_rate_before_apply(const model::PodCommand& command) {
     return command.type == model::PodCommandType::LockClickTarget ||
+           command.type == model::PodCommandType::AutoLockTarget ||
            command.type == model::PodCommandType::UnlockTarget ||
            command.type == model::PodCommandType::EnableElectricLock ||
            command.type == model::PodCommandType::DisableElectricLock;
@@ -49,6 +50,9 @@ void log_discrete_command(const std::string& pod_model, const model::PodCommand&
         case model::PodCommandType::LockClickTarget:
             SPDLOG_INFO("吊舱点选锁定目标: pod_model={} targetX={:.4f} targetY={:.4f}", pod_model, command.targetX,
                         command.targetY);
+            break;
+        case model::PodCommandType::AutoLockTarget:
+            SPDLOG_INFO("吊舱自动锁定目标: pod_model={}", pod_model);
             break;
         case model::PodCommandType::UnlockTarget:
             SPDLOG_INFO("吊舱取消目标锁定: pod_model={}", pod_model);
