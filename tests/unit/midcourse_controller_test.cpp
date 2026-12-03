@@ -23,6 +23,10 @@ namespace {
 
 std::int64_t test_now_ms = 1'000'000;
 
+plane::core::TwoAxisGimbalDegreesConfig default_gimbal_degrees() {
+    return {0.0, 90.0, -60.0, 60.0, -80.0, 30.0, 60.0, 60.0, 0.1};
+}
+
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
@@ -144,6 +148,7 @@ struct TimeoutFixture {
         test_now_ms = 1'000'000;
         config.bt_update_rate_hz = 20;
         config.pod_model = "aisheng_asd2";
+        config.gimbal_degrees = default_gimbal_degrees();
         config.midcourse_target_history_size = target_history_size;
         config.midcourse_target_timeout_ms = 5000;
         config.midcourse_algorithm.update_dt_s = config.bt_tick_period_s();
@@ -400,6 +405,7 @@ int main() {
         plane::core::AppConfig config;
         config.bt_update_rate_hz = 20;
         config.pod_model = "aisheng_asd2";
+        config.gimbal_degrees = default_gimbal_degrees();
         config.midcourse_init_timeout_ms = 30000;
         config.midcourse_target_history_size = 20;
         config.midcourse_target_timeout_ms = 5000;

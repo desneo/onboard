@@ -149,7 +149,7 @@ ARM64 运行包和测试程序在代码机交叉编译，在 uav1 执行；每�
 
 ### 2.2 软件出包
 
-运行包包含主程序、启停脚本、`install-plane-service.sh`、核心动态库、`config/plane.ini`、`config/zenoh.json5` 和 `config/profiles/` 下的四份仿真预置。
+运行包包含主程序、启停脚本、`install-plane-service.sh`、核心动态库、`config/plane.ini`、`config/gimbal.ini`、`config/zenoh.json5` 和 `config/profiles/` 下的四份仿真预置。
 
 ## 3. 基础验证
 
@@ -259,7 +259,9 @@ cd build/plane
 末制导配置测试覆盖 `terminal_guidance.enter_on_handover` 的缺省 `false`、显式 `true/false` 和非法输入，以及
 `status_validity_ms`、`start_timeout_ms`、`status_timeout_ms` 和 `stop_timeout_ms` 的默认值、自定义正整数、
 零、负数和非法输入；重新加载失败时保留原有效配置。
-中制导配置测试覆盖三款 `pod_model` 到内部 `MidcourseSeekerType` 的映射、全部 `gimbal.*`、平台候选、预测时域与锚点平滑参数、
+中制导配置测试覆盖三款 `pod_model` 到内部 `MidcourseSeekerType` 的映射、独立文件中艾晟型号章节的全部九项参数、
+deg／deg/s 配置值到算法 rad／rad/s 参数的换算、
+缺少型号章节或参数时加载失败、捷联跳过云台参数，以及平台候选、预测时域与锚点平滑参数、
 重规划周期与冻结时长、固定关闭的内部末端确认、`handover_ready` 去抖与滞回参数、
 `recovery_vz_deadband_m_s`、`recovery_altitude_tolerance_m` 的默认值与自定义值、
 `target_history_size` 的边界值 5 和 30、越界值及非法整数输入、
@@ -284,7 +286,7 @@ INI／PX4 限值来源、两种输出模式、会话重置和错误路径，以�
 50 ms `Start` 重试、200 ms 启动确认、1000 ms 状态更新超时，以及清理前缓存的 `NotStarted` 不能确认
 本次 `Stop`。任务停止、替换、接管和异常路径的完整 `Stop/Hold` 顺序由板端集成测试验证。
 `attitude_conversion` 验证四元数归一化与姿态转换。
-按板端 `logs/plane.log` 的时间顺序检查聚合门面初始化、Offboard 启动和首次增量更新。
+按板端 `logs/plane.log` 的时间顺序检查聚合门面初始化、有效中制导控制输出、飞控实际进入或保持 Offboard，以及首次增量更新。
 生效配置应在等待目标历史前完成校验，初始化调用日志记录限值来源和传入的全部字段。
 接口失败时保留原始错误字符串。
 
@@ -540,14 +542,17 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
 4. `[midcourse].target_history_size` 必填，范围 5～30，同时决定每航迹缓存深度和初始化所需帧数 N。
    机载从进程启动起持续缓存目标，但任务前缓存不参与本次算法初始化。从反无任务启动起为锁定航迹累计
    N 帧有效且时间戳严格递增的数据，Arm／Takeoff 期间收到的数据参与累计；收齐前不得调用
-   `MidcourseAlgorithm::init` 或启动 Offboard，进入 Midcourse 时已收齐且数据未超时则立即初始化并启动 Offboard；
+   `MidcourseAlgorithm::init` 或使用 Offboard，进入 Midcourse 时已收齐且数据未超时则立即初始化并使用 Offboard；
    第 N+1 帧产生首次增量更新。`MidcourseAlgorithm::update` 每个 50 ms tick 先于本 tick 的 `updateTarget` 调用。
 5. `[midcourse_algorithm]` 默认使用 INI 的四项限值，飞控缓存未就绪仍可校验并初始化聚合算法。
    `use_px4_limits = true` 时分别使用 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 缓存值，
    缓存未就绪时任务失败，断连时缓存失效，重连后重新获取。
    `seeker_type` 不得从 INI 配置；机载必须将 `jielian_a2416a` 映射为 `Strapdown`，将
    `aisheng_asd2` 和 `zhongke_d80` 映射为 `TwoAxisGimbal`，未知型号不得启动中制导。
-   随包保留 D75 静态安装角/限位/角速度参数和 `enable_internal_terminal_confirmation=false`；
+   `config/gimbal.ini` 的 `[aisheng_asd2]` 章节采用 D75 静态安装角/限位/角速度的 deg／deg/s 数值，
+   `[zhongke_d80]` 章节采用中科模型的 deg／deg/s 数值；缺项或非法值时配置加载失败。捷联不读取云台章节。
+   中制导初始化日志中的对应算法参数须为换算后的 rad／rad/s 数值。
+   `enable_internal_terminal_confirmation=false`；
    验证初始化日志中的生效类型与部署预置品牌一致。
    `TwoAxisGimbal` 每个成功 `update` 且尚未交班或人工接管的 tick 都须调用 `updateGimbal()`，输入实际
    body→NED 四元数和吊舱角度／角速度；`Strapdown` 不得调用。验证反馈 yaw/pitch/rates 从 deg／deg/s

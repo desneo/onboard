@@ -45,7 +45,7 @@ class FleetCtlTest(unittest.TestCase):
                 "pod_model = jielian_a2416a\npod_video_url = rtsp://pod/live?a=1&b=2\n"
                 "pod_control_url = udp://pod:8001\npod_status_forward_enabled = false\n"
             )
-        main = "[deployment]\nprofile = config/profiles/site.ini\n" + main
+        main = "[deployment]\nprofile = config/profiles/site.ini\ngimbal_config_file = config/gimbal.ini\n" + main
         settings = fleetctl.deployment_settings("config/profiles/site.ini", profile, {plane.host})
         return fleetctl.PlaneConfiguration(main, "config/profiles/site.ini", profile, tuple(settings))
 
@@ -205,6 +205,7 @@ class FleetCtlTest(unittest.TestCase):
             (bundle / fleetctl.PROFILE_DIR / preset.name).write_text("包内未选中预置 " + preset.name, encoding="utf-8")
         (bundle / "config/profiles/unused.ini").write_text("包内未选中预置", encoding="utf-8")
         (bundle / "config/zenoh.json5").write_text("{}", encoding="utf-8")
+        (bundle / "config/gimbal.ini").write_text((ROOT / "config/gimbal.ini").read_text(encoding="utf-8"), encoding="utf-8")
         (bundle / fleetctl.PLANE_CONFIG).write_text(configuration.main, encoding="utf-8")
         (bundle / configuration.profile_path).write_text(configuration.profile_text, encoding="utf-8")
         (bundle / "lib/test.so").write_text("包内动态库", encoding="utf-8")
@@ -409,6 +410,31 @@ class FleetCtlTest(unittest.TestCase):
             self.assertIn("config/zenoh.json5", fleetctl.bundle_problems(bundle))
             (bundle / "lib/test.so").unlink()
             self.assertIn("lib/（为空）", fleetctl.bundle_problems(bundle))
+
+    def test_aisheng_gimbal_section_must_be_in_package(self):
+        plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
+        profile = f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = udpout://192.168.1.56:14580\n"
+        profile += "pod_model = aisheng_asd2\n"
+        with tempfile.TemporaryDirectory(prefix="fleet gimbal ") as directory:
+            bundle = self.write_bundle(directory, plane, profile=profile)
+            remote = self.local_remote({plane.host})
+            valid = "[aisheng_asd2]\nmount_yaw_deg = 0\nmount_pitch_deg = 90\n"
+            valid += ("az_min_deg = -60\naz_max_deg = 60\nel_min_deg = -80\nel_max_deg = 30\n"
+                      "az_rate_max_deg_s = 60\nel_rate_max_deg_s = 60\nstate_timeout_s = 0.1\n")
+            (bundle / "config/gimbal.ini").write_text(valid, encoding="utf-8")
+            self.assertEqual(fleetctl.read_bundle_config(plane, remote, bundle).get("camera", "pod_model"),
+                             "aisheng_asd2")
+            (bundle / "config/gimbal.ini").write_text("[zhongke_d80]\n", encoding="utf-8")
+            with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[aisheng_asd2\\] 章节"):
+                fleetctl.read_bundle_config(plane, remote, bundle)
+            invalid = valid.replace("state_timeout_s = 0.1", "state_timeout_s = 0")
+            (bundle / "config/gimbal.ini").write_text(invalid, encoding="utf-8")
+            with self.assertRaisesRegex(fleetctl.FleetError, "非法数值范围"):
+                fleetctl.read_bundle_config(plane, remote, bundle)
+            old_key = valid.replace("mount_yaw_deg", "mount_yaw_rad")
+            (bundle / "config/gimbal.ini").write_text(old_key, encoding="utf-8")
+            with self.assertRaisesRegex(fleetctl.FleetError, "参数项不完整或含未知项"):
+                fleetctl.read_bundle_config(plane, remote, bundle)
 
     def test_ensure_bundle_runs_package_dependency_check_before_returning(self):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
@@ -1238,7 +1264,9 @@ class FleetCtlTest(unittest.TestCase):
             "行为树结构: currentBehaviorTree=AntiUav\n"
             "AntiUav 任务已创建: taskId=user-task targetTrackId=target\n"
             "中制导会话启动\n中制导初始化完成: trackId=target history_size=30\n"
-            "Offboard 速度及加速度启动\n中制导算法首次增量量测更新\n"
+            "中制导算法 MidcourseAlgorithm::update 输出: 返回值=true "
+            "output={cmd={mode=VelocityAcceleration value=VelocityAccelerationCommand{}}} error=\n"
+            "中制导算法首次增量量测更新\n"
         ) + self.midcourse_update_logs()
         failure = (
             "中制导目标雷达信息超时: trackId=target 未更新时长=5001毫秒 target_timeout_ms=5000（目标更新中断）\n"

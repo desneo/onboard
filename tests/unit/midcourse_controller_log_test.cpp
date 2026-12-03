@@ -22,6 +22,7 @@ namespace {
 
 std::int64_t test_now_ms = 1'000'000;
 constexpr double kTestPi = 3.14159265358979323846;
+constexpr double kTestRadToDeg = 180.0 / kTestPi;
 
 struct AlgorithmCalls {
     int init = 0;
@@ -39,6 +40,7 @@ struct AlgorithmCalls {
         plane::algorithm::TwoAxisGimbalControlMode::AngleTrack;
     std::optional<plane::algorithm::MidcourseVehicleState> last_gimbal_vehicle;
     std::optional<plane::algorithm::TwoAxisGimbalState> last_gimbal_state;
+    std::optional<plane::algorithm::TwoAxisGimbalConfig> last_init_gimbal;
     std::int64_t init_advance_ms = 0;
     std::int64_t update_advance_ms = 0;
 } algorithm_calls;
@@ -277,6 +279,7 @@ bool MidcourseAlgorithm::init(const std::vector<TargetMeasurement>& history, con
     require(history.size() == 20, "日志测试初始化未获得完整 20 帧历史");
     ++algorithm_calls.init;
     impl_->mode = config.control_output_mode;
+    algorithm_calls.last_init_gimbal = config.gimbal;
     test_now_ms += algorithm_calls.init_advance_ms;
     error.clear();
     return true;
@@ -383,15 +386,11 @@ int main() {
         config.midcourse_algorithm.max_descent_speed_m_s = 5.006;
         config.midcourse_algorithm.cmd_accel_max_m_s2 = 5.126;
         config.midcourse_algorithm.yaw_rate_max_deg_s = 30.126;
-        config.midcourse_algorithm.gimbal.mount_yaw_rad = -0.001;
-        config.midcourse_algorithm.gimbal.mount_pitch_rad = 1.2;
-        config.midcourse_algorithm.gimbal.az_min_rad = -1.1;
-        config.midcourse_algorithm.gimbal.az_max_rad = 1.1;
-        config.midcourse_algorithm.gimbal.el_min_rad = -1.2;
-        config.midcourse_algorithm.gimbal.el_max_rad = 0.4;
-        config.midcourse_algorithm.gimbal.az_rate_max_rad_s = 0.8;
-        config.midcourse_algorithm.gimbal.el_rate_max_rad_s = 0.7;
-        config.midcourse_algorithm.gimbal.state_timeout_s = 0.25;
+        config.gimbal_degrees = plane::core::TwoAxisGimbalDegreesConfig{
+            -0.001 * kTestRadToDeg, 1.2 * kTestRadToDeg,
+            -1.1 * kTestRadToDeg, 1.1 * kTestRadToDeg,
+            -1.2 * kTestRadToDeg, 0.4 * kTestRadToDeg,
+            0.8 * kTestRadToDeg, 0.7 * kTestRadToDeg, 0.25};
         config.midcourse_algorithm.platform_direction_count = 12;
         config.midcourse_algorithm.handover_terminal_weight = 2.5;
         config.midcourse_algorithm.mode_hysteresis = 1.8;
@@ -436,6 +435,17 @@ int main() {
         require(controller.begin("log-target", store.gcs_target_revision(), error), "日志测试会话启动失败");
         publish_session_history();
         tick(0);
+        require(algorithm_calls.last_init_gimbal &&
+                    std::abs(algorithm_calls.last_init_gimbal->mount_yaw_rad + 0.001) < 1e-12 &&
+                    std::abs(algorithm_calls.last_init_gimbal->mount_pitch_rad - 1.2) < 1e-12 &&
+                    std::abs(algorithm_calls.last_init_gimbal->az_min_rad + 1.1) < 1e-12 &&
+                    std::abs(algorithm_calls.last_init_gimbal->az_max_rad - 1.1) < 1e-12 &&
+                    std::abs(algorithm_calls.last_init_gimbal->el_min_rad + 1.2) < 1e-12 &&
+                    std::abs(algorithm_calls.last_init_gimbal->el_max_rad - 0.4) < 1e-12 &&
+                    std::abs(algorithm_calls.last_init_gimbal->az_rate_max_rad_s - 0.8) < 1e-12 &&
+                    std::abs(algorithm_calls.last_init_gimbal->el_rate_max_rad_s - 0.7) < 1e-12 &&
+                    std::abs(algorithm_calls.last_init_gimbal->state_timeout_s - 0.25) < 1e-12,
+                "云台角度配置未在算法初始化前转换为弧度");
         require_update_pairs(*sink, {1'000'000});
         for (int index = 1; index <= 9; ++index) {
             test_now_ms = 1'000'000 + index * 50;

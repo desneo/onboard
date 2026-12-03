@@ -30,6 +30,7 @@ rm -rf -- "${PLANE_DIR}/plugins" "${PLANE_DIR}/models" "${PLANE_DIR}/configs" "$
 
 # 配置文件：每次从工程生成。
 install -m 0644 "${ROOT}/config/plane.ini" "${PLANE_DIR}/config/plane.ini"
+install -m 0644 "${ROOT}/config/gimbal.ini" "${PLANE_DIR}/config/gimbal.ini"
 rm -f -- "${PLANE_DIR}/config/plane.conf"
 install -m 0644 "${ROOT}/config/zenoh.json5" "${PLANE_DIR}/config/zenoh.json5"
 install -m 0644 "${ROOT}/config/profiles/"*.ini "${PLANE_DIR}/config/profiles/"

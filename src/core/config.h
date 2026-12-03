@@ -14,6 +14,19 @@ namespace plane::core {
 inline constexpr int kMinMidcourseTargetHistorySize = 5;
 inline constexpr int kMaxMidcourseTargetHistorySize = 30;
 
+/// 部署文件中的两轴导引头能力；调用中制导算法前再转换为 rad／rad/s。
+struct TwoAxisGimbalDegreesConfig {
+    double mount_yaw_deg = 0.0;
+    double mount_pitch_deg = 0.0;
+    double az_min_deg = 0.0;
+    double az_max_deg = 0.0;
+    double el_min_deg = 0.0;
+    double el_max_deg = 0.0;
+    double az_rate_max_deg_s = 0.0;
+    double el_rate_max_deg_s = 0.0;
+    double state_timeout_s = 0.0;
+};
+
 /// 运行配置；第一版系统参数与 SystemParam 对齐（ARCHITECTURE §7）。
 struct AppConfig {
     plane::model::SystemParam system_param;
@@ -25,6 +38,8 @@ struct AppConfig {
     std::string board_ip;
     std::string pod_local_ip;
     std::string pod_model;
+    std::string gimbal_config_file;
+    std::optional<TwoAxisGimbalDegreesConfig> gimbal_degrees;
     std::string pod_video_url;
     std::string pod_control_url;
     bool pod_status_forward_enabled = false;
@@ -80,15 +95,6 @@ struct AppConfig {
         config.yaw_mode = 1;
         config.enable_internal_terminal_confirmation = false;
         config.seeker_type = plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
-        config.gimbal.mount_yaw_rad = 0.0;
-        config.gimbal.mount_pitch_rad = 1.5707963267948966;
-        config.gimbal.az_min_rad = -1.0471975511965976;
-        config.gimbal.az_max_rad = 1.0471975511965976;
-        config.gimbal.el_min_rad = -1.3962634015954636;
-        config.gimbal.el_max_rad = 0.5235987755982988;
-        config.gimbal.az_rate_max_rad_s = 1.0471975511965976;
-        config.gimbal.el_rate_max_rad_s = 1.0471975511965976;
-        config.gimbal.state_timeout_s = 0.1;
         return config;
     }(bt_tick_period_s());
 };

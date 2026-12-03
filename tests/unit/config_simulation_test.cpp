@@ -17,15 +17,22 @@ int main() {
     struct Cleanup {
         const char* path;
         std::string profile_path;
+        std::string gimbal_path;
         ~Cleanup() {
             std::filesystem::remove(path);
             std::filesystem::remove(profile_path);
+            std::filesystem::remove(gimbal_path);
         }
-    } cleanup{path, std::string(path) + ".ini"};
+    } cleanup{path, std::string(path) + ".ini", std::string(path) + ".gimbal.ini"};
 
     const std::vector<std::string> first{"10.0.0.2", "192.168.1.100", "192.168.1.100"};
     const auto write_profile = [&](const std::string& content) {
         std::ofstream file(cleanup.profile_path);
+        file << content;
+        return static_cast<bool>(file);
+    };
+    const auto write_gimbal = [&](const std::string& content) {
+        std::ofstream file(cleanup.gimbal_path);
         file << content;
         return static_cast<bool>(file);
     };
@@ -37,7 +44,8 @@ int main() {
     };
     const auto write_main = [&](const std::string& content, const RequiredOptions& options = {}) {
         std::ofstream file(path);
-        file << "[deployment]\nprofile = " << cleanup.profile_path << '\n';
+        file << "[deployment]\nprofile = " << cleanup.profile_path
+             << "\ngimbal_config_file = " << cleanup.gimbal_path << '\n';
         if (options.pod_state_report_hz) {
             file << "[camera]\npod_state_report_hz = " << *options.pod_state_report_hz << '\n';
         }
@@ -66,6 +74,7 @@ int main() {
         return 62;
     }
     if (!defaults.plane_id.empty() || !defaults.board_ip.empty() || !defaults.pod_local_ip.empty() ||
+        !defaults.gimbal_config_file.empty() || defaults.gimbal_degrees ||
         defaults.pod_status_forward_enabled || !defaults.pod_status_forward_url.empty() ||
         !defaults.fc_link_type.empty() ||
         !defaults.fc_udp_url.empty() || !defaults.fc_serial_device.empty() || defaults.fc_serial_baud != 0 ||
@@ -80,11 +89,6 @@ int main() {
         defaults.midcourse_algorithm.replan_period_s != 1.0 ||
         defaults.midcourse_algorithm.replan_freeze_s != 2.5 ||
         defaults.midcourse_algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
-        defaults.midcourse_algorithm.gimbal.mount_pitch_rad != 1.5707963267948966 ||
-        defaults.midcourse_algorithm.gimbal.az_min_rad != -1.0471975511965976 ||
-        defaults.midcourse_algorithm.gimbal.az_max_rad != 1.0471975511965976 ||
-        defaults.midcourse_algorithm.gimbal.el_min_rad != -1.3962634015954636 ||
-        defaults.midcourse_algorithm.gimbal.el_max_rad != 0.5235987755982988 ||
         defaults.midcourse_algorithm.recovery_vz_deadband_m_s != 0.1 ||
         defaults.midcourse_algorithm.recovery_altitude_tolerance_m != 0.3) {
         return 28;
@@ -127,17 +131,20 @@ int main() {
     RequiredOptions custom_options;
     custom_options.target_history_size = "30";
     custom_options.target_timeout_ms = "6500";
+    if (!write_profile("[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
+                       "pod_model = aisheng_asd2\n") ||
+        !write_gimbal("[aisheng_asd2]\nmount_yaw_deg = 10\nmount_pitch_deg = 75\n"
+                      "az_min_deg = -50\naz_max_deg = 45\nel_min_deg = -40\nel_max_deg = 30\n"
+                      "az_rate_max_deg_s = 30\nel_rate_max_deg_s = 25\nstate_timeout_s = 0.3\n")) {
+        return 63;
+    }
     if (!write_main("[logging]\nflush_interval_ms = 250\n"
                     "[midcourse]\ninit_timeout_ms = 12345\n"
                     "target_invalid_grace_s = 2.0\n"
                     "[midcourse_algorithm]\nuse_px4_limits = true\nmax_horizontal_speed_m_s = 30.0\n"
                     "max_climb_speed_m_s = 8.0\nmax_descent_speed_m_s = 4.0\ncmd_accel_max_m_s2 = 7.0\n"
                     "hover_brake_accel_m_s2 = 4.0\ntrack_gain_d = 0.25\n"
-                    "gimbal.mount_yaw_rad = 0.1\n"
-                    "gimbal.mount_pitch_rad = 1.2\ngimbal.az_min_rad = -0.9\ngimbal.az_max_rad = 0.8\n"
-                    "gimbal.el_min_rad = -0.7\ngimbal.el_max_rad = 0.6\n"
-                    "gimbal.az_rate_max_rad_s = 0.5\ngimbal.el_rate_max_rad_s = 0.4\n"
-                    "gimbal.state_timeout_s = 0.3\nplatform_direction_count = 12\n"
+                    "platform_direction_count = 12\n"
                     "handover_terminal_weight = 1.5\nmode_hysteresis = 1.6\nmode_dwell_s = 2.5\n"
                     "anchor_smooth_max_m = 18.0\nanchor_smooth_speed_k = 1.2\n"
                     "handover_ready_hold_s = 0.8\nhandover_ready_exit_scale = 1.25\n"
@@ -165,11 +172,12 @@ int main() {
         algorithm.hover_brake_accel_m_s2 != 4.0 || algorithm.track_gain_d != 0.25 ||
         algorithm.target_invalid_grace_s != 2.0 ||
         algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
-        algorithm.gimbal.mount_yaw_rad != 0.1 || algorithm.gimbal.mount_pitch_rad != 1.2 ||
-        algorithm.gimbal.az_min_rad != -0.9 || algorithm.gimbal.az_max_rad != 0.8 ||
-        algorithm.gimbal.el_min_rad != -0.7 || algorithm.gimbal.el_max_rad != 0.6 ||
-        algorithm.gimbal.az_rate_max_rad_s != 0.5 || algorithm.gimbal.el_rate_max_rad_s != 0.4 ||
-        algorithm.gimbal.state_timeout_s != 0.3 || algorithm.platform_direction_count != 12 ||
+        !config.gimbal_degrees || config.gimbal_degrees->mount_yaw_deg != 10 ||
+        config.gimbal_degrees->mount_pitch_deg != 75 ||
+        config.gimbal_degrees->az_min_deg != -50 || config.gimbal_degrees->az_max_deg != 45 ||
+        config.gimbal_degrees->el_min_deg != -40 || config.gimbal_degrees->el_max_deg != 30 ||
+        config.gimbal_degrees->az_rate_max_deg_s != 30 || config.gimbal_degrees->el_rate_max_deg_s != 25 ||
+        config.gimbal_degrees->state_timeout_s != 0.3 || algorithm.platform_direction_count != 12 ||
         algorithm.handover_terminal_weight != 1.5 || algorithm.mode_hysteresis != 1.6 ||
         algorithm.mode_dwell_s != 2.5 || algorithm.anchor_smooth_max_m != 18.0 ||
         algorithm.anchor_smooth_speed_k != 1.2 || algorithm.handover_ready_hold_s != 0.8 ||
@@ -180,6 +188,32 @@ int main() {
         algorithm.control_output_mode != plane::algorithm::MidcourseControlMode::Attitude ||
         algorithm.yaw_mode != 0) {
         return 6;
+    }
+
+    const auto valid_aisheng_config = *config.gimbal_degrees;
+    if (!write_gimbal("[zhongke_d80]\nmount_yaw_deg = 0\n") ||
+        plane::core::load_config(path, config, &first) ||
+        !config.gimbal_degrees || config.gimbal_degrees->mount_pitch_deg != valid_aisheng_config.mount_pitch_deg) {
+        return 64;
+    }
+    if (!write_gimbal("[aisheng_asd2]\nmount_yaw_deg = 0\n") ||
+        plane::core::load_config(path, config, &first) ||
+        !config.gimbal_degrees || config.gimbal_degrees->mount_pitch_deg != valid_aisheng_config.mount_pitch_deg) {
+        return 65;
+    }
+    if (!write_gimbal("[aisheng_asd2]\nmount_yaw_rad = 0\nmount_pitch_rad = 1.57\n"
+                      "az_min_rad = -1\naz_max_rad = 1\nel_min_rad = -1\nel_max_rad = 0.5\n"
+                      "az_rate_max_rad_s = 1\nel_rate_max_rad_s = 1\nstate_timeout_s = 0.3\n") ||
+        plane::core::load_config(path, config, &first) ||
+        !config.gimbal_degrees || config.gimbal_degrees->mount_pitch_deg != valid_aisheng_config.mount_pitch_deg) {
+        return 67;
+    }
+    if (!write_gimbal("[aisheng_asd2]\nmount_yaw_deg = 10\nmount_pitch_deg = 75\n"
+                      "az_min_deg = -50\naz_max_deg = 45\nel_min_deg = -40\nel_max_deg = 30\n"
+                      "az_rate_max_deg_s = 30\nel_rate_max_deg_s = 25\nstate_timeout_s = 0.3\n") ||
+        !write_main("[midcourse_algorithm]\ngimbal.mount_pitch_rad = 1.2\n") ||
+        plane::core::load_config(path, config, &first)) {
+        return 66;
     }
 
     for (const std::string invalid : {"1", "0", "True", "False", "on", "off", "yes", "abc", ""}) {
@@ -277,6 +311,7 @@ int main() {
         config.midcourse_target_history_size != 20 || config.midcourse_target_timeout_ms != 5000 ||
         config.log_flush_interval_ms != 1000 ||
         config.midcourse_algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::Strapdown ||
+        config.gimbal_degrees ||
         config.zenoh_listen != "tcp/192.168.1.100:7447" ||
         config.zenoh_connect != "tcp/192.168.1.41:7447,tcp/192.168.1.9:7447,tcp/192.168.1.102:7447") {
         return 9;

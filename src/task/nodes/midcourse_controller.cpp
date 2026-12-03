@@ -29,6 +29,21 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kRadToDeg = 180.0 / kPi;
 
+plane::algorithm::TwoAxisGimbalConfig gimbal_config_for_algorithm(
+    const plane::core::TwoAxisGimbalDegreesConfig& degrees) {
+    plane::algorithm::TwoAxisGimbalConfig config;
+    config.mount_yaw_rad = degrees.mount_yaw_deg * kDegToRad;
+    config.mount_pitch_rad = degrees.mount_pitch_deg * kDegToRad;
+    config.az_min_rad = degrees.az_min_deg * kDegToRad;
+    config.az_max_rad = degrees.az_max_deg * kDegToRad;
+    config.el_min_rad = degrees.el_min_deg * kDegToRad;
+    config.el_max_rad = degrees.el_max_deg * kDegToRad;
+    config.az_rate_max_rad_s = degrees.az_rate_max_deg_s * kDegToRad;
+    config.el_rate_max_rad_s = degrees.el_rate_max_deg_s * kDegToRad;
+    config.state_timeout_s = degrees.state_timeout_s;
+    return config;
+}
+
 std::string geo_text(const plane::model::GeoPoint& value) {
     return fmt::format("{{latitude={:.6f} longitude={:.6f} height={:.1f} altitude={:.1f}}}", value.latitude,
                        value.longitude, value.height, value.altitude);
@@ -267,6 +282,13 @@ struct MidcourseController::Impl {
                 return false;
             }
             algorithm_config.seeker_type = *seeker_type;
+            if (*seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal) {
+                if (!config.gimbal_degrees) {
+                    error = "缺少 pod_model 对应的两轴导引头角度参数: pod_model=" + config.pod_model;
+                    return false;
+                }
+                algorithm_config.gimbal = gimbal_config_for_algorithm(*config.gimbal_degrees);
+            }
             if (config.midcourse_use_px4_limits) {
                 plane::flight_control::FlightControlParams flight_params;
                 if (!flight_control.get_cached_flight_control_params(flight_params, error)) {

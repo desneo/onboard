@@ -23,7 +23,7 @@
 进入 Midcourse 前先由 `WaitTarget` 检查本次任务的首帧雷达信息，随包超时值为 5000 ms；
 任务启动后完全没有有效更新时停留在该门控并失败，不创建中制导会话。任务前缓存不参与本次算法初始化。
 从反无任务启动起累计 `midcourse.target_history_size` 指定数量的目标航迹有效数据，Arm／Takeoff 期间收到的数据有效；
-进入 Midcourse 时数据已收齐且最新帧未超时，就立即初始化并启动 Offboard；
+进入 Midcourse 时数据已收齐且最新帧未超时，就立即初始化并使用 Offboard；若起飞阶段已进入 Offboard，则继续使用该模式；
 启动前不以飞控末制导状态作为门槛，状态缺失、过期或不是 `NotStarted` 时记录 `[warn]` 后继续中制导；
 首帧和任意后续有效帧之间超过阈值时停止 Offboard 并上报 `Failed`。中制导有效输出首次出现
 `handover_ready=true` 前，平台式导引头在每个有效 tick 根据实际吊舱反馈执行角度跟踪；首次出现
@@ -356,6 +356,11 @@ pod_status_forward_url = udp://192.168.1.56:9000
 飞控、Zenoh 和其他业务模块启动。UDP socket 绑定 `pod_local_ip` 和系统分配的临时端口，
 `pod_control_url` 仍表示吊舱远端地址。
 
+`[deployment].gimbal_config_file` 指向独立的两轴导引头参数文件，随包值为 `config/gimbal.ini`。
+文件按 `pod_model` 分节；艾晟和中科必须提供同名章节及全部九项参数，缺项或非法值会使配置加载失败。
+角度和角速度分别使用 deg 和 deg/s；机载在中制导算法初始化前换算为 rad 和 rad/s。
+捷联使用固定光轴，不读取云台参数章节。
+
 `pod_status_forward_enabled` 缺省为 `false`。启用时 `pod_status_forward_url` 必填，
 支持 `udp://<IPv4>:<端口>` 和 `serial:///绝对设备路径:<波特率>`。机载只转发型号驱动
 校验通过的厂商原始状态帧：UDP 一帧对应一个数据报，串口按原字节连续写入且不加
@@ -426,7 +431,7 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `midcourse_algorithm.control_output_mode` | 默认 `VelocityAcceleration`，可选 `Attitude` |
 | `midcourse_algorithm.hover_brake_accel_m_s2` | 速度档触发悬停时的减速度，默认 5 m/s² |
 | `midcourse_algorithm.yaw_mode` / `yaw_rate_max_deg_s` | 默认 `1` 按速度方向调整期望航向，变化率上限 45 deg/s；`0` 保持当前航向 |
-| `midcourse_algorithm.gimbal.*` | D75 云台零位安装角、方位/俯仰机械限位、角速度能力和状态超时；角度使用 rad，角速度使用 rad/s |
+| `deployment.gimbal_config_file` | 两轴导引头参数文件；按 `pod_model` 选择同名章节，角度使用 deg，角速度使用 deg/s，状态超时使用 s |
 | `midcourse_algorithm.platform_direction_count` / `handover_terminal_weight` | 平台式周向候选数和末端代价权重，默认 `8`、`1.0` |
 | `midcourse_algorithm.replan_period_s` | 重规划尝试的最小间隔，默认 1.0 秒 |
 | `midcourse_algorithm.replan_freeze_s` | 重规划近端冻结时长，默认 2.5 秒 |
@@ -438,12 +443,14 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `midcourse_algorithm.enable_internal_terminal_confirmation` | 固定为 `false`，不使用算法内部末端确认 |
 | `midcourse_algorithm.handover_ready_hold_s` / `handover_ready_exit_scale` | 交班条件进入去抖时长和退出距离倍率，默认 `1.0 s`、`1.1`；结果与飞控末制导准备状态共同参与交班判断 |
 
-D75 静态能力配置为 `mount_yaw_rad=0`、`mount_pitch_rad=1.5707963267948966`，
-方位限位 `[-1.0471975511965976, 1.0471975511965976] rad`，俯仰限位
-`[-1.3962634015954636, 0.5235987755982988] rad`，两轴最大角速度均为
-`1.0471975511965976 rad/s`，`state_timeout_s=0.1`。`TwoAxisGimbal` 使用这些参数约束交班候选和角度跟踪，
+D75 静态能力在 `config/gimbal.ini` 的 `[aisheng_asd2]` 章节配置为 `mount_yaw_deg=0`、`mount_pitch_deg=90`，
+方位限位 `[-60, 60] deg`，俯仰限位 `[-80, 30] deg`，两轴最大角速度均为
+`60 deg/s`，`state_timeout_s=0.1`。`TwoAxisGimbal` 使用换算后的弧度参数约束交班候选和角度跟踪，
 并以 `state_timeout_s` 判定实际吊舱反馈是否仍可用于控制；
 `Strapdown` 不调用 `updateGimbal()`。
+中科 D80 的 `[zhongke_d80]` 章节使用 SITL 模型的方位限位 `[-90°, 90°]`、俯仰限位
+`[-90°, 30°]` 和两轴最大角速度 `20°/s`；零位光轴朝模型 FLU `+Z`，在算法 FRD 坐标下
+对应 `mount_pitch_deg=90`。`state_timeout_s=0.1` 是机载反馈时效阈值。
 `MidcourseSeekerType` 是算法内部参数，机载在中制导初始化前按 `pod_model` 强制设置；未知或未配置的
 `pod_model` 不得启动中制导。
 
@@ -515,7 +522,7 @@ python3 tools/fleetctl.py test-midcourse --count 1 --target-track-id <track_id>
 工具部署到 `uav1`，监听 `192.168.1.100:7790`。以下 N 表示 `midcourse.target_history_size` 的配置值。
 机载程序从启动起持续缓存每个航迹最近 N 帧，但每个反无任务建立独立的初始化数据集，不使用任务启动前缓存。
 测试从反无任务启动后持续发送目标航迹 N 帧有效且时间戳严格递增的数据，确认 Arm／Takeoff 期间数据参与累计，
-进入 Midcourse 时数据就绪便立即初始化和启动 Offboard，再发送第 N+1 帧验证
+进入 Midcourse 时数据就绪便立即初始化和使用 Offboard，再发送第 N+1 帧验证
 增量更新、持续运行和 Task Stop 清理。目标 ID 留空时，机载只在当前候选唯一时自动锁定。
 
 对已启动的场景 02 执行完整自动交班验收时，使用：

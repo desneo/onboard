@@ -91,7 +91,7 @@ std::unordered_map<std::string, IniOptions> read_profile(const std::string& path
         if (line.front() == '[') {
             section = section_name(line);
             if (section.empty() || section.find_first_of("/*?#$[] \t") != std::string::npos) {
-                throw std::runtime_error("飞机 ID 无效，行号=" + std::to_string(line_number));
+                throw std::runtime_error("配置节名无效，行号=" + std::to_string(line_number));
             }
             if (!entries.try_emplace(section).second) {
                 throw std::runtime_error("配置节重复: [" + section + "]");
@@ -116,6 +116,56 @@ std::unordered_map<std::string, IniOptions> read_profile(const std::string& path
 std::string profile_value(const IniOptions& options, const std::string& key) {
     const auto it = options.find(key);
     return it == options.end() ? std::string{} : it->second;
+}
+
+TwoAxisGimbalDegreesConfig load_gimbal_config(const std::string& path, const std::string& pod_model) {
+    std::unordered_map<std::string, IniOptions> sections;
+    try {
+        sections = read_profile(path);
+    } catch (const std::exception& error) {
+        throw std::runtime_error("读取导引头参数文件失败: path=" + path + " " + error.what());
+    }
+    const auto selected = sections.find(pod_model);
+    if (selected == sections.end()) {
+        throw std::runtime_error("导引头参数缺少型号章节: path=" + path + " pod_model=" + pod_model);
+    }
+    static constexpr std::array fields{
+        std::pair{"mount_yaw_deg", &TwoAxisGimbalDegreesConfig::mount_yaw_deg},
+        std::pair{"mount_pitch_deg", &TwoAxisGimbalDegreesConfig::mount_pitch_deg},
+        std::pair{"az_min_deg", &TwoAxisGimbalDegreesConfig::az_min_deg},
+        std::pair{"az_max_deg", &TwoAxisGimbalDegreesConfig::az_max_deg},
+        std::pair{"el_min_deg", &TwoAxisGimbalDegreesConfig::el_min_deg},
+        std::pair{"el_max_deg", &TwoAxisGimbalDegreesConfig::el_max_deg},
+        std::pair{"az_rate_max_deg_s", &TwoAxisGimbalDegreesConfig::az_rate_max_deg_s},
+        std::pair{"el_rate_max_deg_s", &TwoAxisGimbalDegreesConfig::el_rate_max_deg_s},
+        std::pair{"state_timeout_s", &TwoAxisGimbalDegreesConfig::state_timeout_s},
+    };
+    if (selected->second.size() != fields.size()) {
+        throw std::runtime_error("导引头参数项数量不正确: pod_model=" + pod_model);
+    }
+    TwoAxisGimbalDegreesConfig config{};
+    for (const auto& [key, member] : fields) {
+        const auto value = selected->second.find(key);
+        if (value == selected->second.end()) {
+            throw std::runtime_error("导引头参数缺少配置项: pod_model=" + pod_model + " key=" + key);
+        }
+        std::size_t parsed = 0;
+        double number = 0.0;
+        try {
+            number = std::stod(value->second, &parsed);
+        } catch (const std::exception&) {
+            throw std::runtime_error("导引头参数值非法: pod_model=" + pod_model + " key=" + key);
+        }
+        if (parsed != value->second.size() || !std::isfinite(number)) {
+            throw std::runtime_error("导引头参数值非法: pod_model=" + pod_model + " key=" + key);
+        }
+        config.*member = number;
+    }
+    if (config.az_min_deg >= config.az_max_deg || config.el_min_deg >= config.el_max_deg ||
+        config.az_rate_max_deg_s <= 0.0 || config.el_rate_max_deg_s <= 0.0 || config.state_timeout_s <= 0.0) {
+        throw std::runtime_error("导引头参数范围非法: pod_model=" + pod_model);
+    }
+    return config;
 }
 
 bool profile_bool(const IniOptions& options, const std::string& key, bool default_value) {
@@ -285,7 +335,6 @@ void apply_profile(const std::string& path, const std::vector<std::string>& loca
 bool load_midcourse_algorithm_option(const std::string& key, const std::string& value, AppConfig& out) {
     using plane::algorithm::MidCourseConfig;
     using plane::algorithm::MidcourseControlMode;
-    using plane::algorithm::TwoAxisGimbalConfig;
     static const std::unordered_map<std::string, double MidCourseConfig::*> numeric_fields = {
         {"max_horizontal_speed_m_s", &MidCourseConfig::max_horizontal_speed_m_s},
         {"max_climb_speed_m_s", &MidCourseConfig::max_climb_speed_m_s},
@@ -335,19 +384,7 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
         {"handover_ready_hold_s", &MidCourseConfig::handover_ready_hold_s},
         {"handover_ready_exit_scale", &MidCourseConfig::handover_ready_exit_scale},
     };
-    static const std::unordered_map<std::string, double TwoAxisGimbalConfig::*> gimbal_numeric_fields = {
-        {"gimbal.mount_yaw_rad", &TwoAxisGimbalConfig::mount_yaw_rad},
-        {"gimbal.mount_pitch_rad", &TwoAxisGimbalConfig::mount_pitch_rad},
-        {"gimbal.az_min_rad", &TwoAxisGimbalConfig::az_min_rad},
-        {"gimbal.az_max_rad", &TwoAxisGimbalConfig::az_max_rad},
-        {"gimbal.el_min_rad", &TwoAxisGimbalConfig::el_min_rad},
-        {"gimbal.el_max_rad", &TwoAxisGimbalConfig::el_max_rad},
-        {"gimbal.az_rate_max_rad_s", &TwoAxisGimbalConfig::az_rate_max_rad_s},
-        {"gimbal.el_rate_max_rad_s", &TwoAxisGimbalConfig::el_rate_max_rad_s},
-        {"gimbal.state_timeout_s", &TwoAxisGimbalConfig::state_timeout_s},
-    };
     const auto field = numeric_fields.find(key);
-    const auto gimbal_field = gimbal_numeric_fields.find(key);
     try {
         if (field != numeric_fields.end()) {
             std::size_t parsed = 0;
@@ -357,13 +394,6 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
                     throw std::invalid_argument("重规划周期和冻结时长必须为正数");
                 }
                 out.midcourse_algorithm.*(field->second) = number;
-                return true;
-            }
-        } else if (gimbal_field != gimbal_numeric_fields.end()) {
-            std::size_t parsed = 0;
-            const double number = std::stod(value, &parsed);
-            if (parsed == value.size() && std::isfinite(number)) {
-                out.midcourse_algorithm.gimbal.*(gimbal_field->second) = number;
                 return true;
             }
         } else if (key == "platform_direction_count") {
@@ -490,7 +520,14 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             profile_configured = true;
             continue;
         }
+        if (section == "deployment" && raw_key == "gimbal_config_file") {
+            out.gimbal_config_file = value;
+            continue;
+        }
         if (section == "midcourse_algorithm") {
+            if (raw_key.rfind("gimbal.", 0) == 0) {
+                throw std::invalid_argument("云台参数须配置在 deployment.gimbal_config_file 指向的型号章节");
+            }
             if (!load_midcourse_algorithm_option(raw_key, value, out)) {
                 SPDLOG_WARN("未知配置项: {}.{}", section, raw_key);
             } else if (raw_key == "update_dt_s") {
@@ -635,6 +672,8 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
     loaded.log_flush_interval_ms = kDefaultLogFlushIntervalMs;
     loaded.log_level = spdlog::level::info;
     loaded.pod_state_report_hz = 0;
+    loaded.gimbal_config_file.clear();
+    loaded.gimbal_degrees.reset();
     loaded.bt_update_rate_hz = 0;
     loaded.midcourse_target_history_size = 0;
     loaded.midcourse_target_timeout_ms = 0;
@@ -649,6 +688,12 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
         }
         if (const auto seeker_type = midcourse_seeker_type_for_pod_model(loaded.pod_model)) {
             loaded.midcourse_algorithm.seeker_type = *seeker_type;
+            if (*seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal) {
+                if (loaded.gimbal_config_file.empty()) {
+                    throw std::runtime_error("缺少必填配置项 deployment.gimbal_config_file");
+                }
+                loaded.gimbal_degrees = load_gimbal_config(loaded.gimbal_config_file, loaded.pod_model);
+            }
         }
     } catch (const std::exception& error) {
         SPDLOG_ERROR("加载配置失败: path={} {}", profile.empty() ? path : profile, error.what());

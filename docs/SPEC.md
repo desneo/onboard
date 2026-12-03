@@ -187,7 +187,8 @@
 - `[midcourse].target_history_size` 配置每航迹目标历史缓存帧数，同时作为中制导初始化所需的本次任务有效帧数 N。
   必须填写 5～30 的整数。执行引擎在反无任务启动时记录目标版本，任务启动前缓存不参与中制导算法初始化；
   从任务启动起收到的锁定航迹有效数据在 Arm／Takeoff 期间继续累计。进入 Midcourse 时已收到 N 帧时间戳严格递增且
-  最新帧未超时的数据，就立即初始化算法并启动 Offboard；历史不足时继续等待，最长等待 30 秒。
+  最新帧未超时的数据，就立即初始化算法并使用 Offboard；若起飞阶段已进入 Offboard，则继续使用该模式。
+  历史不足时继续等待，最长等待 30 秒。
   初始化参考点使用本机起始位置。聚合算法使用 `update_dt_s` 作为固定制导周期，初始化与增量量测保留原始时间戳；
 - `[midcourse].target_timeout_ms` 配置当前目标连续无有效更新的超时阈值，单位为毫秒，必填正整数。
   `WaitTarget` 在 Midcourse 前等待本次任务首帧，并检查最后接收时间；零帧或仅有已超时帧时不得创建
@@ -201,7 +202,10 @@
   `MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 缓存值。断连时缓存失效，重连后重新读取；
 - `MidcourseSeekerType` 是算法内部参数，不接受 INI 配置。机载在中制导初始化前按部署预置的
   `pod_model` 设置：`jielian_a2416a` 为 `Strapdown`，`aisheng_asd2` 和 `zhongke_d80` 为
-  `TwoAxisGimbal`；未知或未配置的型号不得启动中制导。两轴模式使用配置的安装角、机械角限位和角速度能力
+  `TwoAxisGimbal`；未知或未配置的型号不得启动中制导。两轴型号从 `[deployment].gimbal_config_file`
+  指向的 INI 文件按 `pod_model` 读取同名章节；安装角和机械角限位使用 deg，角速度能力使用 deg/s，
+  `state_timeout_s` 使用秒。九项参数缺失或非法时配置加载失败；捷联不读取云台章节。
+  中制导初始化时将角度和角速度换算为算法接口的 rad 和 rad/s。两轴模式使用换算后的安装角、机械角限位和角速度能力
   约束交班候选和吊舱角度跟踪。每个成功 `update` 且尚未请求自动锁定的 tick，机载使用本机实际姿态生成
   body→NED 四元数，将艾晟或中科的实际偏航／俯仰角和角速度由 deg／deg/s 转换为 rad／rad/s，调用
   `updateGimbal()`；`AngleTrack` 的 `az_rad/el_rad` 直接转换为右偏航为正、上俯仰为正的

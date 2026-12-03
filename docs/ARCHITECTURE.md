@@ -61,8 +61,9 @@ Camera Control 管理吊舱生命周期和命令调度，按 `pod_model` 选择 
 直接链接 `libmidcourse_alg.so`，不通过 Plugin Management 或 Pluma 加载。构建及运行不依赖
 OpenCV、RGA、Pluma 或 RKNN。
 Midcourse Controller 在算法初始化前按 `pod_model` 设置内部 `MidcourseSeekerType`：捷联使用
-`Strapdown`，艾晟和中科使用 `TwoAxisGimbal`，不从 INI 读取该类型。两轴策略使用配置的静态能力做交班候选规划，
-并在每个成功 `update` 后使用本机 body→NED 四元数和实际吊舱反馈调用 `updateGimbal()`；Camera Control
+`Strapdown`，艾晟和中科使用 `TwoAxisGimbal`，不从 INI 读取该类型。配置文件的两轴安装角与机械限位
+使用 deg，角速度使用 deg/s；控制器在算法初始化前换算为 rad 和 rad/s，供交班候选规划和角度跟踪使用。
+每个成功 `update` 后，控制器使用本机 body→NED 四元数和实际吊舱反馈调用 `updateGimbal()`；Camera Control
 只保留最新任务角度，人工机械指令可锁存接管本次会话。机载不调用 `notifyHandoverConfirmed()`。
 Midcourse Controller 通过 Camera Control 声明任务自动锁定期望：有效算法输出首次出现
 `handover_ready=true` 时停止算法角度控制并先请求自动锁定，再下发本 tick 中制导设定值并检查飞控末制导准备状态；
@@ -246,8 +247,10 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 ## 6. 生命周期与并发
 
 - Core Runtime 从 `config/plane.ini` 加载通用运行参数，要求 `[deployment].profile` 存在且非空。
-  按本机 IPv4 在预置中唯一匹配飞机 ID、板卡 IP、飞控和吊舱配置，生成 Zenoh TCP 端点，
-  再以有效飞控地址计算仿真判定，并将同一份 `AppConfig` 交给各模块。
+  按本机 IPv4 在预置中唯一匹配飞机 ID、板卡 IP、飞控和吊舱配置，生成 Zenoh TCP 端点。
+  两轴型号从 `[deployment].gimbal_config_file` 指向的 INI 文件读取 `pod_model` 同名章节；
+  捷联不读取云台参数，缺少两轴型号参数时配置加载失败。
+  Core Runtime 以有效飞控地址计算仿真判定，并将同一份 `AppConfig` 交给各模块。
   `AppConfig` 保留模块需要的有效配置字段，身份和连接信息仅由预置填充；配置加载失败时不替换原配置。
 - Runtime 按注册顺序执行 `init/start`，按逆序执行 `stop/release`。
 - 日志保留同步写入和线程安全 sink，由 spdlog 内置的一个周期线程批量刷新普通日志。
@@ -343,7 +346,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 
 ## 8. 验证与交付
 
-- 部署统一采用全量运行包，程序、动态库、启停脚本、主配置、Zenoh 原生配置和全部部署预置
+- 部署统一采用全量运行包，程序、动态库、启停脚本、主配置、导引头参数文件、Zenoh 原生配置和全部部署预置
   均以本次包为唯一来源。部署配置只能从包内生成，不读取、合并或继承板端旧配置，
   不为旧版本、旧格式或旧板端配置增加迁移及兼容路径。
 - 部署前必须校验完整运行包及其配置引用；`deployment.profile` 必须非空，

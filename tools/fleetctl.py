@@ -12,6 +12,7 @@ import errno
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -413,7 +414,8 @@ def require_local_commands(commands: Iterable[str]) -> None:
 
 def bundle_problems(bundle: Path) -> list[str]:
     required_files = [
-        "plane", "runplane.sh", "stopplane.sh", "install-plane-service.sh", PLANE_CONFIG, "config/zenoh.json5",
+        "plane", "runplane.sh", "stopplane.sh", "install-plane-service.sh", PLANE_CONFIG,
+        "config/gimbal.ini", "config/zenoh.json5",
     ]
     required_files.extend(f"{PROFILE_DIR}/{path.name}" for path in sorted((ROOT / PROFILE_DIR).glob("*.ini")))
     required_dirs = ["lib"]
@@ -1042,6 +1044,35 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
         raise FleetError(f"{plane.plane_id} 读取运行包配置失败: {exc}") from exc
     configuration = PlaneConfiguration(main, profile, profile_text, settings)
     validate_deployment_identity(plane, configuration)
+    if configuration.get("camera", "pod_model") in {"aisheng_asd2", "zhongke_d80"}:
+        gimbal_reference = configuration.get("deployment", "gimbal_config_file").strip()
+        if not gimbal_reference:
+            raise FleetError(f"运行包 {PLANE_CONFIG} 的 deployment.gimbal_config_file 缺失或为空")
+        gimbal_file = bundle_config_file(bundle, gimbal_reference, "deployment.gimbal_config_file")
+        gimbal_parser = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+        try:
+            gimbal_parser.read_string(gimbal_file.read_text(encoding="utf-8"), source=str(gimbal_file))
+        except (configparser.Error, OSError, UnicodeError) as exc:
+            raise FleetError(f"读取导引头参数文件失败: {exc}") from exc
+        pod_model = configuration.get("camera", "pod_model")
+        if not gimbal_parser.has_section(pod_model):
+            raise FleetError(f"导引头参数文件缺少 [{pod_model}] 章节")
+        required = {
+            "mount_yaw_deg", "mount_pitch_deg", "az_min_deg", "az_max_deg", "el_min_deg", "el_max_deg",
+            "az_rate_max_deg_s", "el_rate_max_deg_s", "state_timeout_s",
+        }
+        section = gimbal_parser[pod_model]
+        if set(section) != required:
+            raise FleetError(f"导引头参数文件 [{pod_model}] 的参数项不完整或含未知项")
+        try:
+            values = {key: float(section[key]) for key in required}
+        except ValueError as exc:
+            raise FleetError(f"导引头参数文件 [{pod_model}] 含非法数值") from exc
+        if (not all(math.isfinite(value) for value in values.values()) or
+            values["az_min_deg"] >= values["az_max_deg"] or
+            values["el_min_deg"] >= values["el_max_deg"] or
+            min(values["az_rate_max_deg_s"], values["el_rate_max_deg_s"], values["state_timeout_s"]) <= 0):
+            raise FleetError(f"导引头参数文件 [{pod_model}] 含非法数值范围")
     return configuration
 
 
@@ -2201,11 +2232,11 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         if configuration.get("flight_control", "link_type") == "serial":
             flight_endpoint = f"serial://{configuration.get('flight_control', 'serial_device')}:{configuration.get('flight_control', 'serial_baud')}"
         mode = configuration.get("midcourse_algorithm", "control_output_mode", "VelocityAcceleration")
-        offboard_started = {
-            "VelocityAcceleration": "Offboard 速度及加速度启动",
-            "Attitude": "Offboard 姿态启动",
+        midcourse_command = {
+            "VelocityAcceleration": "mode=VelocityAcceleration value=VelocityAccelerationCommand",
+            "Attitude": "mode=Attitude value=AttitudeCommand",
         }.get(mode)
-        if offboard_started is None:
+        if midcourse_command is None:
             raise FleetError(f"control_output_mode 无效: {mode}")
         use_px4_limits = configuration.get("midcourse_algorithm", "use_px4_limits", "false").lower() in {"1", "true", "on"}
         report["flight_endpoint"] = flight_endpoint
@@ -2347,7 +2378,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
                 if target_id and actual_target != target_id:
                     raise FleetError(f"实际锁定航迹与指定 track_id 不一致: trackId={actual_target}")
                 report["target_track_id"] = actual_target
-                if offboard_started not in text or "中制导算法首次增量量测更新" not in text:
+                if midcourse_command not in text or "中制导算法首次增量量测更新" not in text:
                     return False
                 states = re.findall(
                     rf"收到飞机状态: planeId={re.escape(plane.plane_id)} fcLinkState=([^\s]+) "
@@ -2464,11 +2495,11 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             text = anti_uav_task_log(plane_log("midcourse-wait"), task_id)
             return (initialized_target(text) is not None
                     and "中制导算法首次增量量测更新" in text
-                    and offboard_started in text
+                    and midcourse_command in text
                     and "value=Offboard" in text)
 
         wait_until(
-            f"任务启动后外部雷达 {target_history_size}+1 帧到达并启动 {mode} Offboard",
+            f"任务启动后外部雷达 {target_history_size}+1 帧到达并使用 {mode} Offboard",
             automatic_midcourse_ready,
             args.radar_timeout,
         )
