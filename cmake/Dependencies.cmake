@@ -58,6 +58,7 @@ list(PREPEND CMAKE_PREFIX_PATH
   "${PLANE_3RDPARTY_DIR}/zenohcpp/1.10.0/${PLANE_PLATFORM_DIR}"
 )
 
+find_package(Threads REQUIRED)
 find_package(fmt REQUIRED CONFIG)
 find_package(spdlog REQUIRED CONFIG)
 find_package(GeographicLib REQUIRED CONFIG)
@@ -71,6 +72,19 @@ target_include_directories(plane_behaviortree INTERFACE
   "${PLANE_3RDPARTY_DIR}/behaviortree/4.10.0/${PLANE_PLATFORM_DIR}/include")
 target_link_libraries(plane_behaviortree INTERFACE
   "${PLANE_3RDPARTY_DIR}/behaviortree/4.10.0/${PLANE_PLATFORM_DIR}/lib/libbehaviortree_cpp.so")
+
+set(PLANE_ASIO_INCLUDE_DIR "${PLANE_3RDPARTY_DIR}/asio/1.32.0/include")
+if(NOT EXISTS "${PLANE_ASIO_INCLUDE_DIR}/asio.hpp")
+  message(FATAL_ERROR "缺少 Standalone Asio 头文件: ${PLANE_ASIO_INCLUDE_DIR}/asio.hpp")
+endif()
+
+add_library(plane_asio INTERFACE)
+target_include_directories(plane_asio SYSTEM INTERFACE "${PLANE_ASIO_INCLUDE_DIR}")
+target_compile_definitions(plane_asio INTERFACE
+  ASIO_STANDALONE
+  ASIO_NO_DEPRECATED
+)
+target_link_libraries(plane_asio INTERFACE Threads::Threads)
 
 add_library(plane_eventpp INTERFACE)
 target_include_directories(plane_eventpp INTERFACE
@@ -106,6 +120,7 @@ target_link_libraries(plane_deps INTERFACE
   MAVSDK::mavsdk
   zenohc::lib
   zenohcxx::zenohc
+  plane_asio
   plane_behaviortree
   plane_eventpp
   plane_magic_enum
@@ -113,6 +128,7 @@ target_link_libraries(plane_deps INTERFACE
 )
 
 add_library(plane::deps ALIAS plane_deps)
+add_library(plane::asio ALIAS plane_asio)
 add_library(plane::common_include ALIAS plane_common_include)
 add_library(plane::behaviortree ALIAS plane_behaviortree)
 add_library(plane::eventpp ALIAS plane_eventpp)

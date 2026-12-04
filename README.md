@@ -91,7 +91,7 @@ TCP/UDP socket 均绑定预置中的 `pod_local_ip`，使吊舱流量使用板�
 当前已知限制：
 
 - 末制导算法由飞控实现；机载只负责交班编排、命令下发和状态跟踪，不实现目标锁定判定或末段控制算法。
-- 吊舱控制链路支持 TCP（艾晟）和 UDP（捷联、中科）；RK3588 须由系统网络预先在对应网口上配置 `pod_local_ip`。
+- 吊舱控制链路支持 TCP、UDP 和串口（`serial:///绝对设备路径:<波特率>`）；TCP/UDP 接入时，RK3588 须由系统网络预先在对应网口上配置 `pod_local_ip`。
 - 友机状态参与 GCS 雷达航迹过滤，但尚未参与编队、避碰或其他协同决策。
 
 ## 目录概览
@@ -120,7 +120,7 @@ docs/                 需求、架构和测试说明
 算法库与机载需使用同一版本的 `common_include/algorithm/midcourse_alg.h`；公共结构体变更后需重建算法库。
 如通过 `PLANE_MIDCOURSE_ALG_LIBRARY` 指定库路径，运行包使用该路径下的库。最终程序不得依赖
 `libpluma`。主要依赖还包括 MAVSDK、Zenoh、
-BehaviorTree.CPP、eventpp、GeographicLib、spdlog、fmt、nlohmann-json 和 magic_enum。
+BehaviorTree.CPP、Standalone Asio、eventpp、GeographicLib、spdlog、fmt、nlohmann-json 和 magic_enum。
 
 依赖缺失时应补充对应本地库，项目不会在线下载依赖。
 
@@ -351,10 +351,9 @@ pod_status_forward_url = udp://192.168.1.56:9000
 
 启动时，程序用已启用的非回环网卡 IPv4 地址匹配 `board_ip`。预置须有唯一匹配，飞机 ID 和板卡 IP 在文件内也须唯一。配置无法读取、必填项无效或匹配失败时，程序退出并记录原因。
 命中的节提供本机身份、飞控连接和吊舱配置，`pod_video_url` 随 `AgentInfo` 上报。
-`pod_model`、`pod_video_url` 和 `pod_control_url` 均可留空。配置吊舱时，`pod_local_ip`
+`pod_model`、`pod_video_url` 和 `pod_control_url` 均可留空。`pod_control_url` 支持 `tcp://`、`udp://` 和 `serial:///绝对设备路径:<波特率>`；配置 TCP 或 UDP 吊舱时，`pod_local_ip`
 缺失、不是有效单播 IPv4 或无法绑定只会禁用吊舱控制并通过日志和 `PodState` 提示，不会阻止
-飞控、Zenoh 和其他业务模块启动。TCP/UDP socket 均绑定 `pod_local_ip` 和系统分配的临时端口，
-`pod_control_url` 表示吊舱远端地址。
+飞控、Zenoh 和其他业务模块启动。TCP/UDP socket 均绑定 `pod_local_ip` 和系统分配的临时端口，串口吊舱无需 `pod_local_ip`。
 
 `[deployment].gimbal_config_file` 指向独立的两轴导引头参数文件，随包值为 `config/gimbal.ini`。
 文件按 `pod_model` 分节；艾晟和中科必须提供同名章节及全部九项参数，缺项或非法值会使配置加载失败。

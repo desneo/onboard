@@ -38,7 +38,7 @@ add_library(plane_camera STATIC
 )
 target_include_directories(plane_camera PUBLIC src)
 target_compile_options(plane_camera PRIVATE -Wall -Wextra)
-target_link_libraries(plane_camera PUBLIC plane::common_include PRIVATE spdlog::spdlog)
+target_link_libraries(plane_camera PUBLIC plane::common_include PRIVATE plane::asio spdlog::spdlog)
 
 add_executable(plane
   src/main.cpp

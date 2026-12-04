@@ -18,7 +18,7 @@ class PodTransport {
 
     virtual ~PodTransport() = default;
 
-    /// 是否为字节流传输（如 TCP）；字节流模式下由驱动完成拆帧、粘包与坏字节重同步。
+    /// 是否为字节流传输（如 TCP、串口）；字节流模式下由驱动完成拆帧、粘包与坏字节重同步。
     virtual bool is_stream() const { return false; }
     virtual bool start(std::string& error) = 0;
     /// 推进非阻塞建连或断线重连状态机。

@@ -2,10 +2,12 @@
 #include "camera/pod_frame_forwarder.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <array>
@@ -1028,7 +1030,7 @@ void test_udp() {
     const auto local = local_ipv4();
     require(!make_pod_transport("udp://localhost:65536", local.text, error) &&
                 !make_pod_transport("udp://:8001", local.text, error) &&
-                !make_pod_transport("serial:///dev/ttyS0:115200", local.text, error),
+                !make_pod_transport("ws://localhost:8001", local.text, error),
             "接受了非法或当前不支持的 pod_control_url");
     LocalSocket gateway(local.address);
     LocalSocket wrong_peer(local.address);
@@ -1221,6 +1223,161 @@ void test_tcp() {
             "TCP 未报告 pod_local_ip 尚未配置在本机");
 }
 
+void write_all_fd(int fd, const std::uint8_t* data, std::size_t size, const char* detail) {
+    std::size_t offset = 0;
+    while (offset < size) {
+        const ssize_t written = ::write(fd, data + offset, size - offset);
+        require(written > 0, detail);
+        offset += static_cast<std::size_t>(written);
+    }
+}
+
+PodFrame read_from_fd(int fd, std::size_t expected_min_bytes, int timeout_ms) {
+    PodFrame collected;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (collected.size() < expected_min_bytes && Clock::now() < deadline) {
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        pollfd readable{fd, POLLIN, 0};
+        if (::poll(&readable, 1, static_cast<int>(std::max<long long>(remaining, 1))) != 1) {
+            break;
+        }
+        std::array<std::uint8_t, 256> buffer{};
+        const ssize_t n = ::read(fd, buffer.data(), buffer.size());
+        if (n <= 0) {
+            break;
+        }
+        collected.insert(collected.end(), buffer.begin(), buffer.begin() + n);
+    }
+    return collected;
+}
+
+void test_serial() {
+    std::string error;
+    require(!make_pod_transport("serial:///dev/ttyS0:12345", "", error) &&
+                !make_pod_transport("serial://dev/ttyS0:115200", "", error) &&
+                !make_pod_transport("serial:///dev/ttyS0:", "", error) &&
+                !make_pod_transport("serial://:115200", "", error),
+            "串口传输接受了非法设备路径或波特率");
+
+    // 艾晟 230400 8N1 串口双向收发与流式拆帧（不依赖 pod_local_ip）
+    {
+        const int master = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+        require(master >= 0 && ::grantpt(master) == 0 && ::unlockpt(master) == 0, "创建艾晟测试伪终端失败");
+        const char* device = ::ptsname(master);
+        require(device != nullptr, "读取艾晟测试伪终端路径失败");
+
+        auto transport = make_pod_transport("serial://" + std::string(device) + ":230400", "", error);
+        require(transport && transport->is_stream(), "串口传输未支持空 pod_local_ip 或未声明流式模式");
+        auto forwarder_owned = std::make_unique<MemoryForwarder>();
+        auto* forwarder = forwarder_owned.get();
+        auto driver = make_pod_driver("aisheng_asd2", std::move(transport), error, std::move(forwarder_owned));
+        require(driver && driver->start(error), "启动艾晟串口驱动失败");
+
+        const int slave = ::open(device, O_RDWR | O_NOCTTY | O_CLOEXEC);
+        termios options{};
+        require(slave >= 0 && ::tcgetattr(slave, &options) == 0, "读取吊舱串口实际参数失败");
+        bool no_flow_control = (options.c_iflag & (IXON | IXOFF | IXANY)) == 0;
+#ifdef CRTSCTS
+        no_flow_control = no_flow_control && (options.c_cflag & CRTSCTS) == 0;
+#endif
+        require((options.c_cflag & CSIZE) == CS8 && (options.c_cflag & (PARENB | CSTOPB)) == 0 &&
+                    no_flow_control && (options.c_lflag & (ICANON | ECHO)) == 0 &&
+                    (options.c_oflag & OPOST) == 0 && ::cfgetospeed(&options) == B230400,
+                "吊舱串口未配置为 raw 8N1 230400 无流控");
+        ::close(slave);
+
+        auto frame1 = aisheng_telemetry(true, 2, 1, 1);
+        auto frame2 = aisheng_telemetry(false, 3, 2, 2);
+        auto bad = frame1;
+        bad.back() ^= 0xFF;
+        PodFrame payload{0x00, 0x55, 0xAA};
+        payload.insert(payload.end(), bad.begin(), bad.end());
+        payload.insert(payload.end(), frame1.begin(), frame1.end());
+        payload.insert(payload.end(), frame2.begin(), frame2.end());
+        write_all_fd(master, payload.data(), 75, "写入艾晟串口测试分片 1 失败");
+        write_all_fd(master, payload.data() + 75, payload.size() - 75, "写入艾晟串口测试分片 2 失败");
+
+        std::optional<plane::camera::PodTelemetry> telemetry;
+        const auto rx_deadline = Clock::now() + 1s;
+        while (forwarder->frames.size() < 2 && Clock::now() < rx_deadline) {
+            if (auto sample = driver->tick(Clock::now())) {
+                telemetry = std::move(sample);
+            }
+            if (forwarder->frames.size() < 2) {
+                std::this_thread::sleep_for(5ms);
+            }
+        }
+        require(telemetry && telemetry->auto_lock_enabled == true &&
+                    forwarder->frames == std::vector<PodFrame>({frame1, frame2}),
+                "艾晟串口流式拆帧或转发失败");
+
+        require(driver->apply(PodCommand{PodCommandType::EnableDetection}, Clock::now(), error),
+                "艾晟串口发送 0x3F 失败");
+        const auto tx_cmd = read_from_fd(master, 45, 500);
+        require(tx_cmd.size() == 45 && tx_cmd[0] == 0xAA && tx_cmd[1] == 0x55 && tx_cmd[2] == 0x2D &&
+                    tx_cmd[3] == 0x3F,
+                "艾晟串口发送的 45 字节控制帧错误");
+
+        driver->stop();
+        ::close(master);
+    }
+
+    // 中科 115200 8N1 串口两字节帧头流式拆帧与命令发送
+    {
+        const int master = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+        require(master >= 0 && ::grantpt(master) == 0 && ::unlockpt(master) == 0, "创建中科测试伪终端失败");
+        const char* device = ::ptsname(master);
+        require(device != nullptr, "读取中科测试伪终端路径失败");
+
+        auto transport = make_pod_transport("serial://" + std::string(device) + ":115200", "", error);
+        require(transport && transport->is_stream(), "创建中科串口传输失败");
+        auto forwarder_owned = std::make_unique<MemoryForwarder>();
+        auto* forwarder = forwarder_owned.get();
+        auto driver = make_pod_driver("zhongke_d80", std::move(transport), error, std::move(forwarder_owned));
+        require(driver && driver->start(error), "启动中科串口驱动失败");
+
+        auto zk1 = zhongke_telemetry();
+        auto zk2 = zk1;
+        zk2[4] = 30;
+        seal(zk2, 0);
+        auto zk_bad = zk1;
+        zk_bad.back() ^= 0xFF;
+        PodFrame payload{0xFF, 0xEE, 0x00};
+        payload.insert(payload.end(), zk_bad.begin(), zk_bad.end());
+        payload.insert(payload.end(), zk1.begin(), zk1.end());
+        payload.insert(payload.end(), zk2.begin(), zk2.end());
+        write_all_fd(master, payload.data(), 25, "写入中科串口测试分片 1 失败");
+        write_all_fd(master, payload.data() + 25, payload.size() - 25, "写入中科串口测试分片 2 失败");
+
+        std::optional<plane::camera::PodTelemetry> telemetry;
+        const auto rx_deadline = Clock::now() + 1s;
+        while (forwarder->frames.size() < 2 && Clock::now() < rx_deadline) {
+            if (auto sample = driver->tick(Clock::now())) {
+                telemetry = std::move(sample);
+            }
+            if (forwarder->frames.size() < 2) {
+                std::this_thread::sleep_for(5ms);
+            }
+        }
+        require(telemetry && telemetry->tracking_valid &&
+                    forwarder->frames == std::vector<PodFrame>({zk1, zk2}),
+                "中科串口流式拆帧或转发失败");
+
+        // 排空 tick 触发的保活帧后发送 0x07 检测开启指令
+        (void)read_from_fd(master, 16, 100);
+        require(driver->apply(PodCommand{PodCommandType::EnableDetection}, Clock::now(), error),
+                "中科串口发送 0x07 失败");
+        const auto tx_cmd = read_from_fd(master, 16, 500);
+        require(tx_cmd.size() >= 16 && tx_cmd[tx_cmd.size() - 16] == 0xEB &&
+                    tx_cmd[tx_cmd.size() - 15] == 0x90 && tx_cmd[tx_cmd.size() - 14] == 0x07,
+                "中科串口发送的 16 字节控制帧错误");
+
+        driver->stop();
+        ::close(master);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1234,5 +1391,6 @@ int main() {
     test_valid_frames_are_forwarded();
     test_udp();
     test_tcp();
+    test_serial();
     return 0;
 }

@@ -179,6 +179,8 @@ constexpr std::uint8_t kElectricLockOn = 0x30;
 constexpr std::uint8_t kElectricLockOff = 0x31;
 constexpr std::uint8_t kSetRate = 0x24;
 constexpr std::uint8_t kSetAngles = 0x26;
+constexpr std::size_t kTelemetrySize = 32;
+constexpr std::array<std::uint8_t, 2> kTelemetryPrefix{0xEE, 0x16};
 
 PodFrame encode(std::uint8_t command, long yaw = 0, long pitch = 0) {
     PodFrame frame(16, 0);
@@ -192,24 +194,26 @@ PodFrame encode(std::uint8_t command, long yaw = 0, long pitch = 0) {
 }
 
 bool valid(const PodFrame& frame) {
-    return frame.size() == 32 && frame[0] == 0xEE && frame[1] == 0x16 && frame.back() == checksum(frame, 0);
+    return frame.size() == kTelemetrySize && frame[0] == kTelemetryPrefix[0] && frame[1] == kTelemetryPrefix[1] &&
+           frame.back() == checksum(frame, 0);
 }
 
 }  // namespace zhongke_frame
 
-// 定长二进制字节流帧提取器：处理 TCP 粘包、拆包与无效字节重同步。
+// 定长二进制字节流帧提取器：处理 TCP / 串口粘包、拆包与无效字节重同步。
 class FrameStreamParser {
    public:
-    FrameStreamParser(std::array<std::uint8_t, 3> prefix, std::size_t frame_size, bool (*validator)(const PodFrame&))
-        : prefix_(prefix), frame_size_(frame_size), validator_(validator) {}
+    FrameStreamParser(std::vector<std::uint8_t> prefix, std::size_t frame_size, bool (*validator)(const PodFrame&))
+        : prefix_(std::move(prefix)), frame_size_(frame_size), validator_(validator) {}
 
     void feed(const PodFrame& chunk, std::vector<PodFrame>& out) {
         if (chunk.empty()) {
             return;
         }
+        const std::size_t prefix_tail = prefix_.size() > 1 ? prefix_.size() - 1 : 0;
         buffer_.insert(buffer_.end(), chunk.begin(), chunk.end());
         if (buffer_.size() > kMaxBufferBytes) {
-            const std::size_t keep = std::max(frame_size_ * 2, prefix_.size() - 1);
+            const std::size_t keep = std::max(frame_size_ * 2, prefix_tail);
             if (buffer_.size() > keep) {
                 buffer_.erase(buffer_.begin(),
                               buffer_.begin() + static_cast<std::ptrdiff_t>(buffer_.size() - keep));
@@ -218,10 +222,9 @@ class FrameStreamParser {
         while (buffer_.size() >= frame_size_) {
             const auto found = std::search(buffer_.begin(), buffer_.end(), prefix_.begin(), prefix_.end());
             if (found == buffer_.end()) {
-                const std::size_t keep = prefix_.size() - 1;
-                if (buffer_.size() > keep) {
+                if (buffer_.size() > prefix_tail) {
                     buffer_.erase(buffer_.begin(),
-                                  buffer_.begin() + static_cast<std::ptrdiff_t>(buffer_.size() - keep));
+                                  buffer_.begin() + static_cast<std::ptrdiff_t>(buffer_.size() - prefix_tail));
                 }
                 break;
             }
@@ -246,7 +249,7 @@ class FrameStreamParser {
    private:
     static constexpr std::size_t kMaxBufferBytes = 8192;
 
-    std::array<std::uint8_t, 3> prefix_;
+    std::vector<std::uint8_t> prefix_;
     std::size_t frame_size_;
     bool (*validator_)(const PodFrame&);
     std::vector<std::uint8_t> buffer_;
@@ -326,6 +329,8 @@ class FramePodDriver : public PodDriver {
     }
 
    protected:
+    bool is_stream_transport() const { return transport_->is_stream(); }
+
     bool fresh(Clock::time_point now) const { return last_sample_ && now - *last_sample_ < kTelemetryTimeout; }
 
     bool send(const PodFrame& frame, std::string& error) { return transport_->send(frame, error); }
@@ -810,8 +815,9 @@ class AishengAsd2Driver final : public MovingPodDriver {
         pump_tx(now, error, /*from_apply=*/false);
     }
 
-    FrameStreamParser stream_parser_{aisheng_frame::kTelemetryPrefix, aisheng_frame::kTelemetrySize,
-                                     &aisheng_frame::valid};
+    FrameStreamParser stream_parser_{
+        std::vector<std::uint8_t>(aisheng_frame::kTelemetryPrefix.begin(), aisheng_frame::kTelemetryPrefix.end()),
+        aisheng_frame::kTelemetrySize, &aisheng_frame::valid};
     ServoState servo_state_ = ServoState::Unknown;
     std::deque<QueuedFrame> tx_queue_;
     std::optional<PodFrame> pending_task_angles_;
@@ -835,6 +841,16 @@ class JielianA2416aDriver final : public FramePodDriver {
     }
 
    private:
+    void extract_frames(PodFrame& chunk, std::vector<PodFrame>& out) override {
+        if (is_stream_transport()) {
+            stream_parser_.feed(chunk, out);
+        } else {
+            out.push_back(std::move(chunk));
+        }
+    }
+
+    void on_stream_reset() override { stream_parser_.clear(); }
+
     std::optional<PodTelemetry> decode(const PodFrame& frame) override {
         if (!aisheng_frame::valid(frame)) {
             return std::nullopt;
@@ -900,6 +916,9 @@ class JielianA2416aDriver final : public FramePodDriver {
         return true;
     }
 
+    FrameStreamParser stream_parser_{
+        std::vector<std::uint8_t>(aisheng_frame::kTelemetryPrefix.begin(), aisheng_frame::kTelemetryPrefix.end()),
+        aisheng_frame::kTelemetrySize, &aisheng_frame::valid};
     bool auto_lock_active_ = false;
 };
 
@@ -911,6 +930,16 @@ class ZhongkeD80Driver final : public MovingPodDriver {
                           std::move(forwarder)) {}
 
    private:
+    void extract_frames(PodFrame& chunk, std::vector<PodFrame>& out) override {
+        if (is_stream_transport()) {
+            stream_parser_.feed(chunk, out);
+        } else {
+            out.push_back(std::move(chunk));
+        }
+    }
+
+    void on_stream_reset() override { stream_parser_.clear(); }
+
     std::optional<PodTelemetry> decode(const PodFrame& frame) override {
         if (!zhongke_frame::valid(frame)) {
             return std::nullopt;
@@ -1011,6 +1040,9 @@ class ZhongkeD80Driver final : public MovingPodDriver {
         return true;
     }
 
+    FrameStreamParser stream_parser_{
+        std::vector<std::uint8_t>(zhongke_frame::kTelemetryPrefix.begin(), zhongke_frame::kTelemetryPrefix.end()),
+        zhongke_frame::kTelemetrySize, &zhongke_frame::valid};
     bool auto_lock_active_ = false;
 };
 
