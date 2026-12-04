@@ -578,6 +578,11 @@ void CameraControlModule::worker_loop() {
                 SPDLOG_WARN("相机模块停止前关闭任务自动锁定失败: pod_model={} {}", config_.pod_model, error);
             }
         }
+        const auto flush_deadline = Clock::now() + 200ms;
+        while (driver_->has_pending_commands() && Clock::now() < flush_deadline) {
+            std::this_thread::sleep_for(10ms);
+            driver_->tick(Clock::now());
+        }
         driver_->stop();
     }
 }

@@ -49,6 +49,8 @@ class PodDriver {
         command.pitch_deg = pitch_deg;
         return apply(command, now, error);
     }
+    /// 是否仍有待按节拍发送的离散控制帧（用于正常退出前短暂排空）。
+    virtual bool has_pending_commands() const { return false; }
     virtual void stop() = 0;
 };
 

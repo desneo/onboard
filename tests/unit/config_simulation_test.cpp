@@ -334,6 +334,15 @@ int main() {
         !config.pod_status_forward_url.empty()) {
         return 47;
     }
+    const std::string tcp_aisheng_profile =
+        "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
+        "pod_local_ip = 192.168.1.120\npod_model = aisheng_asd2\n"
+        "pod_control_url = tcp://192.168.1.56:8001\n";
+    if (!write_profile(tcp_aisheng_profile) || !plane::core::load_config(path, config, &first) ||
+        config.pod_model != "aisheng_asd2" || config.pod_local_ip != "192.168.1.120" ||
+        config.pod_control_url != "tcp://192.168.1.56:8001") {
+        return 48;
+    }
     const std::vector<std::string> second{"192.168.1.9"};
     if (!write_profile(uav1 + uav2 + uav3) || !plane::core::load_config(path, config, &second) ||
         config.plane_id != "uav2" || config.board_ip != "192.168.1.9" ||

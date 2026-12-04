@@ -824,6 +824,21 @@ def configured_sitl_pod_ports(configurations: Sequence[PlaneConfiguration]) -> l
     return ports
 
 
+def configured_sitl_pod_tcp_ports(configurations: Sequence[PlaneConfiguration]) -> list[int]:
+    ports = []
+    for configuration in configurations:
+        url = configuration.get("camera", "pod_control_url")
+        if not url.startswith("tcp://"):
+            continue
+        port = endpoint_port(url)
+        if port is not None and 0 < port <= 65535:
+            ports.append(port)
+    duplicates = sorted(port for port, count in Counter(ports).items() if count > 1)
+    if duplicates:
+        raise FleetError(f"所选飞机预置的 SITL 吊舱 TCP 端口重复: {duplicates}")
+    return ports
+
+
 def configured_sitl_pod_status_forward_ports(configurations: Sequence[PlaneConfiguration]) -> list[int]:
     ports = []
     for configuration in configurations:
@@ -848,6 +863,7 @@ def check_sitl_profile_listeners(
 ) -> None:
     flight_ports = configured_sitl_ports(configurations)
     pod_ports = configured_sitl_pod_ports(configurations) if check_camera else []
+    pod_tcp_ports = configured_sitl_pod_tcp_ports(configurations) if check_camera else []
     forward_ports = configured_sitl_pod_status_forward_ports(configurations) if check_camera else []
     conflicts = sorted(set(flight_ports) & set(pod_ports))
     if conflicts:
@@ -858,20 +874,27 @@ def check_sitl_profile_listeners(
     conflicts = sorted(set(pod_ports) & set(forward_ports))
     if conflicts:
         raise FleetError(f"所选飞机预置的 SITL 吊舱与导引头状态转发 UDP 端口冲突: {conflicts}")
-    if not flight_ports and not pod_ports and not forward_ports:
+    if not flight_ports and not pod_ports and not pod_tcp_ports and not forward_ports:
         return
-    sockets = remote.run(config.simulator, "ss -uln").stdout
-    listening = {int(port) for port in re.findall(r":(\d+)\s", sockets)}
-    missing_flight = sorted(set(flight_ports) - listening)
-    missing_pod = sorted(set(pod_ports) - listening)
-    missing_forward = sorted(set(forward_ports) - listening)
     problems = []
-    if missing_flight:
-        problems.append(f"未监听预置飞控 UDP 端口: {missing_flight}")
-    if missing_pod:
-        problems.append(f"未监听预置吊舱 UDP 端口: {missing_pod}")
-    if missing_forward:
-        problems.append(f"未监听预置导引头状态转发 UDP 端口: {missing_forward}")
+    if flight_ports or pod_ports or forward_ports:
+        sockets = remote.run(config.simulator, "ss -uln").stdout
+        listening = {int(port) for port in re.findall(r":(\d+)\s", sockets)}
+        missing_flight = sorted(set(flight_ports) - listening)
+        missing_pod = sorted(set(pod_ports) - listening)
+        missing_forward = sorted(set(forward_ports) - listening)
+        if missing_flight:
+            problems.append(f"未监听预置飞控 UDP 端口: {missing_flight}")
+        if missing_pod:
+            problems.append(f"未监听预置吊舱 UDP 端口: {missing_pod}")
+        if missing_forward:
+            problems.append(f"未监听预置导引头状态转发 UDP 端口: {missing_forward}")
+    if pod_tcp_ports:
+        tcp_sockets = remote.run(config.simulator, "ss -tln").stdout
+        tcp_listening = {int(port) for port in re.findall(r":(\d+)\s", tcp_sockets)}
+        missing_tcp = sorted(set(pod_tcp_ports) - tcp_listening)
+        if missing_tcp:
+            problems.append(f"未监听预置吊舱 TCP 端口: {missing_tcp}")
     if problems:
         raise FleetError(f"SITL 主机 {config.simulator.host} " + "；".join(problems))
 

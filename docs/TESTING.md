@@ -98,7 +98,7 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 ```
 
 该模式全量部署 uav1 到 `/home/firefly/plane`，使用既有 SITL 并核对飞控连接、实际遥测、通信和日志采集。
-该命令同时预检运行包中的飞控、吊舱控制和已启用的状态转发 UDP 端口，并要求收到当前 `pod_model`
+该命令同时预检运行包中的飞控 UDP、吊舱控制（TCP 或 UDP）和已启用的状态转发 UDP 端口，并要求收到当前 `pod_model`
 的实际吊舱遥测；自动锁定验收还须确认状态反馈和抓包证据。
 观测 GCS 不接管雷达 UDP 输入，不发布目标，也不发送 Task、Command 或 Task Stop。
 确认“环境已就绪，可以开始下发反无任务。”后，由用户保持目标雷达更新并下发任务，
@@ -194,7 +194,7 @@ cd build/plane
 
 ### 3.3 部署预置板端验收
 
-1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_seeker` 一号机，在 `192.168.1.56:14580` 提供飞控连接、`192.168.1.56:8001` 提供吊舱 UDP，并提供 `rtsp://192.168.1.56:8554/aisheng_seeker` 视频流。
+1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_seeker` 一号机，在 `192.168.1.56:14580` 提供飞控 UDP 连接、`192.168.1.56:8001` 提供吊舱 TCP 服务端，并提供 `rtsp://192.168.1.56:8554/aisheng_seeker` 视频流。
 2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_aisheng_asd2.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
 3. 确认机载监听 `192.168.1.100:7447`，主动连接正在 TCP `7447` 监听的地面站 `192.168.1.41`，以及其他飞机。检查地面站收到 `uav1` 的 `AgentInfo` 和持续的 `VehicleState`。可从同一网络显式连接机载并查询。
 
@@ -202,7 +202,7 @@ cd build/plane
 ./build/gcs_sim --connect tcp/192.168.1.100:7447 --query AgentInfo --agent-id uav1 --no-radar-udp --listen-seconds 5
 ```
 
-通过标准为启动日志显示匹配 `uav1`、飞控实际连接到 `14580`、吊舱 UDP 使用本地源地址 `192.168.1.120` 连接远端 `8001`，并收到 `fcLinkState=connected` 的有效位置遥测。
+通过标准为启动日志显示匹配 `uav1`、飞控实际连接到 `14580`、吊舱 TCP 使用本地源地址 `192.168.1.120` 连接远端 `8001`，并收到 `fcLinkState=connected` 的有效位置遥测。
 查询结果应包含 `agentId=uav1`、`boardIp=192.168.1.100`、`videoUrl=rtsp://192.168.1.56:8554/aisheng_seeker` 和 `isSim=true`。
 
 ### 3.4 开机自启和崩溃恢复验收
@@ -220,7 +220,7 @@ cd build/plane
 - 源码不得引用 Perception、DetectionResult、VisionTarget 或 OpenCV 图像帧类型。
 - 编译参数、链接命令及主程序的动态依赖不得包含 OpenCV、RGA、Pluma 或 RKNN。
 - 启动脚本不要求模型或图像插件；保留自动修复执行权限。
-- 吊舱控制包和遥测包通过 UDP 传输，验收见相机／吊舱控制章节。
+- 吊舱控制包和遥测包通过 TCP（艾晟）或 UDP（捷联、中科）传输，验收见相机／吊舱控制章节。
 
 ### 4.2 核心回归
 
@@ -379,7 +379,8 @@ ctest --test-dir build -R '^route_preflight$' --output-on-failure
 自动锁定及人工操作优先级、断流停转、
 北向报文、默认上报频率和配置回退。
 
-UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由系统分配临时源端口。缺失或非法地址
+TCP 与 UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由系统分配临时源端口；TCP 另须验证
+流式拆包/粘包/坏帧重同步、对端断开后的自动重连与流缓存重置。缺失或非法 `pod_local_ip`
 应使相机模块提示吊舱控制无法使用；有效但不属于本机的地址应绑定失败并周期重试。以上场景中相机模块
 初始化和主程序启动均须成功，`PodState.connected=false` 且 `fields["控制提示"]` 包含失败原因。
 
@@ -388,11 +389,11 @@ UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由
 完整字节序列、部分写入和重连。输出断开、发送失败和队列溢出时，应丢弃旧帧、限频告警并恢复新帧转发，
 不得改变吊舱控制、遥测连接状态和 `PodState`。
 
-板端默认验收使用 D75 平台式导引头模型 `rocket_aisheng_seeker`；其他型号验收再按 `--aircraft-model` 选择 `rocket_jielian_a2416a` 或 `rocket_zhongke_d80`。按 `interfaces.tsv` 核对飞控和吊舱 UDP 端口。部署到 `uav1` 前确认同一网口同时存在 `192.168.1.100/24` 和 `192.168.1.120/24`；启动后确认吊舱 UDP 使用 `.120`，Zenoh 仍监听 `.100:7447`，并收到 `fcLinkState=connected` 的实际位置遥测。
-默认艾晟 SITL 还须在仿真主机同时抓取 `8001` 和 `9000` 的 UDP 载荷，确认机载收到的每个有效 104 字节帧
+板端默认验收使用 D75 平台式导引头模型 `rocket_aisheng_seeker`；其他型号验收再按 `--aircraft-model` 选择 `rocket_jielian_a2416a` 或 `rocket_zhongke_d80`。按 `interfaces.tsv` 核对飞控 UDP 与吊舱控制（艾晟为 `control_tcp`，其余为 `control_udp`）端口。部署到 `uav1` 前确认同一网口同时存在 `192.168.1.100/24` 和 `192.168.1.120/24`；启动后确认吊舱使用 `.120`，Zenoh 仍监听 `.100:7447`，并收到 `fcLinkState=connected` 的实际位置遥测。
+默认艾晟 SITL 还须在仿真主机同时抓取 TCP `8001` 和 UDP `9000` 的载荷，确认机载从 TCP 字节流提取的每个有效 104 字节帧
 都逐字节送达 `9000`。同时使用 `px4-listener dyt_aisheng_telemetry` 采集 uORB，按
 `device_timestamp` 在 `9000` 抓包中选择候选帧，并将除 PX4 本地 `timestamp` 外的全部协议字段
-与独立解码结果比较。待机值须符合艾晟网关状态；下发机械角后须观察到非零角速度并确认最终角度到位。
+与独立解码结果比较。待机值须符合艾晟网关状态；下发机械角后须观察到非零角速度、`伺服状态="随动"` 及最终角度到位。
 
 ```bash
 ./build/gcs_sim --plane-id uav1 --no-radar-udp --control-settle-ms 700 --listen-seconds 4 --pod-angles 10,15
@@ -423,12 +424,14 @@ UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由
 
 三款型号分别使用包内 `sitl_aisheng_asd2.ini`、`sitl_jielian_a2416a.ini` 和
 `sitl_zhongke_d80.ini` 全量部署，并将 SITL 模型切换为 `rocket_aisheng_seeker`、
-`rocket_jielian_a2416a` 和 `rocket_zhongke_d80`。艾晟和捷联在仿真主机抓取发往 `8001` 的 UDP，
-中科抓取发往 `8880` 的 UDP；过滤源地址 `192.168.1.120`，按单条指令时间窗保存 pcap 和十六进制证据。
+`rocket_jielian_a2416a` 和 `rocket_zhongke_d80`。艾晟在仿真主机抓取发往 TCP `8001` 的载荷，
+捷联抓取发往 UDP `8001` 的载荷，中科抓取发往 UDP `8880` 的载荷；过滤源地址 `192.168.1.120`，
+按单条指令时间窗保存 pcap 和十六进制证据。
 
-- 艾晟验证电锁状态下点选先连续收到三帧 `0x9E`，遥测进入自稳或自由后连续收到三帧
-  `0xB7(960,540)`。自动锁定依次收到三帧 `0x3F` 和三帧 `0x5F`；取消锁定依次收到三帧 `0xF5`
-  和三帧 `0x8E`。检测开关和电锁开关各收到三帧对应命令；网关未模拟的检测开关只检查帧。
+- 艾晟验证电锁状态下点选先收到单帧 `0x9E`，遥测进入 `自稳`/`随动` 且满足 ≥50 ms 间隔后收到单帧
+  `0xB7(960,540)`。自动锁定依次收到单帧 `0x3F` 和单帧 `0x5F`（间隔 ≥50 ms，电锁态中间插发 `0x9E`）；
+  取消锁定依次收到单帧 `0xF5` 和单帧 `0x8E`（间隔 ≥50 ms）。检测开关（`0x3F`/`0xF3`）和电锁开关
+  （`0xE9`/`0x9E`）各收到单帧对应命令；仅开启检测时确认 `自主识别已启用=true` 且 `自动锁定已启用=false`。
 - 捷联验证点选和检测开关各连续收到三帧；自动锁定依次收到三帧 `0x3F` 和三帧 `0x5F`，取消锁定
   依次收到三帧 `0xF5` 和三帧 `0x8E`。电锁指令虽有机载 `Ack`，但不得出现 `0xE9/0x9E`
   控制帧，`PodState.fields["控制提示"]` 应说明不支持电锁。
@@ -438,13 +441,14 @@ UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由
 
 三款型号在自动锁定后都须等待仿真目标被实际捕获。艾晟和捷联检查 `PodState.fields["自动锁定已启用"]`
 和 `PodState.fields["导引头模式"]`，中科没有独立的自动模式状态位，只检查 `跟踪有效=true`。随后再次
-自动锁定并下发中心点选，艾晟和捷联须先收到三帧 `0xF5` 再收到三帧点选命令，中科须先收到一帧
-`0x0E` 再收到一帧 `0x0D`，并确认自动模式不会恢复。单元测试还须覆盖自动模式下机械控制、关闭检测和
-打开电锁先退出自动模式，连续 `SetRate` 只退出一次，以及开启检测和关闭电锁不退出自动模式。
+自动锁定并下发中心点选，艾晟须先收到单帧 `0xF5` 再间隔 ≥50 ms 收到单帧点选命令，捷联须先收到三帧 `0xF5`
+再收到三帧点选命令，中科须先收到一帧 `0x0E` 再收到一帧 `0x0D`，并确认自动模式不会恢复。单元测试还须覆盖
+自动模式下机械控制、关闭检测和打开电锁先退出自动模式，连续 `SetRate` 只退出一次，以及开启检测和关闭电锁
+不退出自动模式。
 
-抓包须排除 `0x00` 心跳，并逐帧校验帧长、命令字、参数、时间戳和校验和。`Ack` 只表示机载收到并
-解码报文，不作为导引头执行证据。每轮还须确认飞控实际连接、有效位置遥测、吊舱 UDP 使用 `.120`
-源地址且 `PodState.connected=true`。
+抓包须排除 UDP 型号的 `0x00` 心跳（艾晟 TCP 模式无 `0x00` 心跳），并逐帧校验帧长、命令字、参数、时间戳、
+校验和及艾晟离散帧间隔。`Ack` 只表示机载收到并解码报文，不作为导引头执行证据。每轮还须确认飞控实际连接、
+有效位置遥测、吊舱使用 `.120` 源地址且 `PodState.connected=true`。
 
 板端将 `logging.level` 临时调整为 `debug` 后，检查“已上报 `PodState`”日志的完整
 `payload`：`connected=true` 时 `fields` 应包含当前型号的实测键值，且日志频率与

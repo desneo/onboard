@@ -47,8 +47,8 @@
 
 ### 相机／吊舱控制
 
-机载通过 UDP 接入 D75 平台式导引头（艾晟 ASD-2-075-DD0）、中科 D80 和捷联 A2416A 吊舱。UDP socket 绑定预置中的
-`pod_local_ip`，使吊舱流量使用板卡上与组网地址分离的本地源地址。艾晟和中科支持双轴连续转动、
+机载通过 TCP 接入 D75 平台式导引头（艾晟 ASD-2-075-DD0），通过 UDP 接入中科 D80 和捷联 A2416A 吊舱。
+TCP/UDP socket 均绑定预置中的 `pod_local_ip`，使吊舱流量使用板卡上与组网地址分离的本地源地址。艾晟和中科支持双轴连续转动、
 单轴归零和指定机械角；三款型号均支持点选锁定、自动锁定、取消锁定和目标检测开关。自动锁定会先开启
 目标检测再要求导引头自动选择视频目标，取消锁定会退出自动模式并停止当前跟踪；后续人工点选和机械控制
 优先于自动模式。艾晟和中科支持电锁控制，固定光轴的捷联明确拒绝机械与电锁指令。机载按配置频率向
@@ -91,7 +91,7 @@
 当前已知限制：
 
 - 末制导算法由飞控实现；机载只负责交班编排、命令下发和状态跟踪，不实现目标锁定判定或末段控制算法。
-- 吊舱控制链路支持 UDP；RK3588 须由系统网络预先在组网网口上配置 `pod_local_ip`。
+- 吊舱控制链路支持 TCP（艾晟）和 UDP（捷联、中科）；RK3588 须由系统网络预先在对应网口上配置 `pod_local_ip`。
 - 友机状态参与 GCS 雷达航迹过滤，但尚未参与编队、避碰或其他协同决策。
 
 ## 目录概览
@@ -323,7 +323,7 @@ cd build/plane
 profile = config/profiles/sitl_aisheng_asd2.ini
 ```
 
-预置使用飞机 ID 作为飞机节名，`board_ip` 和 `fc_url` 必填。UDP 飞控可填写 `udpout://192.168.1.56:14580`，串口可填写 `serial:///dev/ttyS0:57600`。使用 UDP 吊舱时须填写 `pod_local_ip`，并由 Ubuntu 网络配置在同一网口预先配置该地址。以下为默认预置中的地面站和一号机。
+预置使用飞机 ID 作为飞机节名，`board_ip` 和 `fc_url` 必填。UDP 飞控可填写 `udpout://192.168.1.56:14580`，串口可填写 `serial:///dev/ttyS0:57600`。使用 TCP 或 UDP 吊舱时均须填写 `pod_local_ip`，并由 Ubuntu 网络配置在对应网口预先配置该地址。以下为默认预置中的地面站和一号机。
 
 ```ini
 [groundstation]
@@ -333,7 +333,7 @@ ip = 192.168.1.41
 [uav1]
 # 用于飞机身份识别、Zenoh 监听及地面站和机间通信的板卡 IPv4 地址
 board_ip = 192.168.1.100
-# 用于吊舱 UDP 通信的板卡本地源 IPv4 地址
+# 用于吊舱 TCP 通信的板卡本地源 IPv4 地址
 pod_local_ip = 192.168.1.120
 # 飞控连接地址
 fc_url = udpout://192.168.1.56:14580
@@ -341,8 +341,8 @@ fc_url = udpout://192.168.1.56:14580
 pod_model = aisheng_asd2
 # 吊舱视频流地址
 pod_video_url = rtsp://192.168.1.56:8554/aisheng_seeker
-# 吊舱控制和遥测 UDP 远端地址
-pod_control_url = udp://192.168.1.56:8001
+# 吊舱控制和遥测 TCP 远端地址
+pod_control_url = tcp://192.168.1.56:8001
 # 是否转发收到且校验通过的导引头状态原始帧
 pod_status_forward_enabled = true
 # 状态原始帧转发目的端点，支持 UDP 或串口
@@ -351,10 +351,10 @@ pod_status_forward_url = udp://192.168.1.56:9000
 
 启动时，程序用已启用的非回环网卡 IPv4 地址匹配 `board_ip`。预置须有唯一匹配，飞机 ID 和板卡 IP 在文件内也须唯一。配置无法读取、必填项无效或匹配失败时，程序退出并记录原因。
 命中的节提供本机身份、飞控连接和吊舱配置，`pod_video_url` 随 `AgentInfo` 上报。
-`pod_model`、`pod_video_url` 和 `pod_control_url` 均可留空。配置 UDP 吊舱时，`pod_local_ip`
+`pod_model`、`pod_video_url` 和 `pod_control_url` 均可留空。配置吊舱时，`pod_local_ip`
 缺失、不是有效单播 IPv4 或无法绑定只会禁用吊舱控制并通过日志和 `PodState` 提示，不会阻止
-飞控、Zenoh 和其他业务模块启动。UDP socket 绑定 `pod_local_ip` 和系统分配的临时端口，
-`pod_control_url` 仍表示吊舱远端地址。
+飞控、Zenoh 和其他业务模块启动。TCP/UDP socket 均绑定 `pod_local_ip` 和系统分配的临时端口，
+`pod_control_url` 表示吊舱远端地址。
 
 `[deployment].gimbal_config_file` 指向独立的两轴导引头参数文件，随包值为 `config/gimbal.ini`。
 文件按 `pod_model` 分节；艾晟和中科必须提供同名章节及全部九项参数，缺项或非法值会使配置加载失败。

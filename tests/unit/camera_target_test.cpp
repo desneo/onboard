@@ -25,6 +25,10 @@ class FakePod final : public plane::camera::PodDriver {
     bool start(std::string&) override { return true; }
     std::optional<plane::camera::PodTelemetry> tick(Clock::time_point) override {
         std::lock_guard<std::mutex> lock(mutex);
+        if (pending_ticks > 0) {
+            --pending_ticks;
+            ++flushed_ticks;
+        }
         if (!telemetry_enabled) return std::nullopt;
         plane::camera::PodTelemetry telemetry;
         telemetry.fields.emplace("俯仰角（°）", 5.0);
@@ -40,6 +44,9 @@ class FakePod final : public plane::camera::PodDriver {
         if (failed.count(command.type) != 0) {
             error = failure;
             return false;
+        }
+        if (command.type == plane::model::PodCommandType::UnlockTarget && unlock_needs_flush) {
+            pending_ticks = 2;
         }
         if (command.type == plane::model::PodCommandType::SetRate) {
             if (command.pitchRate_deg_s != 0.0 || command.yawRate_deg_s != 0.0) {
@@ -61,11 +68,18 @@ class FakePod final : public plane::camera::PodDriver {
         command.pitch_deg = pitch_deg;
         return apply(command, now, error);
     }
+    bool has_pending_commands() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        return pending_ticks > 0;
+    }
     void stop() override {}
 
-    std::mutex mutex;
+    mutable std::mutex mutex;
     bool movable = true;
     bool telemetry_enabled = true;
+    bool unlock_needs_flush = false;
+    int pending_ticks = 0;
+    int flushed_ticks = 0;
     std::optional<bool> auto_lock_enabled = false;
     bool tracking_valid = false;
     int moving = 0;
@@ -405,10 +419,15 @@ int main() {
         return 48;
     }
     unlock_count = count_applied(*pod, plane::model::PodCommandType::UnlockTarget);
+    {
+        std::lock_guard<std::mutex> lock(pod->mutex);
+        pod->unlock_needs_flush = true;
+    }
     camera.stop();
     {
         std::lock_guard<std::mutex> lock(pod->mutex);
-        if (camera.pod_state()->connected || pod->moving < movement_count ||
+        if (camera.pod_state()->connected || pod->moving < movement_count || pod->pending_ticks != 0 ||
+            pod->flushed_ticks < 2 ||
             static_cast<int>(std::count(pod->applied.begin(), pod->applied.end(),
                                         plane::model::PodCommandType::UnlockTarget)) <= unlock_count) {
             return 32;
@@ -537,5 +556,21 @@ int main() {
         return 38;
     }
     unavailable.stop();
+
+    auto unavailable_tcp_config = config;
+    unavailable_tcp_config.pod_local_ip = "192.0.2.1";
+    unavailable_tcp_config.pod_control_url = "tcp://192.0.2.2:8001";
+    plane::camera::CameraControlModule unavailable_tcp(unavailable_tcp_config);
+    if (!unavailable_tcp.init() || !unavailable_tcp.start()) return 73;
+    if (!wait_for([&] {
+            const auto state = unavailable_tcp.pod_state();
+            if (!state) return false;
+            const auto hint = state->fields.find("控制提示");
+            return !state->connected && hint != state->fields.end() &&
+                   std::get<std::string>(hint->second).find("吊舱控制无法使用") != std::string::npos;
+        })) {
+        return 74;
+    }
+    unavailable_tcp.stop();
     return 0;
 }

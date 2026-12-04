@@ -94,7 +94,7 @@ class FleetCtlTest(unittest.TestCase):
             entry = profile[f"uav{index}"]
             self.assertEqual(entry["pod_model"], "aisheng_asd2")
             self.assertEqual(entry["fc_url"], f"udpout://192.168.1.56:{14579 + index}")
-            self.assertEqual(entry["pod_control_url"], f"udp://192.168.1.56:{8000 + index}")
+            self.assertEqual(entry["pod_control_url"], f"tcp://192.168.1.56:{8000 + index}")
             self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.1.56:{8553 + index}/aisheng_seeker")
             self.assertEqual(entry["pod_status_forward_enabled"], "true")
             self.assertEqual(entry["pod_status_forward_url"], f"udp://192.168.1.56:{8999 + index}")
@@ -954,6 +954,90 @@ class FleetCtlTest(unittest.TestCase):
             "UNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
         )
         fleetctl.check_sitl_profile_listeners(config, configurations, remote, check_camera=False)
+
+    def test_sitl_listener_check_verifies_tcp_pod_ports(self):
+        config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+
+        def configuration(plane, fc_url, pod_control_url, forward_url):
+            profile = (
+                f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = {fc_url}\n"
+                f"pod_control_url = {pod_control_url}\n"
+                f"pod_status_forward_enabled = true\npod_status_forward_url = {forward_url}\n"
+            )
+            return self.configuration(plane, profile=profile)
+
+        configurations = (
+            configuration(
+                config.planes[0],
+                "udpout://192.168.1.56:14580",
+                "tcp://192.168.1.56:8001",
+                "udp://192.168.1.56:9000",
+            ),
+            configuration(
+                config.planes[1],
+                "udpout://192.168.1.56:14581",
+                "tcp://192.168.1.56:8002",
+                "udp://192.168.1.56:9001",
+            ),
+        )
+        remote = Mock()
+
+        def run_ss(_sim, command):
+            result = Mock()
+            if command == "ss -uln":
+                result.stdout = (
+                    "UNCONN 0 0 0.0.0.0:14580 0.0.0.0:*\n"
+                    "UNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
+                    "UNCONN 0 0 0.0.0.0:9000 0.0.0.0:*\n"
+                    "UNCONN 0 0 0.0.0.0:9001 0.0.0.0:*\n"
+                )
+            elif command == "ss -tln":
+                result.stdout = (
+                    "LISTEN 0 4 0.0.0.0:8001 0.0.0.0:*\n"
+                    "LISTEN 0 4 0.0.0.0:8002 0.0.0.0:*\n"
+                )
+            else:
+                raise AssertionError(f"unexpected command: {command}")
+            return result
+
+        remote.run.side_effect = run_ss
+        fleetctl.check_sitl_profile_listeners(config, configurations, remote)
+        self.assertEqual([call.args[1] for call in remote.run.call_args_list], ["ss -uln", "ss -tln"])
+
+        remote.run.reset_mock()
+        def run_missing_tcp(_sim, command):
+            result = Mock()
+            result.stdout = (
+                "UNCONN 0 0 0.0.0.0:14580 0.0.0.0:*\n"
+                "UNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n"
+                "UNCONN 0 0 0.0.0.0:9000 0.0.0.0:*\n"
+                "UNCONN 0 0 0.0.0.0:9001 0.0.0.0:*\n"
+                if command == "ss -uln"
+                else "LISTEN 0 4 0.0.0.0:8001 0.0.0.0:*\n"
+            )
+            return result
+
+        remote.run.side_effect = run_missing_tcp
+        with self.assertRaisesRegex(fleetctl.FleetError, "未监听预置吊舱 TCP 端口"):
+            fleetctl.check_sitl_profile_listeners(config, configurations, remote)
+
+        remote.run.reset_mock()
+        fleetctl.check_sitl_profile_listeners(config, configurations, remote, check_camera=False)
+        self.assertEqual([call.args[1] for call in remote.run.call_args_list], ["ss -uln"])
+
+        duplicate_tcp = (
+            configurations[0],
+            configuration(
+                config.planes[1],
+                "udpout://192.168.1.56:14581",
+                "tcp://192.168.1.56:8001",
+                "udp://192.168.1.56:9001",
+            ),
+        )
+        remote.run.reset_mock()
+        with self.assertRaisesRegex(fleetctl.FleetError, "吊舱 TCP 端口重复"):
+            fleetctl.check_sitl_profile_listeners(config, duplicate_tcp, remote)
+        remote.run.assert_not_called()
 
     def test_sitl_listener_check_skips_serial_and_disabled_status_forward_destination(self):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
