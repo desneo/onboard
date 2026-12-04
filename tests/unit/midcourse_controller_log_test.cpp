@@ -398,6 +398,11 @@ int main() {
         config.midcourse_algorithm.mode_dwell_s = 4.0;
         config.midcourse_algorithm.anchor_smooth_max_m = 17.0;
         config.midcourse_algorithm.anchor_smooth_speed_k = 1.5;
+        config.midcourse_algorithm.follow_gain_k = 0.25;
+        config.midcourse_algorithm.follow_ref_natural_freq = 1.5;
+        config.midcourse_algorithm.follow_ref_damping_ratio = 0.85;
+        config.midcourse_algorithm.follow_ref_max_accel_m_s2 = 6.126;
+        config.midcourse_algorithm.follow_ref_max_speed_m_s = 12.344;
         config.midcourse_algorithm.handover_ready_hold_s = 0.75;
         config.midcourse_algorithm.handover_ready_exit_scale = 1.2;
         FakeFlightControl flight;
@@ -514,11 +519,16 @@ int main() {
                         "gimbal.state_timeout_s=0.25", "platform_direction_count=12",
                         "handover_terminal_weight=2.5", "mode_hysteresis=1.8", "mode_dwell_s=4",
                         "anchor_smooth_max_m=17", "anchor_smooth_speed_k=1.5",
+                        "follow_gain_k=0.25", "follow_ref_natural_freq=1.5",
+                        "follow_ref_damping_ratio=0.85", "follow_ref_max_accel_m_s2=6.13",
+                        "follow_ref_max_speed_m_s=12.34",
                         "handover_ready_hold_s=0.75", "handover_ready_exit_scale=1.2"});
         require(init_input.find("v_cruise_m_s=") == std::string::npos &&
                     init_input.find("approach_brake_k=") == std::string::npos &&
                     init_input.find("tau_ff_s=") == std::string::npos &&
-                    init_input.find("r_min_m=") == std::string::npos,
+                    init_input.find("r_min_m=") == std::string::npos &&
+                    init_input.find("follow_filter_a=") == std::string::npos &&
+                    init_input.find("follow_vel_tau_s=") == std::string::npos,
                 "初始化日志仍包含已移除的中制导配置字段");
 
         // 新会话不继承上一会话的日志时间，两个输出模式都保留完整字段。

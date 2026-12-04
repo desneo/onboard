@@ -440,6 +440,9 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `midcourse_algorithm.track_gain_d` | 轨迹跟踪速度误差反馈增益，默认 `0.0`，仅使用位置反馈 |
 | `midcourse_algorithm.recovery_vz_deadband_m_s` | 高度恢复退出时允许的下降速度死区，默认 `0.1 m/s` |
 | `midcourse_algorithm.recovery_altitude_tolerance_m` | 高度恢复退出时允许的高度容差，默认 `0.3 m` |
+| `midcourse_algorithm.follow_gain_k` | 跟随段位置修正增益，默认 `0.1` |
+| `midcourse_algorithm.follow_ref_natural_freq` / `follow_ref_damping_ratio` | 跟随段二阶参考自然频率与阻尼比，默认 `0.5 rad/s`、`1.0` |
+| `midcourse_algorithm.follow_ref_max_accel_m_s2` / `follow_ref_max_speed_m_s` | 跟随段二阶参考加速度模长上限与速度模长上限，默认 `10.0 m/s²`、`0.0 m/s`（`0` 不额外限制） |
 | `midcourse_algorithm.enable_internal_terminal_confirmation` | 固定为 `false`，不使用算法内部末端确认 |
 | `midcourse_algorithm.handover_ready_hold_s` / `handover_ready_exit_scale` | 交班条件进入去抖时长和退出距离倍率，默认 `1.0 s`、`1.1`；结果与飞控末制导准备状态共同参与交班判断 |
 

@@ -444,6 +444,17 @@ int main() {
         controller.stop();
         config.midcourse_algorithm.r_capture_max_m = 500.0;
 
+        config.midcourse_algorithm.follow_ref_natural_freq = 0.0;
+        require(controller.begin("", store.gcs_target_revision(), error), "非法二阶跟随参数场景未启动");
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
+                    error == "中制导配置校验失败: follow_ref_natural_freq 必须为有限正数",
+                "非法二阶跟随参数应提前触发配置校验失败: " + error);
+        controller.stop();
+        config.midcourse_algorithm.follow_ref_natural_freq = 0.5;
+        config.midcourse_algorithm.follow_ref_damping_ratio = 1.0;
+        config.midcourse_algorithm.follow_ref_max_accel_m_s2 = 5.0;
+        config.midcourse_algorithm.follow_ref_max_speed_m_s = 0.0;
+
         for (int index = 0; index < 20; ++index) {
             events.publish(plane::communication::events::kGcsTargetReceived, target("target", index));
         }

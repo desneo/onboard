@@ -370,7 +370,8 @@ struct MidcourseController::Impl {
             "mode_dwell_s={} anchor_smooth_max_m={} anchor_smooth_speed_k={} "
             "track_gain_k={} track_gain_d={} track_max_corr={:.2f} recovery_gain_k={} recovery_margin_m={} "
             "recovery_exit_hold_s={} recovery_vz_deadband_m_s={:.2f} recovery_altitude_tolerance_m={} "
-            "follow_gain_k={} follow_filter_a={} follow_vel_tau_s={} "
+            "follow_gain_k={} follow_ref_natural_freq={} follow_ref_damping_ratio={} "
+            "follow_ref_max_accel_m_s2={:.2f} follow_ref_max_speed_m_s={:.2f} "
             "confirm_boresight_deg={:.2f} confirm_rate_deg_s={:.2f} confirm_hold_s={} "
             "handover_ready_hold_s={} handover_ready_exit_scale={}",
             history_text(measurements), geo_text(own.startPos), locked_track_id, config.midcourse_use_px4_limits,
@@ -409,8 +410,10 @@ struct MidcourseController::Impl {
             algorithm_config.recovery_exit_hold_s,
             plane::core::normalize_log_zero(algorithm_config.recovery_vz_deadband_m_s, 2),
             algorithm_config.recovery_altitude_tolerance_m,
-            algorithm_config.follow_gain_k, algorithm_config.follow_filter_a,
-            algorithm_config.follow_vel_tau_s,
+            algorithm_config.follow_gain_k, algorithm_config.follow_ref_natural_freq,
+            algorithm_config.follow_ref_damping_ratio,
+            plane::core::normalize_log_zero(algorithm_config.follow_ref_max_accel_m_s2, 2),
+            plane::core::normalize_log_zero(algorithm_config.follow_ref_max_speed_m_s, 2),
             plane::core::normalize_log_zero(algorithm_config.confirm_boresight_deg, 2),
             plane::core::normalize_log_zero(algorithm_config.confirm_rate_deg_s, 2), algorithm_config.confirm_hold_s,
             algorithm_config.handover_ready_hold_s, algorithm_config.handover_ready_exit_scale);

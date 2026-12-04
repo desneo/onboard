@@ -90,7 +90,12 @@ int main() {
         defaults.midcourse_algorithm.replan_freeze_s != 2.5 ||
         defaults.midcourse_algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
         defaults.midcourse_algorithm.recovery_vz_deadband_m_s != 0.1 ||
-        defaults.midcourse_algorithm.recovery_altitude_tolerance_m != 0.3) {
+        defaults.midcourse_algorithm.recovery_altitude_tolerance_m != 0.3 ||
+        defaults.midcourse_algorithm.follow_gain_k != 0.1 ||
+        defaults.midcourse_algorithm.follow_ref_natural_freq != 0.5 ||
+        defaults.midcourse_algorithm.follow_ref_damping_ratio != 1.0 ||
+        defaults.midcourse_algorithm.follow_ref_max_accel_m_s2 != 10.0 ||
+        defaults.midcourse_algorithm.follow_ref_max_speed_m_s != 0.0) {
         return 28;
     }
 
@@ -150,6 +155,8 @@ int main() {
                     "handover_ready_hold_s = 0.8\nhandover_ready_exit_scale = 1.25\n"
                     "replan_period_s = 0.75\nreplan_freeze_s = 3.25\n"
                     "recovery_vz_deadband_m_s = 0.25\nrecovery_altitude_tolerance_m = 0.45\n"
+                    "follow_gain_k = 0.2\nfollow_ref_natural_freq = 1.2\nfollow_ref_damping_ratio = 0.9\n"
+                    "follow_ref_max_accel_m_s2 = 6.5\nfollow_ref_max_speed_m_s = 18.0\n"
                     "control_output_mode = Attitude\nyaw_mode = 0\n"
                     "[terminal_guidance]\nenter_on_handover = true\n"
                     "status_validity_ms = 321\nstart_timeout_ms = 322\n"
@@ -185,6 +192,9 @@ int main() {
         algorithm.replan_period_s != 0.75 || algorithm.replan_freeze_s != 3.25 ||
         algorithm.recovery_vz_deadband_m_s != 0.25 ||
         algorithm.recovery_altitude_tolerance_m != 0.45 ||
+        algorithm.follow_gain_k != 0.2 || algorithm.follow_ref_natural_freq != 1.2 ||
+        algorithm.follow_ref_damping_ratio != 0.9 || algorithm.follow_ref_max_accel_m_s2 != 6.5 ||
+        algorithm.follow_ref_max_speed_m_s != 18.0 ||
         algorithm.control_output_mode != plane::algorithm::MidcourseControlMode::Attitude ||
         algorithm.yaw_mode != 0) {
         return 6;
@@ -437,11 +447,24 @@ int main() {
              "replan_period_s = -1\n",
              "replan_freeze_s = 0\n",
              "replan_freeze_s = -1\n",
+             "follow_ref_natural_freq = 0\n",
+             "follow_ref_natural_freq = -0.5\n",
+             "follow_ref_damping_ratio = 0\n",
+             "follow_ref_damping_ratio = -1\n",
+             "follow_ref_max_accel_m_s2 = 0\n",
+             "follow_ref_max_accel_m_s2 = -5\n",
+             "follow_ref_max_speed_m_s = -0.1\n",
+             "follow_ref_max_speed_m_s = nan\n",
          }) {
         if (!write_main(std::string("[midcourse_algorithm]\n") + invalid)) return 29;
         if (plane::core::load_config(path, config, &first) ||
             config.midcourse_algorithm.replan_period_s != valid_midcourse_config.replan_period_s ||
-            config.midcourse_algorithm.replan_freeze_s != valid_midcourse_config.replan_freeze_s) {
+            config.midcourse_algorithm.replan_freeze_s != valid_midcourse_config.replan_freeze_s ||
+            config.midcourse_algorithm.follow_ref_natural_freq != valid_midcourse_config.follow_ref_natural_freq ||
+            config.midcourse_algorithm.follow_ref_damping_ratio != valid_midcourse_config.follow_ref_damping_ratio ||
+            config.midcourse_algorithm.follow_ref_max_accel_m_s2 !=
+                valid_midcourse_config.follow_ref_max_accel_m_s2 ||
+            config.midcourse_algorithm.follow_ref_max_speed_m_s != valid_midcourse_config.follow_ref_max_speed_m_s) {
             return 30;
         }
     }

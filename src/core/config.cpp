@@ -376,8 +376,10 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
         {"recovery_vz_deadband_m_s", &MidCourseConfig::recovery_vz_deadband_m_s},
         {"recovery_altitude_tolerance_m", &MidCourseConfig::recovery_altitude_tolerance_m},
         {"follow_gain_k", &MidCourseConfig::follow_gain_k},
-        {"follow_filter_a", &MidCourseConfig::follow_filter_a},
-        {"follow_vel_tau_s", &MidCourseConfig::follow_vel_tau_s},
+        {"follow_ref_natural_freq", &MidCourseConfig::follow_ref_natural_freq},
+        {"follow_ref_damping_ratio", &MidCourseConfig::follow_ref_damping_ratio},
+        {"follow_ref_max_accel_m_s2", &MidCourseConfig::follow_ref_max_accel_m_s2},
+        {"follow_ref_max_speed_m_s", &MidCourseConfig::follow_ref_max_speed_m_s},
         {"confirm_boresight_deg", &MidCourseConfig::confirm_boresight_deg},
         {"confirm_rate_deg_s", &MidCourseConfig::confirm_rate_deg_s},
         {"confirm_hold_s", &MidCourseConfig::confirm_hold_s},
@@ -392,6 +394,14 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
             if (parsed == value.size() && std::isfinite(number)) {
                 if ((key == "replan_period_s" || key == "replan_freeze_s") && number <= 0.0) {
                     throw std::invalid_argument("重规划周期和冻结时长必须为正数");
+                }
+                if ((key == "follow_ref_natural_freq" || key == "follow_ref_damping_ratio" ||
+                     key == "follow_ref_max_accel_m_s2") &&
+                    number <= 0.0) {
+                    throw std::invalid_argument(key + " 必须为有限正数");
+                }
+                if (key == "follow_ref_max_speed_m_s" && number < 0.0) {
+                    throw std::invalid_argument("follow_ref_max_speed_m_s 必须为有限非负数");
                 }
                 out.midcourse_algorithm.*(field->second) = number;
                 return true;
