@@ -451,7 +451,43 @@ void test_aisheng_auto_lock() {
 
     apply_auto_lock(now + 13ms);
     begin = transport.outgoing.size();
-    require(driver.apply(PodCommand{PodCommandType::EnableElectricLock}, now + 14ms, fixture.error),
+    require(driver.apply_task_angles(12.5, -8.25, now + 14ms, fixture.error), "艾晟自动锁定后拒绝任务角度控制");
+    require(transport.outgoing.size() == begin + 1 && transport.outgoing.back()[3] == 0x90,
+            "艾晟任务角度控制不应退出自动锁定，应直接发送 0x90");
+    begin = transport.outgoing.size();
+    PodCommand manual_angles{PodCommandType::SetAngles};
+    manual_angles.yaw_deg = 5.0;
+    manual_angles.pitch_deg = -4.0;
+    require(driver.apply(manual_angles, now + 15ms, fixture.error), "艾晟自动锁定后拒绝人工指定角度");
+    require(transport.outgoing.size() == begin + 4, "艾晟人工指定角度退出自动锁定帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "艾晟人工指定角度前未退出自动锁定");
+    require(transport.outgoing[begin + 3][3] == 0x90, "艾晟退出自动锁定后未发送人工指定角度");
+
+    // 电锁状态下自动锁定排队期间收到任务角度指令，不应覆盖待发自动锁定，解锁后仍应先发 0x5F。
+    transport.incoming.push_back(aisheng_telemetry(true));
+    driver.tick(now + 250ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::AutoLockTarget}, now + 251ms, fixture.error),
+            "艾晟电锁态拒绝自动锁定");
+    require(transport.outgoing.size() == begin + 6, "艾晟电锁态自动锁定控制帧数量错误");
+    require_aisheng_burst_at(transport, begin, 0x3F, 0, 0, "艾晟电锁态自动锁定未开启检测");
+    require_aisheng_burst_at(transport, begin + 3, 0x9E, 0, 0, "艾晟电锁态自动锁定未解除电锁");
+    const auto before_locked_task_angles = transport.outgoing.size();
+    require(driver.apply_task_angles(10.0, -5.0, now + 252ms, fixture.error), "艾晟电锁态任务角度调用失败");
+    require(transport.outgoing.size() == before_locked_task_angles, "艾晟电锁态重复解电锁不应突破冷却周期");
+    begin = transport.outgoing.size();
+    transport.incoming.push_back(aisheng_telemetry(false));
+    driver.tick(now + 253ms);
+    require(transport.outgoing.size() == begin + 3, "艾晟解锁后未发送排队中的自动锁定");
+    require_aisheng_burst_at(transport, begin, 0x5F, 0, 0, "艾晟解锁后自动锁定帧被任务角度覆盖");
+    begin = transport.outgoing.size();
+    require(driver.apply_task_angles(10.0, -5.0, now + 254ms, fixture.error), "艾晟解锁并自动锁定后拒绝任务角度");
+    require(transport.outgoing.size() == begin + 1 && transport.outgoing.back()[3] == 0x90,
+            "艾晟解锁并自动锁定后任务角度未直接发送 0x90");
+
+    apply_auto_lock(now + 255ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::EnableElectricLock}, now + 256ms, fixture.error),
             "艾晟自动锁定后拒绝打开电锁");
     require(transport.outgoing.size() == begin + 6, "艾晟打开电锁退出自动锁定帧数量错误");
     require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "艾晟打开电锁前未退出自动锁定");
@@ -677,7 +713,21 @@ void test_zhongke() {
 
     apply_auto_lock(now + 23ms);
     begin = transport.outgoing.size();
-    require(driver.apply(PodCommand{PodCommandType::UnlockTarget}, now + 24ms, fixture.error),
+    require(driver.apply_task_angles(15.5, -12.25, now + 24ms, fixture.error), "中科自动锁定后拒绝任务角度控制");
+    require(transport.outgoing.size() == begin + 1, "中科任务角度控制不应退出自动锁定");
+    require_zhongke_command_at(transport, begin, 0x26, 1550, -1225, "中科任务角度控制帧错误");
+    begin = transport.outgoing.size();
+    PodCommand manual_angles{PodCommandType::SetAngles};
+    manual_angles.yaw_deg = 6.0;
+    manual_angles.pitch_deg = -3.0;
+    require(driver.apply(manual_angles, now + 25ms, fixture.error), "中科自动锁定后拒绝人工指定角度");
+    require(transport.outgoing.size() == begin + 2, "中科人工指定角度退出自动锁定帧数量错误");
+    require_zhongke_command_at(transport, begin, 0x0E, 0, 0, "中科人工指定角度前未退出自动锁定");
+    require_zhongke_command_at(transport, begin + 1, 0x26, 600, -300, "中科退出自动锁定后人工指定角度帧错误");
+
+    apply_auto_lock(now + 26ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::UnlockTarget}, now + 27ms, fixture.error),
             "中科自动锁定后拒绝取消锁定");
     require_zhongke_command(transport, begin, 0x0E, 0, 0, "中科取消自动锁定帧错误");
 

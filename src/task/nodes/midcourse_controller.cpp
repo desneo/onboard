@@ -186,6 +186,7 @@ struct MidcourseController::Impl {
         std::optional<std::int64_t> last_handover_wait_log_ms;
         std::optional<std::int64_t> last_telemetry_warn_ms;
         bool handover_disabled_logged = false;
+        bool gimbal_paused_for_tracking = false;
     };
 
     Impl(plane::core::EventBus& event_bus_value, const plane::core::AppConfig& config_value,
@@ -454,8 +455,21 @@ struct MidcourseController::Impl {
     void update_gimbal_locked(const plane::algorithm::MidcourseVehicleState& vehicle, std::int64_t now) {
         if (!effective_config ||
             effective_config->seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
-            !task_gimbal_control_started || task_gimbal_manual_override || task_auto_lock_requested) {
+            !task_gimbal_control_started || task_gimbal_manual_override) {
             return;
+        }
+        if (camera_control.tracking_valid()) {
+            if (!session->gimbal_paused_for_tracking) {
+                session->gimbal_paused_for_tracking = true;
+                SPDLOG_INFO("导引头已处于有效跟踪状态，暂停中制导云台角度控制");
+            }
+            set_task_gimbal_angles_locked(std::nullopt);
+            return;
+        }
+        if (session->gimbal_paused_for_tracking) {
+            session->gimbal_paused_for_tracking = false;
+            session->last_gimbal_log_ms.reset();
+            SPDLOG_INFO("导引头未处于有效跟踪状态，恢复中制导云台角度控制");
         }
         plane::algorithm::TwoAxisGimbalState state;
         if (const auto raw = camera_control.gimbal_state()) {
@@ -730,12 +744,9 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         return TickResult::Failure;
     }
     if (first_handover_ready) {
-        impl_->end_task_gimbal_control_locked();
         impl_->camera_control.set_task_auto_lock_enabled(true);
         impl_->task_auto_lock_requested = true;
         SPDLOG_INFO("中制导已请求导引头自动锁定");
-    } else {
-        impl_->update_gimbal_locked(vehicle, now);
     }
     if (!impl_->check_target_timeout_locked(error)) {
         impl_->latest_state.reset();
@@ -762,10 +773,6 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         SPDLOG_INFO("导引头自动锁定触发拍中制导设定值已下发");
     }
     impl_->refresh_telemetry_locked(now);
-    if (!impl_->flush_pending_targets_locked(error)) {
-        impl_->latest_state.reset();
-        return TickResult::Failure;
-    }
     if (output.handover_ready) {
         const auto status = impl_->flight_control.terminal_guidance_status();
         const auto received_now = std::chrono::steady_clock::now();
@@ -776,6 +783,18 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
                                           std::chrono::milliseconds(impl_->config.terminal_guidance_status_validity_ms);
         const bool terminal_ready = status_in_effect && status->ready &&
                                     status->state == plane::flight_control::TerminalGuidanceState::NotStarted;
+        if (terminal_ready && impl_->config.terminal_guidance_enter_on_handover) {
+            SPDLOG_INFO("中末制导交班条件满足: handover_ready=true ready=true state=NotStarted");
+            impl_->end_task_gimbal_control_locked();
+            impl_->latest_state.reset();
+            impl_->flight_control.release_offboard_setpoints();
+            if (!impl_->flight_control.start_terminal_guidance(status->link_generation, error)) {
+                error = "末制导 Start 下发失败: " + error;
+                return TickResult::Failure;
+            }
+            SPDLOG_INFO("末制导 Start 已首次下发");
+            return TickResult::Handover;
+        }
         if (!terminal_ready) {
             impl_->session->handover_disabled_logged = false;
             auto& last_log_ms = impl_->session->last_handover_wait_log_ms;
@@ -785,27 +804,19 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
                             status ? std::string(magic_enum::enum_name(status->state)) : "<无状态>");
                 last_log_ms = now;
             }
-            return TickResult::Running;
+        } else if (!impl_->session->handover_disabled_logged) {
+            SPDLOG_INFO(
+                "中末制导交班条件已满足，但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
+            impl_->session->handover_disabled_logged = true;
         }
-        if (!impl_->config.terminal_guidance_enter_on_handover) {
-            if (!impl_->session->handover_disabled_logged) {
-                SPDLOG_INFO(
-                    "中末制导交班条件已满足，但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
-                impl_->session->handover_disabled_logged = true;
-            }
-            return TickResult::Running;
-        }
-        SPDLOG_INFO("中末制导交班条件满足: handover_ready=true ready=true state=NotStarted");
-        impl_->latest_state.reset();
-        impl_->flight_control.release_offboard_setpoints();
-        if (!impl_->flight_control.start_terminal_guidance(status->link_generation, error)) {
-            error = "末制导 Start 下发失败: " + error;
-            return TickResult::Failure;
-        }
-        SPDLOG_INFO("末制导 Start 已首次下发");
-        return TickResult::Handover;
+    } else {
+        impl_->session->handover_disabled_logged = false;
     }
-    impl_->session->handover_disabled_logged = false;
+    impl_->update_gimbal_locked(vehicle, now);
+    if (!impl_->flush_pending_targets_locked(error)) {
+        impl_->latest_state.reset();
+        return TickResult::Failure;
+    }
     return TickResult::Running;
 }
 

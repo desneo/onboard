@@ -150,6 +150,7 @@ class FakeCamera final : public plane::camera::CameraControlApi {
     void submit_command(const plane::model::PodCommand&, std::chrono::steady_clock::time_point) override {}
     std::optional<plane::model::PodState> pod_state() const override { return std::nullopt; }
     std::optional<plane::camera::PodGimbalState> gimbal_state() const override { return state; }
+    bool tracking_valid() const override { return tracking; }
     void begin_task_gimbal_control() override {
         ++begin_calls;
         task_gimbal_active = true;
@@ -167,7 +168,6 @@ class FakeCamera final : public plane::camera::CameraControlApi {
         last_angles.reset();
     }
     void set_task_auto_lock_enabled(bool enabled) override {
-        if (enabled) require(!task_gimbal_active, "自动锁定前未结束算法云台控制");
         operations_.emplace_back(enabled ? "auto_lock_on" : "auto_lock_off");
         if (enabled) ++enable_calls;
     }
@@ -178,6 +178,7 @@ class FakeCamera final : public plane::camera::CameraControlApi {
     int gimbal_set_calls = 0;
     bool task_gimbal_active = false;
     bool allow_task_gimbal = true;
+    bool tracking = false;
     std::optional<plane::camera::TaskGimbalAngles> last_angles;
     std::optional<plane::camera::PodGimbalState> state =
         plane::camera::PodGimbalState{15.0, -10.0, 2.0, -4.0, 123456};
@@ -852,6 +853,130 @@ int main() {
                     flight.operations[operations_before_failed_setpoint + 1] == "setpoint",
                 "设定值失败场景应先请求自动锁定，再尝试本拍中制导设定值");
         flight.fail_setpoint = false;
+        controller.stop();
+
+        // 中制导全程（含 handover_ready=true 但尚未进入末制导）按导引头有效跟踪状态暂停/恢复云台控制；
+        // 丢目标后立即恢复指向，正式交班进入末制导时才结束任务云台控制。
+        config.pod_model = "aisheng_asd2";
+        config.terminal_guidance_enter_on_handover = false;
+        algorithm_calls.handover_ready = false;
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
+        camera.tracking = false;
+        test_now_ms = 1'012'000;
+        require(controller.begin("log-target", store.gcs_target_revision(), error), "云台重捕闭环会话启动失败");
+        publish_session_history();
+        const int gimbal_before_loop = algorithm_calls.update_gimbal;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_loop + 1 && camera.task_gimbal_active &&
+                    camera.last_angles.has_value(),
+                "handover_ready=false 且未跟踪时应调用 updateGimbal 并下发角度");
+
+        // handover_ready=false 期间若导引头已处于有效跟踪状态，暂停算法云台控制；丢目标立即恢复。
+        camera.tracking = true;
+        test_now_ms += 50;
+        const auto pause_logs_before = sink->matching("导引头已处于有效跟踪状态，暂停中制导云台角度控制").size();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_loop + 1 && camera.task_gimbal_active &&
+                    !camera.last_angles.has_value(),
+                "有效跟踪状态未暂停 updateGimbal 或未清除待发角度");
+        require(sink->matching("导引头已处于有效跟踪状态，暂停中制导云台角度控制").size() == pause_logs_before + 1,
+                "首次暂停云台控制未记录中文日志");
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    sink->matching("导引头已处于有效跟踪状态，暂停中制导云台角度控制").size() ==
+                        pause_logs_before + 1,
+                "持续有效跟踪期间不得重复刷暂停日志");
+
+        camera.tracking = false;
+        test_now_ms += 50;
+        const auto resume_logs_before = sink->matching("导引头未处于有效跟踪状态，恢复中制导云台角度控制").size();
+        const auto gimbal_logs_before_resume = sink->matching("MidcourseAlgorithm::updateGimbal 输出:").size();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_loop + 2 && camera.last_angles.has_value(),
+                "丢目标后未立即恢复 updateGimbal 控制");
+        require(sink->matching("导引头未处于有效跟踪状态，恢复中制导云台角度控制").size() == resume_logs_before + 1 &&
+                    sink->matching("MidcourseAlgorithm::updateGimbal 输出:").size() == gimbal_logs_before_resume + 1,
+                "恢复云台控制首拍未立即输出恢复提示与 updateGimbal 日志");
+
+        // 首次 handover_ready=true 且尚未进入末制导，导引头未跟踪时：请求自动锁定并持续控制云台。
+        algorithm_calls.handover_ready = true;
+        test_now_ms += 50;
+        const int auto_lock_before_reacquire = camera.enable_calls;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    camera.enable_calls == auto_lock_before_reacquire + 1 && camera.task_gimbal_active &&
+                    algorithm_calls.update_gimbal == gimbal_before_loop + 3 && camera.last_angles.has_value(),
+                "首次 handover_ready=true 但未进入末制导且未跟踪时，必须请求自动锁定并继续控制云台");
+
+        // 后续 handover_ready=true、enter_on_handover=false 且飞控 ready=true 但仍未跟踪：继续指向目标。
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            true, 0x0F, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
+        test_now_ms += 50;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_loop + 4 && camera.last_angles.has_value(),
+                "enter_on_handover=false 且未跟踪时应持续控制云台");
+
+        // 导引头捕获目标（tracking=true）：暂停云台控制；随后丢目标（tracking=false）：立即恢复指向。
+        camera.tracking = true;
+        test_now_ms += 50;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_loop + 4 && !camera.last_angles.has_value() &&
+                    camera.task_gimbal_active,
+                "handover_ready=true 后导引头进入有效跟踪时应暂停 updateGimbal");
+        camera.tracking = false;
+        test_now_ms += 50;
+        const auto gimbal_logs_before_handover_resume =
+            sink->matching("MidcourseAlgorithm::updateGimbal 输出:").size();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_loop + 5 && camera.last_angles.has_value(),
+                "handover_ready=true 后导引头丢目标必须立即恢复 updateGimbal 重新指向目标");
+        require(sink->matching("MidcourseAlgorithm::updateGimbal 输出:").size() ==
+                    gimbal_logs_before_handover_resume + 1,
+                "handover_ready=true 后丢目标恢复首拍未立即输出 updateGimbal 日志");
+
+        // 开启 enter_on_handover 并满足交班条件：即使当拍未跟踪，交班拍也不再调用 updateGimbal 并结束任务云台控制。
+        config.terminal_guidance_enter_on_handover = true;
+        test_now_ms += 50;
+        const int release_before_reacquire_handover = flight.release_calls;
+        const int start_before_reacquire_handover = flight.start_terminal_calls;
+        const auto ops_before_reacquire_handover = flight.operations.size();
+        flight.record_terminal_status = true;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Handover,
+                "重捕会话交班失败: " + error);
+        flight.record_terminal_status = false;
+        require(algorithm_calls.update_gimbal == gimbal_before_loop + 5 && !camera.task_gimbal_active &&
+                    flight.release_calls == release_before_reacquire_handover + 1 &&
+                    flight.start_terminal_calls == start_before_reacquire_handover + 1 &&
+                    flight.operations.size() == ops_before_reacquire_handover + 4 &&
+                    flight.operations[ops_before_reacquire_handover] == "setpoint" &&
+                    flight.operations[ops_before_reacquire_handover + 1] == "terminal_status" &&
+                    flight.operations[ops_before_reacquire_handover + 2] == "release" &&
+                    flight.operations[ops_before_reacquire_handover + 3] == "start",
+                "正式交班拍不得再调用 updateGimbal，且必须结束任务云台控制并按顺序交班");
+        controller.stop();
+
+        // 导引头有效跟踪暂停期间若发生人工机械接管，应立刻锁存接管；后续丢目标也不得恢复算法云台控制。
+        config.terminal_guidance_enter_on_handover = false;
+        algorithm_calls.handover_ready = false;
+        camera.tracking = true;
+        test_now_ms = 1'015'000;
+        require(controller.begin("log-target", store.gcs_target_revision(), error), "暂停期人工接管会话启动失败");
+        publish_session_history();
+        const int gimbal_before_paused_override = algorithm_calls.update_gimbal;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    camera.task_gimbal_active && algorithm_calls.update_gimbal == gimbal_before_paused_override,
+                "暂停期人工接管会话首拍初始化进入暂停失败");
+        camera.allow_task_gimbal = false;
+        test_now_ms += 50;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    !camera.task_gimbal_active && algorithm_calls.update_gimbal == gimbal_before_paused_override,
+                "暂停期间人工机械接管未结束任务云台控制");
+        camera.tracking = false;
+        test_now_ms += 50;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.update_gimbal == gimbal_before_paused_override,
+                "暂停期间人工机械接管后，丢目标不得恢复算法云台控制");
         controller.stop();
 
         // 捷联式只执行飞行中制导，不进入两轴云台接口。

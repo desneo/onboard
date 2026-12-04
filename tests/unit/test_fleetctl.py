@@ -1250,6 +1250,22 @@ class FleetCtlTest(unittest.TestCase):
                 "MidcourseAlgorithm::update 输出: 返回值=true output={handover_ready=true}\n"
                 "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={} gimbal_state={}"),
             gcs_text))
+        reacquire_text = plane_text.replace(
+            "中末制导交班条件满足: handover_ready=true ready=true state=NotStarted",
+            "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={} gimbal_state={}\n"
+            "中制导算法 MidcourseAlgorithm::updateGimbal 输出: 返回值=true "
+            "output={mode=AngleTrack az_rad=0.10 el_rad=-0.20} "
+            "pod_angles={yaw_deg=5.73 pitch_deg=-11.46} error=\n"
+            "中末制导交班条件满足: handover_ready=true ready=true state=NotStarted")
+        reacquire_evidence = fleetctl.midcourse_handover_evidence(reacquire_text, gcs_text)
+        self.assertIsNotNone(reacquire_evidence)
+        self.assertEqual(reacquire_evidence["gimbal"], {"pairs": 2, "angle_tracks": 2})
+        self.assertIsNone(fleetctl.midcourse_handover_evidence(
+            plane_text.replace(
+                "末制导 Start 已首次下发",
+                "末制导 Start 已首次下发\n"
+                "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={} gimbal_state={}"),
+            gcs_text))
 
     def test_manual_midcourse_only_observes_user_task_without_control_or_radar_publication(self):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)

@@ -1910,11 +1910,13 @@ def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, obj
         indices[name] = index
         cursor = index + len(marker)
 
-    gimbal = midcourse_gimbal_evidence(plane_text[:indices["handover_ready_output"]])
+    gimbal = midcourse_gimbal_evidence(plane_text[:indices["handover_complete"]])
     if gimbal is None:
         return None
     if "中制导算法 MidcourseAlgorithm::updateGimbal" in plane_text[
             indices["handover_ready_output"]:indices["auto_lock_requested"]]:
+        return None
+    if "中制导算法 MidcourseAlgorithm::updateGimbal" in plane_text[indices["handover_complete"]:]:
         return None
 
     dispatched_marker = "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true"

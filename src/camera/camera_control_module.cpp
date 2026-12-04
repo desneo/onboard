@@ -175,6 +175,7 @@ void CameraControlModule::stop() {
     task_auto_lock_desired_.reset();
     ++task_auto_lock_generation_;
     gimbal_state_.reset();
+    tracking_valid_ = false;
     if (state_) {
         state_->connected = false;
         state_->fields.clear();
@@ -243,6 +244,9 @@ bool CameraControlModule::set_task_gimbal_angles(std::optional<TaskGimbalAngles>
         commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
                                        [](const auto& value) { return value.task_gimbal; }),
                         commands_.end());
+        if (tracking_valid_) {
+            return true;
+        }
         if (angles) {
             if (!std::isfinite(angles->yaw_deg) || !std::isfinite(angles->pitch_deg)) {
                 return true;
@@ -303,6 +307,11 @@ std::optional<model::PodState> CameraControlModule::pod_state() const {
 std::optional<PodGimbalState> CameraControlModule::gimbal_state() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return gimbal_state_;
+}
+
+bool CameraControlModule::tracking_valid() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tracking_valid_;
 }
 
 void CameraControlModule::set_control_error(std::string error) {
@@ -370,6 +379,7 @@ void CameraControlModule::worker_loop() {
                 state_->connected = false;
                 state_->fields.clear();
                 gimbal_state_.reset();
+                tracking_valid_ = false;
             }
             SPDLOG_WARN("吊舱遥测超时: pod_model={}", config_.pod_model);
         }
@@ -379,7 +389,7 @@ void CameraControlModule::worker_loop() {
         for (const auto& input : commands) {
             if (input.task_gimbal) {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (!task_gimbal_active_ || task_gimbal_manual_override_ ||
+                if (!task_gimbal_active_ || task_gimbal_manual_override_ || tracking_valid_ ||
                     input.task_gimbal_generation != task_gimbal_generation_) {
                     continue;
                 }
@@ -418,7 +428,11 @@ void CameraControlModule::worker_loop() {
                 active_rate.reset();
             }
             std::string error;
-            if (!driver_->apply(input.command, now, error)) {
+            const bool applied = input.task_gimbal
+                                     ? driver_->apply_task_angles(input.command.yaw_deg, input.command.pitch_deg, now,
+                                                                  error)
+                                     : driver_->apply(input.command, now, error);
+            if (!applied) {
                 set_control_error(std::move(error));
                 continue;
             }
@@ -453,6 +467,12 @@ void CameraControlModule::worker_loop() {
                 std::lock_guard<std::mutex> lock(mutex_);
                 state_->connected = true;
                 state_->timestamp_ms = core::now_ms();
+                tracking_valid_ = telemetry->tracking_valid;
+                if (tracking_valid_) {
+                    commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
+                                                   [](const auto& value) { return value.task_gimbal; }),
+                                    commands_.end());
+                }
                 if (telemetry->gimbal) {
                     gimbal_state_ = PodGimbalState{telemetry->gimbal->yaw_deg,
                                                    telemetry->gimbal->pitch_deg,

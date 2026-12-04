@@ -50,6 +50,17 @@ class FakePod final : public plane::camera::PodDriver {
         }
         return true;
     }
+    bool apply_task_angles(double yaw_deg, double pitch_deg, Clock::time_point now, std::string& error) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            ++task_angle_calls;
+        }
+        plane::model::PodCommand command;
+        command.type = plane::model::PodCommandType::SetAngles;
+        command.yaw_deg = yaw_deg;
+        command.pitch_deg = pitch_deg;
+        return apply(command, now, error);
+    }
     void stop() override {}
 
     std::mutex mutex;
@@ -59,6 +70,7 @@ class FakePod final : public plane::camera::PodDriver {
     bool tracking_valid = false;
     int moving = 0;
     int stops = 0;
+    int task_angle_calls = 0;
     std::vector<plane::model::PodCommandType> applied;
     std::vector<plane::model::PodCommand> applied_commands;
     std::set<plane::model::PodCommandType> failed;
@@ -141,16 +153,43 @@ int main() {
     }
 
     camera.begin_task_gimbal_control();
+    if (camera.tracking_valid()) return 66;
     if (!camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{10.0, -6.0}) ||
         !camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{12.0, -8.0}) ||
         !wait_for([&] {
             std::lock_guard<std::mutex> lock(pod->mutex);
-            return !pod->applied_commands.empty() &&
+            return pod->task_angle_calls >= 1 && !pod->applied_commands.empty() &&
                    pod->applied_commands.back().type == plane::model::PodCommandType::SetAngles &&
                    pod->applied_commands.back().yaw_deg == 12.0 && pod->applied_commands.back().pitch_deg == -8.0;
         })) {
         return 61;
     }
+    // 导引头处于有效跟踪状态时，任务角度下发被静默拦截且不误判人工接管；丢目标后恢复下发。
+    set_auto_lock_feedback(*pod, true, true);
+    if (!wait_for([&] { return camera.tracking_valid(); })) return 67;
+    int task_angles_while_tracking = 0;
+    {
+        std::lock_guard<std::mutex> lock(pod->mutex);
+        task_angles_while_tracking = pod->task_angle_calls;
+    }
+    if (!camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{13.0, -7.0})) return 68;
+    std::this_thread::sleep_for(80ms);
+    {
+        std::lock_guard<std::mutex> lock(pod->mutex);
+        if (pod->task_angle_calls != task_angles_while_tracking) return 69;
+    }
+    set_auto_lock_feedback(*pod, true, false);
+    if (!wait_for([&] { return !camera.tracking_valid(); })) return 70;
+    if (!camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{13.5, -7.5}) ||
+        !wait_for([&] {
+            std::lock_guard<std::mutex> lock(pod->mutex);
+            return pod->task_angle_calls > task_angles_while_tracking &&
+                   pod->applied_commands.back().type == plane::model::PodCommandType::SetAngles &&
+                   pod->applied_commands.back().yaw_deg == 13.5 && pod->applied_commands.back().pitch_deg == -7.5;
+        })) {
+        return 71;
+    }
+    set_auto_lock_feedback(*pod, false, false);
     camera.set_task_gimbal_angles(std::nullopt);
 
     plane::model::PodCommand manual_angles;
@@ -206,6 +245,8 @@ int main() {
             std::lock_guard<std::mutex> lock(pod->mutex);
             return pod->stops == 2 && pod->moving >= 3;
         }, 800ms)) return 18;
+    set_auto_lock_feedback(*pod, false, true);
+    if (!wait_for([&] { return camera.tracking_valid(); })) return 72;
     int movement_count = 0;
     {
         std::lock_guard<std::mutex> lock(pod->mutex);
@@ -213,8 +254,9 @@ int main() {
         movement_count = pod->moving;
     }
     if (!wait_for([&] { return !camera.pod_state()->connected; }) || !camera.pod_state()->fields.empty() ||
-        camera.gimbal_state())
+        camera.gimbal_state() || camera.tracking_valid())
         return 19;
+    set_auto_lock_feedback(*pod, false, false);
     camera.submit_command(rate, Clock::now());
     if (!wait_for([&] { return camera.pod_state()->fields.count("控制提示") != 0; })) return 20;
     {

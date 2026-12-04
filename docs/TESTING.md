@@ -554,11 +554,12 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
    中制导初始化日志中的对应算法参数须为换算后的 rad／rad/s 数值。
    `enable_internal_terminal_confirmation=false`；
    验证初始化日志中的生效类型与部署预置品牌一致。
-   `TwoAxisGimbal` 每个成功 `update` 且尚未交班或人工接管的 tick 都须调用 `updateGimbal()`，输入实际
-   body→NED 四元数和吊舱角度／角速度；`Strapdown` 不得调用。验证反馈 yaw/pitch/rates 从 deg／deg/s
+   `TwoAxisGimbal` 在留在中制导且未人工机械接管的 tick，当导引头未处于有效跟踪状态（`tracking_valid=false` 或遥测未就绪）时
+   须调用 `updateGimbal()`，输入实际 body→NED 四元数和吊舱角度／角速度；当 `tracking_valid=true` 时须暂停调用并清除待发角度，
+   目标丢失后立即恢复；`Strapdown` 不得调用。验证反馈 yaw/pitch/rates 从 deg／deg/s
    转为 az/el/rates 的 rad／rad/s，输出 `az_rad/el_rad` 直接转为右偏航、上俯仰为正的 `yaw_deg/pitch_deg`，
-   不交换轴、不反号。`AngleTrack` 只保留最新角度，`Hold` 不发送机械指令；调用或输出错误只产生限频告警，
-   飞行中制导仍继续。机载不得调用 `notifyHandoverConfirmed()`。
+   不交换轴、不反号。`AngleTrack` 只保留最新角度且任务 `SetAngles` 不退出自动锁定，`Hold` 不发送机械指令；
+   调用或输出错误只产生限频告警，飞行中制导仍继续。机载不得调用 `notifyHandoverConfirmed()`。
 6. 使用 `VelocityAcceleration` 时，SITL 实际进入 Offboard。检查发往 SITL 的 `SET_POSITION_TARGET_LOCAL_NED`，
    三轴速度和加速度均有效，跟踪时至少一帧具有非零加速度，位置字段无效，航向使用弧度。使用 `Attitude` 时，
    校验 body→NED 四元数及推力，横向推力接近零，使用换算后的姿态和推力设定值。
@@ -604,13 +605,15 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     `updateGimbal` 返回 false、姿态缺失或输出非法时须清除待发角度并记录 `[warn]`，随后仍下发本 tick 飞控指令。
     每组日志均保留返回值和原始 `error`，失败时不将出参标为有效值，
     高频日志不附加会话号、调用号或更新号；
-    首次 `handover_ready=true` 的 update 与后续 tick 均不得再调用 `updateGimbal()`，须先清除待发任务角度并请求
-    `AutoLockTarget`；每次有效 `update` 并下发控制后调用 `getTelemetry()` 刷新 `MidcourseState` 快照，按
+    首次 `handover_ready=true` 时先请求 `AutoLockTarget`，只要仍留在中制导（未进入末制导）、未人工接管且导引头未处于有效跟踪状态，
+    须继续调用 `updateGimbal()` 并下发任务 `SetAngles`（不退出自动锁定）；导引头有效跟踪时暂停并清除待发角度，丢目标后立即恢复并在恢复首拍
+    立即输出日志；仅在正式交班进入末制导时停止任务云台控制且交班拍及之后不再调用 `updateGimbal()`；每次有效 `update` 并下发控制后调用 `getTelemetry()` 刷新 `MidcourseState` 快照，按
     `camera.pod_state_report_hz` 上报至 `sendToStation`，并在交班、失败、中止、人工接管或停止后立即清空快照停止上报。
     Camera Control 须验证任务自动锁定立即下发、250 ms 重试、按型号确认后停止、确认失效后恢复、
     1 秒后的 1 Hz 告警，以及人工优先操作取消任务期望；这些失败均不得直接使 `AntiUav` 失败。
-    Camera Control 还须验证任务角度不积压旧 tick、`Hold`／失败／会话结束清除待发角度、人工 `SetRate`／
-    单轴归零／`SetAngles` 锁存本会话接管、非机械指令不接管、新会话恢复算法控制，并确认人工接管后
+    Camera Control 还须验证 `tracking_valid()` 随遥测和超时断链更新、有效跟踪期间拦截在途任务角度而不误报人工接管、
+    任务角度走 `apply_task_angles` 不发 `0xF5`/`0x0E` 而人工 `SetAngles` 仍先退出自动锁定、任务角度不积压旧 tick、`Hold`／失败／会话结束清除待发角度、人工 `SetRate`／
+    单轴归零／`SetAngles` 锁存本会话接管（含暂停期间接管后丢目标不再恢复）、非机械指令不接管、新会话恢复算法控制，并确认人工接管后
     `handover_ready=true` 仍能触发任务自动锁定。
     `agent_info` 覆盖 `MidcourseState` JSON 往返编解码（含非有限数清洗与非法输入拒绝）、无吊舱配置下按 `pod_state_report_hz` 上报以及退出中制导后停发；`midcourse_controller` 与 `midcourse_controller_log` 覆盖真实算法与替身场景下的快照映射、`getTelemetry()` 失败不中断控制和退出清空。
     在板端使用已部署的真实 ARM64 算法库运行 `config_simulation_test`、`midcourse_controller_test` 和
@@ -618,10 +621,10 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     不向飞控发送控制指令，不能替代实际飞行任务验收。
 11. 将 `terminal_guidance.enter_on_handover=true` 并重启后，检查交班 tick 的日志、吊舱抓包和 uORB：
     交班前须连续观察 `updateGimbal AngleTrack` 与对应 `SetAngles` 控制帧，使用吊舱实测角度确认转动方向和到位值；
-    顺序必须为有效 update 输出 `handover_ready=true`、停止 `updateGimbal` 和任务角度、请求自动锁定、
+    顺序必须为有效 update 输出 `handover_ready=true`、请求自动锁定（若首次）、
     下发本周期最后一帧中制导设定值、
-    读取有效 PX4 末制导状态，随后停止 MAVSDK 定时重发并发送首个
-    `Start`；PX4 保持 Offboard，机载和末制导不得持续并发发布控制设定值。
+    读取有效 PX4 末制导状态，随后停止任务云台控制、停止 MAVSDK 定时重发并发送首个
+    `Start`；PX4 保持 Offboard，机载和末制导不得持续并发发布控制设定值，交班后不得再出现 `updateGimbal` 日志。
 12. PX4 状态应用负载为 3 字节 `[ready,ready_msg,state]`，状态值只接受 `0=NotStarted`、`1=Striking`、
     `2=Failed`。`Start` 每 50 ms 重发，200 ms 内进入 `Striking` 后停止重发；`Striking` 保持任务执行中，
     直到 Task Stop、任务替换、人工接管、异常或进程退出，`Failed` 上报任务失败并保持到 `Stop`。

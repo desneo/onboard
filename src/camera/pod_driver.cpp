@@ -377,12 +377,11 @@ class MovingPodDriver : public FramePodDriver {
                 error = "不支持的吊舱控制指令";
                 return false;
         }
-        if (!std::isfinite(yaw) || !std::isfinite(pitch) || std::abs(yaw) > limits_.max_yaw_deg ||
-            pitch < limits_.min_pitch_deg || pitch > limits_.max_pitch_deg) {
-            error = "指定吊舱角度超出机械限位";
-            return false;
-        }
-        return set_angles(yaw, pitch, now, error);
+        return apply_angles(yaw, pitch, now, /*exit_auto_lock_if_active=*/true, error);
+    }
+
+    bool apply_task_angles(double yaw_deg, double pitch_deg, Clock::time_point now, std::string& error) override {
+        return apply_angles(yaw_deg, pitch_deg, now, /*exit_auto_lock_if_active=*/false, error);
     }
 
    protected:
@@ -398,8 +397,23 @@ class MovingPodDriver : public FramePodDriver {
     }
 
    private:
+    bool apply_angles(double yaw, double pitch, Clock::time_point now, bool exit_auto_lock_if_active,
+                      std::string& error) {
+        if (!fresh(now)) {
+            error = "吊舱遥测未就绪";
+            return false;
+        }
+        if (!std::isfinite(yaw) || !std::isfinite(pitch) || std::abs(yaw) > limits_.max_yaw_deg ||
+            pitch < limits_.min_pitch_deg || pitch > limits_.max_pitch_deg) {
+            error = "指定吊舱角度超出机械限位";
+            return false;
+        }
+        return set_angles(yaw, pitch, now, error, exit_auto_lock_if_active);
+    }
+
     virtual bool set_rate(double yaw, double pitch, Clock::time_point now, std::string& error) = 0;
-    virtual bool set_angles(double yaw, double pitch, Clock::time_point now, std::string& error) = 0;
+    virtual bool set_angles(double yaw, double pitch, Clock::time_point now, std::string& error,
+                            bool exit_auto_lock_if_active) = 0;
 
     MotionLimits limits_;
     double measured_yaw_ = 0.0;
@@ -461,9 +475,15 @@ class AishengAsd2Driver final : public MovingPodDriver {
         return send_motion(frame, now, 500ms, error);
     }
 
-    bool set_angles(double yaw, double pitch, Clock::time_point now, std::string& error) override {
-        if (!prepare_manual_command(now, error)) {
-            return false;
+    bool set_angles(double yaw, double pitch, Clock::time_point now, std::string& error,
+                    bool exit_auto_lock_if_active) override {
+        if (exit_auto_lock_if_active) {
+            if (!prepare_manual_command(now, error)) {
+                return false;
+            }
+        } else if (servo_state_ == ServoState::Locked && pending_enters_auto_lock_) {
+            // 电锁态下已有自动锁定等待解锁发送，保持待发命令不被任务角度覆盖。
+            return request_unlock(now, error);
         }
         const auto frame = aisheng_frame::encode_at(aisheng_frame::kSetAngles, std::lround(yaw * 100.0),
                                                      std::lround(pitch * 100.0), now);
@@ -739,8 +759,9 @@ class ZhongkeD80Driver final : public MovingPodDriver {
                     error);
     }
 
-    bool set_angles(double yaw, double pitch, Clock::time_point, std::string& error) override {
-        if (!exit_auto_lock(error)) {
+    bool set_angles(double yaw, double pitch, Clock::time_point, std::string& error,
+                    bool exit_auto_lock_if_active) override {
+        if (exit_auto_lock_if_active && !exit_auto_lock(error)) {
             return false;
         }
         return send(zhongke_frame::encode(zhongke_frame::kSetAngles, std::lround(yaw * 100.0),

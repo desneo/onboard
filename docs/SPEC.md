@@ -206,11 +206,14 @@
   指向的 INI 文件按 `pod_model` 读取同名章节；安装角和机械角限位使用 deg，角速度能力使用 deg/s，
   `state_timeout_s` 使用秒。九项参数缺失或非法时配置加载失败；捷联不读取云台章节。
   中制导初始化时将角度和角速度换算为算法接口的 rad 和 rad/s。两轴模式使用换算后的安装角、机械角限位和角速度能力
-  约束交班候选和吊舱角度跟踪。每个成功 `update` 且尚未请求自动锁定的 tick，机载使用本机实际姿态生成
+  约束交班候选和吊舱角度跟踪。中制导运行期间（尚未进入末制导且未发生人工机械接管），只要导引头未处于有效跟踪状态
+  （当前无有效吊舱遥测或有效遥测中 `跟踪有效=false`），机载在每个留在中制导的成功 `update` tick 使用本机实际姿态生成
   body→NED 四元数，将艾晟或中科的实际偏航／俯仰角和角速度由 deg／deg/s 转换为 rad／rad/s，调用
   `updateGimbal()`；`AngleTrack` 的 `az_rad/el_rad` 直接转换为右偏航为正、上俯仰为正的
-  `yaw_deg/pitch_deg`，通过 Camera Control 下发最新 `SetAngles`，不交换轴或反号。`Hold` 清除待发任务角度，
-  不发送回零或零速。`gimbal.state_timeout_s` 用于算法判定重复或失效的反馈并输出 `Hold`；
+  `yaw_deg/pitch_deg`，通过 Camera Control 下发最新任务 `SetAngles`（不交换轴或反号，且不退出已启用的自动锁定）。
+  当导引头处于有效跟踪状态（`跟踪有效=true`）时暂停调用 `updateGimbal()` 并清除待发任务角度；目标丢失
+  （`跟踪有效` 恢复 `false` 或遥测失效）且仍在中制导时立即恢复调用 `updateGimbal()` 重新指向目标。
+  `Hold` 清除待发任务角度，不发送回零或零速。`gimbal.state_timeout_s` 用于算法判定重复或失效的反馈并输出 `Hold`；
 - `update_dt_s` 须与行为树 tick 周期的秒值一致。省略时使用行为树 tick 周期；
 - 中制导应用 INI 或 PX4 限值后提前校验实际使用的 `MidCourseConfig`；本次任务的 N 帧数据就绪后调用聚合门面初始化，
   并在调用日志中记录完整生效配置。
@@ -220,11 +223,12 @@
   `yaw_rad` 或 `quat_body_to_ned` 为空时明确记录 `nullopt`，`update` 失败时标记无有效输出，
   不重复附加会话号、调用号或更新号。输出完整记录 `eta_seconds`、`following`、
   `terminal_confirmed` 和 `handover_ready`；
-  每个 BT tick 将飞控实际航向由度转换为弧度传给算法并调用 `update`；两轴模式在尚未交班或人工接管时
-  按上述规则调用 `updateGimbal()`，调用返回 false、姿态缺失或输出非法时清除待发角度、限频记录 `[warn]`，
-  但不中断本 tick 飞行控制。有效输出首次包含 `handover_ready=true` 时本拍及后续不再调用 `updateGimbal()`，
-  先请求导引头自动锁定，再下发本 tick 中制导控制，随后调用 `getTelemetry()`
-  刷新展示遥测快照，并按时间顺序用全部新雷达测量调用 `updateTarget`，使新估计在下一 tick 生效；
+  每个 BT tick 将飞控实际航向由度转换为弧度传给算法并调用 `update`；有效输出首次包含 `handover_ready=true` 时
+  先请求导引头自动锁定，再下发本 tick 中制导控制，随后调用 `getTelemetry()` 刷新展示遥测快照并检查飞控末制导状态。
+  若本 tick 满足完整交班条件且 `enter_on_handover=true`，则结束任务云台角度控制并交班进入末制导；否则仍留在中制导，
+  两轴模式在注入本 tick 新雷达量测前按上述有效跟踪状态规则调用或暂停 `updateGimbal()`（调用返回 false、姿态缺失或输出非法时
+  清除待发角度、限频记录 `[warn]`，但不中断本 tick 飞行控制），随后按时间顺序用全部新雷达测量调用 `updateTarget`，
+  使新估计在下一 tick 生效；
   `getTelemetry()` 失败时仅限频记录 `[warn]`，不中断中制导控制；
   中制导阶段按 `camera.pod_state_report_hz` 周期向 `sendToStation` 上报 `MidcourseState`（飞机 ID 取信封 `senderId`，保留算法原字段名，`phase` 与 `trajectory_kind` 使用枚举名字符串，`trajectory_points` 仅含前 `trajectory_point_count` 个有效采样点）；交班、失败、中止、人工接管或关闭退出中制导后立即清空快照并停止上报；
 - 默认的 `VelocityAcceleration` 档下发 NED 速度、加速度前馈及航向，算法未提供期望航向时保持当前航向。
@@ -245,10 +249,11 @@
   同一 `AntiUav` 只声明一次，`handover_ready` 持续为 true 或再次进入 true 均不重复声明。
   Camera Control 立即执行 `AutoLockTarget`，未确认时每 250 ms 重试：艾晟以
   `自动锁定已启用=true` 确认，捷联和中科以 `跟踪有效=true` 确认；1 秒仍未确认后按 1 Hz 限频告警，
-  不直接使任务失败。自动锁定触发前，人工 `SetRate`、单轴归零或 `SetAngles` 锁存为本次中制导会话人工接管，
-  清除待发任务角度并停止后续 `updateGimbal()` 调用；人工接管不阻止稍后由 `handover_ready=true` 触发的
-  `AutoLockTarget`，新中制导会话重新允许算法角度控制。自动锁定触发后的人工点选、机械控制、关闭检测、
-  打开电锁或人工取消仍会取消任务自动锁定期望，本次任务不再自动恢复；
+  不直接使任务失败。中制导会话期间，人工 `SetRate`、单轴归零或 `SetAngles` 锁存为本次中制导会话人工接管，
+  清除待发任务角度并停止后续 `updateGimbal()` 调用（后续导引头丢目标也不再恢复）；若人工接管发生在首次
+  `handover_ready=true` 之前，不阻止稍后由 `handover_ready=true` 触发的 `AutoLockTarget`，新中制导会话重新允许算法角度控制。
+  自动锁定触发后的人工点选、人工机械控制、关闭检测、打开电锁或人工取消仍会取消任务自动锁定期望，本次任务不再自动恢复；
+  中制导在未处于有效跟踪状态期间下发的任务 `SetAngles` 不退出自动锁定，也不取消任务自动锁定期望；
 - 自动锁定请求后仍须下发本 tick 最后一帧中制导设定值，再读取飞控末制导状态。只有本 tick
   `handover_ready=true`，且状态属于当前连接、距最后接收不超过
   `terminal_guidance.status_validity_ms`（随包 200 ms）、
@@ -257,8 +262,8 @@
   `MidcourseAlgorithm::update` 输出包含 `handover_ready=true` 时，紧接着单独记录一行“中制导已具备交接”；
 - `terminal_guidance.enter_on_handover` 缺省及随包值为 `false`，且不热加载。完整交班条件满足后继续逐 tick
   调用中制导算法并下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；条件每次由不满足变为
-  满足时记录一次明确的中文提示。设为 `true` 时执行交班：交班 tick 已按“自动锁定请求、最后一帧中制导设定值、
-  飞控末制导状态检查”的顺序完成处理，再停止
+  满足时记录一次明确的中文提示。设为 `true` 时执行交班：交班 tick 已按“自动锁定请求（若首次）、最后一帧中制导设定值、
+  飞控末制导状态检查”的顺序完成处理，随后结束任务云台角度控制、停止
   机载设定值定时重发并发送 `Start`，但不主动退出 PX4 Offboard；任务随后进入 `TerminalGuidance`，不得让中制导和
   末制导持续并发写入控制设定值；
 - 飞控通过标准 MAVLink `TUNNEL` 周期上报 3 字节 `[ready,ready_msg,state]`；机载通过同一通道下发
@@ -299,8 +304,9 @@
 - 艾晟 ASD-2、中科 D80 使用 UDP 接收连续双轴速度、单轴归零和指定双轴角度指令。单轴归零保持另一轴的最新实测角，速度断流 500 ms 时停车。捷联 A2416A 为固定光轴，提供状态上报。
 - 三款型号接收左上原点的 `[0, 1]` 归一化图像坐标并执行点选锁定，也支持自动锁定、取消锁定和目标检测开关。
   `AutoLockTarget` 无附加字段，先开启目标检测，再要求导引头自动选择视频目标进行锁定；`UnlockTarget`
-  退出自动模式并取消当前锁定。自动模式运行时，点选锁定、机械控制、关闭目标检测和打开电锁先退出自动模式
-  再执行，连续速度控制只在首帧执行一次退出动作；单独开启目标检测或关闭电锁不退出自动模式。
+  退出自动模式并取消当前锁定。自动模式运行时，人工点选锁定、人工机械控制（含地面站 `SetAngles`）、关闭目标检测和打开电锁
+  先退出自动模式再执行，连续速度控制只在首帧执行一次退出动作；单独开启目标检测、关闭电锁，以及中制导任务在导引头未处于有效跟踪
+  状态时下发的任务 `SetAngles` 不退出自动模式。
   艾晟和中科支持电锁开关；捷联不支持机械转向和电锁，拒绝时通过 `PodState.fields["控制提示"]`
   反馈原因。`PodState.canMove` 只表示机械转向能力，不表示点选、自动锁定、取消锁定或目标检测能力。
 - 地面站 `PodCommand` 使用指定飞机的 Zenoh 单播主题，与地面站飞行指令独立；`AntiUav` 任务可在

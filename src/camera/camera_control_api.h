@@ -34,6 +34,8 @@ class CameraControlApi {
     virtual void set_task_auto_lock_enabled(bool enabled) = 0;
     virtual std::optional<model::PodState> pod_state() const = 0;
     virtual std::optional<PodGimbalState> gimbal_state() const { return std::nullopt; }
+    /// 当前是否存在有效吊舱遥测且导引头处于有效跟踪状态（跟踪有效=true）。
+    virtual bool tracking_valid() const { return false; }
 
     /// 开始一轮任务云台控制；新会话会清除上一轮人工接管状态。
     virtual void begin_task_gimbal_control() {}

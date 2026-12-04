@@ -26,12 +26,16 @@
 `AntiUav` 任务在中制导有效输出首次出现 `handover_ready=true` 时，通过 Camera Control 使用同一组
 `AutoLockTarget`／`UnlockTarget` 能力；这属于机内任务编排，不新增北向报文字段。
 
-`aisheng_asd2` 和 `zhongke_d80` 进入中制导后还接受任务内部的 `SetAngles`：每个成功
+`aisheng_asd2` 和 `zhongke_d80` 进入中制导后还接受任务内部的 `SetAngles`：在尚未交班进入末制导、会话结束或
+人工机械接管前，只要导引头未处于有效跟踪状态（当前无有效遥测或 `跟踪有效=false`），每个留在中制导的成功
 `MidcourseAlgorithm::update` 后，机载将驱动解析的实际偏航／俯仰角和角速度从 deg／deg/s 转为
 `TwoAxisGimbalState` 的 rad／rad/s，并以本机 body→NED 四元数调用 `updateGimbal()`。
-`AngleTrack.az_rad/el_rad` 分别按 `180/π` 转换为 `PodCommand.yaw_deg/pitch_deg`；方位向右为正、
-俯仰向上为正，不交换轴或反号。Camera Control 只保留最新任务角度，`Hold`、算法错误、会话结束或
-自动锁定接管时清除待发值，不额外发送回零或零速。`updateGimbal` 错误只限频告警，不中断飞行中制导。
+`AngleTrack` 的 `az_rad/el_rad` 分别按 `180/π` 转换为 `PodCommand.yaw_deg/pitch_deg`；方位向右为正、
+俯仰向上为正，不交换轴或反号。任务 `SetAngles` 不退出已启用的自动锁定（艾晟不发送 `0xF5`，中科不发送 `0x0E`）。
+导引头进入有效跟踪状态（`跟踪有效=true`）时暂停调用 `updateGimbal()` 并清除待发任务角度；目标丢失
+（`跟踪有效` 恢复 `false` 或遥测失效）且仍在中制导时立即恢复控制。Camera Control 只保留最新任务角度，
+并在工作线程下发前复核 `跟踪有效`；`Hold`、算法错误、有效跟踪暂停、进入末制导或会话结束时清除待发值，
+不额外发送回零或零速。`updateGimbal` 错误只限频告警，不中断飞行中制导。
 固定光轴的 `jielian_a2416a` 不进入该控制链路。
 
 1920×1080 图像按以下公式换算有效像素：
@@ -63,12 +67,13 @@ little-endian `int16` 二进制补码编码。边界对应关系为：
 先三连发 `0x9E`；自动锁定同样先开启检测并解除电锁，伺服遥测进入自稳、随动或跟踪状态后再三连发
 `0x5F`。取消锁定、关闭检测、打开电锁以及其他人工优先命令会取消尚未发送的自动锁定或机械指令。
 
-自动模式运行时，点选锁定、`SetRate`、单轴归零、指定机械角、关闭目标检测和打开电锁先退出自动模式，
+自动模式运行时，人工点选锁定、`SetRate`、单轴归零、人工 `SetAngles`、关闭目标检测和打开电锁先退出自动模式，
 再执行新命令；连续 `SetRate` 只在首帧执行一次退出动作。艾晟和捷联使用 `0xF5` 退出自动模式，
-中科使用 `0x0E`；单独开启检测和关闭电锁不退出自动模式。算法角度控制期间收到人工 `SetRate`、
-单轴归零或 `SetAngles` 后，本次中制导会话锁存人工接管，不再恢复算法角度；稍后首次
-`handover_ready=true` 仍可由任务 `AutoLockTarget` 接管。已经进入自动模式后的人工优先操作不会自动恢复
-自动锁定，必须重新收到人工 `AutoLockTarget` 或由新任务再次声明任务自动锁定期望，才会进入自动模式。
+中科使用 `0x0E`；单独开启检测、关闭电锁以及中制导任务在未有效跟踪期间下发的任务 `SetAngles` 不退出自动模式。
+艾晟处于电锁状态且已有 `AutoLockTarget` 等待解锁发送时，任务 `SetAngles` 不覆盖该待发自动锁定。
+中制导会话期间收到人工 `SetRate`、单轴归零或 `SetAngles` 后，本次中制导会话锁存人工接管，不再恢复算法角度；
+若发生在首次 `handover_ready=true` 之前，稍后仍可由任务 `AutoLockTarget` 接管。已经进入自动模式后的人工优先操作
+不会自动恢复自动锁定，必须重新收到人工 `AutoLockTarget` 或由新任务再次声明任务自动锁定期望，才会进入自动模式。
 
 中科控制帧为 16 字节，命令字位于 `frame[2]`，X/Y 位于 `frame[3..6]`，末字节为前 15 字节
 求和的低 8 位。

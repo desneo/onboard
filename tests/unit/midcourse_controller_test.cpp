@@ -108,6 +108,7 @@ class FakeCamera final : public plane::camera::CameraControlApi {
     void submit_command(const plane::model::PodCommand&, std::chrono::steady_clock::time_point) override {}
     std::optional<plane::model::PodState> pod_state() const override { return std::nullopt; }
     std::optional<plane::camera::PodGimbalState> gimbal_state() const override { return state; }
+    bool tracking_valid() const override { return tracking; }
     void begin_task_gimbal_control() override {
         ++begin_calls;
         task_gimbal_active = true;
@@ -127,6 +128,7 @@ class FakeCamera final : public plane::camera::CameraControlApi {
     int begin_calls = 0;
     int gimbal_set_calls = 0;
     bool task_gimbal_active = false;
+    bool tracking = false;
     std::optional<plane::camera::TaskGimbalAngles> last_angles;
     std::optional<plane::camera::PodGimbalState> state =
         plane::camera::PodGimbalState{7.0, -12.0, 1.5, -2.5, 123456};
@@ -475,12 +477,29 @@ int main() {
                 "第 21 帧更新失败: " + error);
         require(flight.velocity_calls == 2, "第 21 帧后未继续下发 NED 速度");
 
+        // 真实算法库在导引头有效跟踪暂停数拍、丢目标恢复后，仍应正常生成有限的云台角度。
+        camera.tracking = true;
+        for (int step = 0; step < 3; ++step) {
+            camera.state->timestamp_ms += 50;
+            require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                        !camera.last_angles.has_value(),
+                    "真实中制导 SO 在有效跟踪状态下未暂停下发任务角度: " + error);
+        }
+        camera.tracking = false;
+        camera.state->timestamp_ms += 50;
+        const int set_calls_before_resume = camera.gimbal_set_calls;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    camera.gimbal_set_calls == set_calls_before_resume + 1 && camera.last_angles &&
+                    std::isfinite(camera.last_angles->yaw_deg) && std::isfinite(camera.last_angles->pitch_deg),
+                "真实中制导 SO 丢目标恢复后未重新生成有限的两轴吊舱角度: " + error);
+        require(flight.velocity_calls == 6, "云台暂停与恢复期间未持续下发 NED 速度");
+
         for (int tick = 0; tick < 65; ++tick) {
             test_now_ms += 50;
             require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                     "雷达中断超过 3 秒后任务不应失败: " + error);
         }
-        require(flight.velocity_calls == 67, "雷达中断期间未逐 tick 执行规划和 NED 速度");
+        require(flight.velocity_calls == 71, "雷达中断期间未逐 tick 执行规划和 NED 速度");
 
         controller.stop();
         config.midcourse_use_px4_limits = true;
@@ -493,7 +512,7 @@ int main() {
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "重复会话未从本次新收 20 帧重新初始化: " + error);
         require(flight.cached_flight_params_gets == 1, "PX4 限值模式未获取飞控参数缓存");
-        require(flight.attitude_calls == 1 && flight.velocity_calls == 67, "姿态档未下发姿态指令");
+        require(flight.attitude_calls == 1 && flight.velocity_calls == 71, "姿态档未下发姿态指令");
         double norm_squared = 0.0;
         for (double value : flight.last_attitude.quat_body_to_ned) norm_squared += value * value;
         require(std::abs(norm_squared - 1.0) < 1e-6 && std::isfinite(flight.last_attitude.thrust_body[2]),
@@ -513,7 +532,7 @@ int main() {
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
                     error == "中制导配置校验失败: r_capture 窗口非法",
                 "非法捕获窗口应在等待雷达历史前终止中制导: " + error);
-        require(flight.velocity_calls == 67 && flight.attitude_calls == 1,
+        require(flight.velocity_calls == 71 && flight.attitude_calls == 1,
                 "中制导配置校验失败后仍下发了 Offboard 指令");
         controller.stop();
 
@@ -528,7 +547,7 @@ int main() {
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
                     error.rfind("中制导 init 失败: ", 0) == 0,
                 "MidcourseAlgorithm::init 拒绝非法历史时应终止中制导: " + error);
-        require(flight.velocity_calls == 67 && flight.attitude_calls == 1,
+        require(flight.velocity_calls == 71 && flight.attitude_calls == 1,
                 "算法初始化失败后仍下发了 Offboard 指令");
         controller.stop();
 
@@ -540,7 +559,7 @@ int main() {
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
                     error == "中制导本机实际航向 yaw_deg 必须为有限数",
                 "非有限实际航向应终止中制导: " + error);
-        require(flight.velocity_calls == 67 && flight.attitude_calls == 1,
+        require(flight.velocity_calls == 71 && flight.attitude_calls == 1,
                 "航向校验失败后仍下发了 Offboard 指令");
         controller.stop();
         state.value.yaw_deg = 42.0F;
