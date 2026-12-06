@@ -434,7 +434,7 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `midcourse_algorithm.platform_direction_count` / `handover_terminal_weight` | 平台式周向候选数和末端代价权重，默认 `8`、`1.0` |
 | `midcourse_algorithm.replan_period_s` | 重规划尝试的最小间隔，默认 1.0 秒 |
 | `midcourse_algorithm.replan_freeze_s` | 重规划近端冻结时长，默认 2.5 秒 |
-| `midcourse_algorithm.mode_hysteresis` / `mode_dwell_s` | 预测时域升级滞回倍数和驻留时长，默认 `1.4`、`3.0 s` |
+| `midcourse_algorithm.mode_hysteresis` / `mode_dwell_s` | 兼容字段，默认 `1.4`、`3.0 s`（当前算法不再切换预测时域，仅保留配置与日志回显） |
 | `midcourse_algorithm.anchor_smooth_max_m` / `anchor_smooth_speed_k` | 交班点锚点平滑限幅及速度自适应系数，默认 `15 m`、`1.0` |
 | `midcourse_algorithm.track_gain_d` | 轨迹跟踪速度误差反馈增益，默认 `0.0`，仅使用位置反馈 |
 | `midcourse_algorithm.recovery_vz_deadband_m_s` | 高度恢复退出时允许的下降速度死区，默认 `0.1 m/s` |
