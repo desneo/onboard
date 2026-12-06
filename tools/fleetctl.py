@@ -1902,13 +1902,19 @@ def pod_auto_lock_payloads(text: str) -> list[dict[str, object]]:
     return payloads
 
 
-def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, object] | None:
+def midcourse_handover_evidence(
+    plane_text: str,
+    gcs_text: str,
+    handover_signal: str = "handover_ready",
+) -> dict[str, object] | None:
     """核对首次交班的调用顺序、PX4 接管和导引头确认。"""
+    signal_marker = f"{handover_signal}=true"
     ordered = (
-        ("handover_ready_output", "MidcourseAlgorithm::update 输出:"),
+        ("ready_output", "MidcourseAlgorithm::update 输出:"),
+        ("handover_prompt", f"中制导已具备交接: handover_signal={handover_signal}"),
         ("auto_lock_requested", "中制导已请求导引头自动锁定"),
         ("setpoint_sent", "导引头自动锁定触发拍中制导设定值已下发"),
-        ("handover_complete", "中末制导交班条件满足: handover_ready=true ready=true state=NotStarted"),
+        ("handover_complete", f"中末制导交班条件满足: {handover_signal}=true ready=true state=NotStarted"),
         ("setpoint_release", "中制导设定值重发已停止"),
         ("terminal_start", "末制导 Start 已首次下发"),
     )
@@ -1918,13 +1924,13 @@ def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, obj
         index = plane_text.find(marker, cursor)
         if index < 0:
             return None
-        if name == "handover_ready_output":
+        if name == "ready_output":
             end = plane_text.find("\n", index)
-            if "handover_ready=true" not in plane_text[index:end if end >= 0 else None]:
+            if signal_marker not in plane_text[index:end if end >= 0 else None]:
                 next_index = plane_text.find(marker, index + len(marker))
                 while next_index >= 0:
                     end = plane_text.find("\n", next_index)
-                    if "handover_ready=true" in plane_text[next_index:end if end >= 0 else None]:
+                    if signal_marker in plane_text[next_index:end if end >= 0 else None]:
                         index = next_index
                         break
                     next_index = plane_text.find(marker, next_index + len(marker))
@@ -1937,7 +1943,7 @@ def midcourse_handover_evidence(plane_text: str, gcs_text: str) -> dict[str, obj
     if gimbal is None:
         return None
     if "中制导算法 MidcourseAlgorithm::updateGimbal" in plane_text[
-            indices["handover_ready_output"]:indices["auto_lock_requested"]]:
+            indices["ready_output"]:indices["auto_lock_requested"]]:
         return None
     if "中制导算法 MidcourseAlgorithm::updateGimbal" in plane_text[indices["handover_complete"]:]:
         return None
@@ -2264,11 +2270,15 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         if midcourse_command is None:
             raise FleetError(f"control_output_mode 无效: {mode}")
         use_px4_limits = configuration.get("midcourse_algorithm", "use_px4_limits", "false").lower() in {"1", "true", "on"}
+        handover_signal = configuration.get("midcourse", "handover_signal", "handover_ready")
+        if handover_signal not in {"handover_ready", "following"}:
+            raise FleetError(f"midcourse.handover_signal 无效: {handover_signal}（必须为 handover_ready 或 following）")
         report["flight_endpoint"] = flight_endpoint
         report["control_output_mode"] = mode
         report["pod_model"] = pod_model
         report["seeker_type"] = seeker_type
         report["target_history_size"] = target_history_size
+        report["midcourse_handover_signal"] = handover_signal
         report["backup"] = backup_plane_runtime(plane, remote, run_id)
         save()
         stop_planes(planes, remote)
@@ -2551,11 +2561,12 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
                 task_text = anti_uav_task_log(plane_log("handover-wait"), task_id)
                 if "行为树结束: currentBehaviorTree=AntiUav status=Failed" in task_text:
                     raise FleetError("反无任务在交班验收期间失败")
-                handover = midcourse_handover_evidence(task_text, gcs_log("handover-wait"))
+                handover = midcourse_handover_evidence(
+                    task_text, gcs_log("handover-wait"), handover_signal)
                 return handover is not None
 
             wait_until(
-                "handover_ready 触发、导引头锁定和 PX4 末制导接管",
+                f"{handover_signal} 触发、导引头锁定和 PX4 末制导接管",
                 handover_finished,
                 args.radar_timeout,
             )

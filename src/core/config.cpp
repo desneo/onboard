@@ -363,6 +363,7 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
         {"handover_terminal_weight", &MidCourseConfig::handover_terminal_weight},
         {"replan_period_s", &MidCourseConfig::replan_period_s},
         {"replan_freeze_s", &MidCourseConfig::replan_freeze_s},
+        {"short_prediction_max_s", &MidCourseConfig::short_prediction_max_s},
         {"mode_hysteresis", &MidCourseConfig::mode_hysteresis},
         {"mode_dwell_s", &MidCourseConfig::mode_dwell_s},
         {"anchor_smooth_max_m", &MidCourseConfig::anchor_smooth_max_m},
@@ -394,6 +395,9 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
             if (parsed == value.size() && std::isfinite(number)) {
                 if ((key == "replan_period_s" || key == "replan_freeze_s") && number <= 0.0) {
                     throw std::invalid_argument("重规划周期和冻结时长必须为正数");
+                }
+                if (key == "short_prediction_max_s" && number < 0.0) {
+                    throw std::invalid_argument("short_prediction_max_s 必须为有限非负数");
                 }
                 if ((key == "follow_ref_natural_freq" || key == "follow_ref_damping_ratio" ||
                      key == "follow_ref_max_accel_m_s2") &&
@@ -467,6 +471,7 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"midcourse.init_timeout_ms", "midcourse_init_timeout_ms"},
         {"midcourse.target_history_size", "midcourse_target_history_size"},
         {"midcourse.target_timeout_ms", "midcourse_target_timeout_ms"},
+        {"midcourse.handover_signal", "midcourse_handover_signal"},
         {"midcourse.target_invalid_grace_s", "midcourse_target_invalid_grace_s"},
         {"terminal_guidance.enter_on_handover", "terminal_guidance_enter_on_handover"},
         {"terminal_guidance.status_validity_ms", "terminal_guidance_status_validity_ms"},
@@ -614,6 +619,14 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
                 throw std::invalid_argument("midcourse.target_timeout_ms 必须为正整数");
             }
             out.midcourse_target_timeout_ms = timeout_ms;
+        } else if (key == "midcourse_handover_signal") {
+            if (value == "handover_ready") {
+                out.midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;
+            } else if (value == "following") {
+                out.midcourse_handover_signal = MidcourseHandoverSignal::Following;
+            } else {
+                throw std::invalid_argument("midcourse.handover_signal 必须为 handover_ready 或 following");
+            }
         } else if (key == "midcourse_target_invalid_grace_s") {
             load_midcourse_algorithm_option(raw_key, value, out);
         } else if (key == "terminal_guidance_enter_on_handover") {
@@ -687,7 +700,8 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
     loaded.bt_update_rate_hz = 0;
     loaded.midcourse_target_history_size = 0;
     loaded.midcourse_target_timeout_ms = 0;
-    loaded.terminal_guidance_enter_on_handover = false;
+    loaded.midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;
+    loaded.terminal_guidance_enter_on_handover = true;
     std::string profile;
     try {
         profile = read_main_config(path, loaded);

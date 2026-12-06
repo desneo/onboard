@@ -67,9 +67,9 @@ Midcourse Controller 在算法初始化前按 `pod_model` 设置内部 `Midcours
 body→NED 四元数和实际吊舱反馈调用 `updateGimbal()` 并下发任务 `SetAngles`（不退出自动锁定）；导引头处于有效跟踪状态时
 暂停调用并清除待发任务角度，丢目标后立即恢复；Camera Control 只保留最新任务角度，工作线程下发前二次校验跟踪状态，
 人工机械指令可锁存接管本次会话。机载不调用 `notifyHandoverConfirmed()`。
-Midcourse Controller 通过 Camera Control 声明任务自动锁定期望：有效算法输出首次出现
-`handover_ready=true` 时先请求自动锁定，再下发本 tick 中制导设定值并检查飞控末制导准备状态；
-`following` 不参与自动锁定触发。正式交班进入末制导时停止任务云台角度控制。
+Midcourse Controller 通过 Camera Control 声明任务自动锁定期望：按 `midcourse.handover_signal`
+（可选 `handover_ready` 或 `following`，默认 `handover_ready`）判定中制导条件满足，有效算法输出首次满足时先请求自动锁定，再下发本 tick 中制导设定值并检查飞控末制导准备状态；
+未选中的另一信号不参与自动锁定触发或交班判断。正式交班进入末制导时停止任务云台角度控制。
 完整交班条件及是否进入末制导仍由飞控状态和 `terminal_guidance.enter_on_handover` 决定。
 通用 Plugin Management 模块保留在 `src/plugin`，当前为空实现，仅接入模块生命周期，供后续插件扩展。
 `AntiUav` 编排 Arm／Takeoff／WaitTarget／Midcourse／TerminalGuidance，不包含本地视觉或飞控内部末制导算法；
@@ -86,7 +86,7 @@ Midcourse Controller 通过 Camera Control 声明任务自动锁定期望：有�
 | Task Scheduler | Task 与独立 Command 的唯一仲裁者 |
 | Task Execution Engine | 创建并运行任务树和指令树 |
 | Target Management | 雷达／地面站目标的最新值与按配置保留的严格递增历史 |
-| Midcourse Controller | 会话内持有聚合门面 `MidcourseAlgorithm`，完成初始化、输入量测、飞行及平台式吊舱控制和规划状态记录；首次 `handover_ready=true` 时声明任务自动锁定期望，留在中制导期间按导引头有效跟踪状态暂停或恢复算法角度控制，正式交班进入末制导时停止任务云台控制 |
+| Midcourse Controller | 会话内持有聚合门面 `MidcourseAlgorithm`，完成初始化、输入量测、飞行及平台式吊舱控制和规划状态记录；首次满足 `midcourse.handover_signal`（默认 `handover_ready`，可选 `following`）时声明任务自动锁定期望，留在中制导期间按导引头有效跟踪状态暂停或恢复算法角度控制，正式交班进入末制导时停止任务云台控制 |
 | TerminalGuidance 节点 | 依据飞控打击状态完成启动确认、持续运行监测、失败映射和清理，不实现末制导算法 |
 | Camera Control | 相机链路、状态和控制能力 |
 | Geographic Tool | 地理距离和方位计算 |
@@ -306,7 +306,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
   `ready` 是交班判断的唯一依据；`ready_msg` 低四位只用于诊断，首次状态或任一状态字段变化时翻译记录。
   高度条件位无论满足与否均附带当前连接最新 `geoPos.height`，没有有效位置遥测时记录“不可用”；机载不复算
   飞控算法的高度判断。保留位或 `ready` 与位图不一致只告警，不拒绝状态。
-- `terminal_guidance.enter_on_handover` 缺省及随包值为 `false`，且不热加载。完整交班条件满足后继续中制导，
+- `terminal_guidance.enter_on_handover` 缺省及随包值为 `true`，且不热加载。设为 `false` 时，完整交班条件满足后继续中制导，
   不释放 MAVSDK 设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；条件每次由不满足变为满足时记录一次提示。
   设为 `true` 时，中末制导交班在一个 BT tick 内完成最后一帧中制导下发、停止 MAVSDK 设定值重发和首个 `Start`，
   保持 PX4 Offboard 供飞控末制导接管。`TerminalGuidance` 负责 50 ms 命令重试，按 `[terminal_guidance]` 配置判断状态有效期、
@@ -406,7 +406,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 | GCS 目标历史 | 按 `midcourse.target_history_size` 为每个目标全局保留最近 N 条；Midcourse 初始化仅使用本次会话进入后重新收到的 N 条 |
 | 中制导集成 | 引用 `common_include/algorithm/midcourse_alg.h`，直连带 SONAME 的 `libmidcourse_alg.so`，不使用 Pluma |
 | 中制导输出 | 读取 `MidCourseOutput`，按指令类型使用 NED 速度和加速度前馈或 Attitude Offboard；飞控层转换单位及 MAVSDK 设定值格式，先发设定值再启动 Offboard |
-| 导引头规划边界 | 机载按 `pod_model` 将捷联映射为 `Strapdown`、艾晟和中科映射为 `TwoAxisGimbal`；平台式在中制导期间按导引头有效跟踪状态暂停或恢复 `updateGimbal()`（未跟踪或丢目标时持续以任务 `SetAngles` 保持目标在视野中，不退出自动锁定）；首次 `handover_ready=true` 声明任务自动锁定；完整交班条件须取得当前连接内有效的飞控准备状态，正式进入末制导时停止任务云台控制 |
+| 导引头规划边界 | 机载按 `pod_model` 将捷联映射为 `Strapdown`、艾晟和中科映射为 `TwoAxisGimbal`；平台式在中制导期间按导引头有效跟踪状态暂停或恢复 `updateGimbal()`（未跟踪或丢目标时持续以任务 `SetAngles` 保持目标在视野中，不退出自动锁定）；首次满足 `midcourse.handover_signal`（默认 `handover_ready`，可选 `following`）时声明任务自动锁定；完整交班条件须同时满足配置信号与当前连接内有效的飞控准备状态，正式进入末制导时停止任务云台控制 |
 | 末制导交互 | 标准 MAVLink `TUNNEL` 承载最小状态和命令；飞控算法通过专用 uORB 解耦，SITL 模拟模块使用相同契约 |
 | 雷达友机过滤 | 友机状态来自 Zenoh；只过滤门限内实际匹配航迹，友机未出现在雷达帧中不阻塞靶机 |
 

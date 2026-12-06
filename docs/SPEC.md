@@ -224,7 +224,8 @@
   `yaw_rad` 或 `quat_body_to_ned` 为空时明确记录 `nullopt`，`update` 失败时标记无有效输出，
   不重复附加会话号、调用号或更新号。输出完整记录 `eta_seconds`、`following`、
   `terminal_confirmed` 和 `handover_ready`；
-  每个 BT tick 将飞控实际航向由度转换为弧度传给算法并调用 `update`；有效输出首次包含 `handover_ready=true` 时
+  每个 BT tick 将飞控实际航向由度转换为弧度传给算法并调用 `update`；有效输出首次满足
+  `midcourse.handover_signal` 指定的信号为 `true` 时
   先请求导引头自动锁定，再下发本 tick 中制导控制，随后调用 `getTelemetry()` 刷新展示遥测快照并检查飞控末制导状态。
   若本 tick 满足完整交班条件且 `enter_on_handover=true`，则结束任务云台角度控制并交班进入末制导；否则仍留在中制导，
   两轴模式在注入本 tick 新雷达量测前按上述有效跟踪状态规则调用或暂停 `updateGimbal()`（调用返回 false、姿态缺失或输出非法时
@@ -244,24 +245,27 @@
   `AntiUav` 任务失败，停止 Offboard、清空设定值、
   重置中制导会话、取消目标需求并上报 `TaskState::Failed`；恢复收到目标数据不会恢复旧任务。
   30 秒初始化数据收集上限继续生效，目标更新超时可提前结束等待；
-- 算法内部末端确认保持关闭，机载不调用 `notifyHandoverConfirmed()`。有效 `MidcourseAlgorithm::update`
-  输出首次包含 `handover_ready=true` 时，任务层立即声明自动锁定期望，不以本 tick 后续目标检查或
-  中制导设定值下发成功为前置条件，也不依赖 `following`；`handover_ready=false` 时不得声明。
-  同一 `AntiUav` 只声明一次，`handover_ready` 持续为 true 或再次进入 true 均不重复声明。
+- `[midcourse].handover_signal` 指定中制导满足判断（自动锁定触发、交接提示及交班条件）使用的算法输出信号，
+  合法值为 `handover_ready` 或 `following`，缺省及随包值为 `handover_ready`，非热加载；非法值导致配置加载失败并保留原配置。
+  算法内部末端确认保持关闭，机载不调用 `notifyHandoverConfirmed()`。有效 `MidcourseAlgorithm::update`
+  输出首次满足当前配置信号为 `true` 时，任务层立即声明自动锁定期望，不以本 tick 后续目标检查或
+  中制导设定值下发成功为前置条件，也不依赖另一未选信号；当前配置信号为 `false` 时不得声明。
+  同一 `AntiUav` 只声明一次，信号持续为 true 或再次进入 true 均不重复声明。
   Camera Control 立即执行 `AutoLockTarget`，未确认时每 250 ms 重试：艾晟以
   `自动锁定已启用=true` 确认，捷联和中科以 `跟踪有效=true` 确认；1 秒仍未确认后按 1 Hz 限频告警，
   不直接使任务失败。中制导会话期间，人工 `SetRate`、单轴归零或 `SetAngles` 锁存为本次中制导会话人工接管，
   清除待发任务角度并停止后续 `updateGimbal()` 调用（后续导引头丢目标也不再恢复）；若人工接管发生在首次
-  `handover_ready=true` 之前，不阻止稍后由 `handover_ready=true` 触发的 `AutoLockTarget`，新中制导会话重新允许算法角度控制。
+  满足配置信号之前，不阻止稍后由配置信号触发的 `AutoLockTarget`，新中制导会话重新允许算法角度控制。
   自动锁定触发后的人工点选、人工机械控制、关闭检测、打开电锁或人工取消仍会取消任务自动锁定期望，本次任务不再自动恢复；
   中制导在未处于有效跟踪状态期间下发的任务 `SetAngles` 不退出自动锁定，也不取消任务自动锁定期望；
 - 自动锁定请求后仍须下发本 tick 最后一帧中制导设定值，再读取飞控末制导状态。只有本 tick
-  `handover_ready=true`，且状态属于当前连接、距最后接收不超过
+  满足 `midcourse.handover_signal` 指定信号为 `true`，且状态属于当前连接、距最后接收不超过
   `terminal_guidance.status_validity_ms`（随包 200 ms）、
   `ready=true/state=NotStarted` 时才构成完整交班条件；Midcourse 启动不以前置末制导状态为门槛，状态缺失、过期或
   不是 `NotStarted` 时记录 `[warn]` 后继续初始化算法并启动 Offboard；每当实际记录的
-  `MidcourseAlgorithm::update` 输出包含 `handover_ready=true` 时，紧接着单独记录一行“中制导已具备交接”；
-- `terminal_guidance.enter_on_handover` 缺省及随包值为 `false`，且不热加载。完整交班条件满足后继续逐 tick
+  `MidcourseAlgorithm::update` 输出满足当前配置信号为 `true` 时，紧接着单独记录一行
+  “中制导已具备交接: handover_signal=<handover_ready|following>”；
+- `terminal_guidance.enter_on_handover` 缺省及随包值为 `true`，且不热加载。设为 `false` 时，完整交班条件满足后继续逐 tick
   调用中制导算法并下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；条件每次由不满足变为
   满足时记录一次明确的中文提示。设为 `true` 时执行交班：交班 tick 已按“自动锁定请求（若首次）、最后一帧中制导设定值、
   飞控末制导状态检查”的顺序完成处理，随后结束任务云台角度控制、停止
@@ -311,7 +315,7 @@
   艾晟和中科支持电锁开关；捷联不支持机械转向和电锁，拒绝时通过 `PodState.fields["控制提示"]`
   反馈原因。`PodState.canMove` 只表示机械转向能力，不表示点选、自动锁定、取消锁定或目标检测能力。
 - 地面站 `PodCommand` 使用指定飞机的 Zenoh 单播主题，与地面站飞行指令独立；`AntiUav` 任务可在
-  `handover_ready=true` 时通过相同 Camera 能力声明任务自动锁定期望。`PodState` 按
+  满足 `midcourse.handover_signal` 指定信号时通过相同 Camera 能力声明任务自动锁定期望。`PodState` 按
   `camera.pod_state_report_hz` 指定的频率向地面站上报，该项必填正整数，单位为 Hz。型号特有信息使用中文键值对象，连续 1 秒无有效遥测时标记断开并清除过期测量。
 - `debug` 日志在 `PodState` 成功发布后记录完整 `payload`，用于核对 `fields` 的实际键值；默认 `info` 级别不输出该高频日志。
 - 相机控制接口处理控制帧和遥测帧。预置记录型号、本地源地址和控制地址，视频流地址通过

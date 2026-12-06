@@ -86,8 +86,8 @@ python3 tools/fleetctl.py test-midcourse --count 1 --sitl-auto-target
 ```
 
 该模式使用场景正式的 `radar_manager.py` 和 `target_manager.py`，启动唯一 `xiaobianfu` 靶机，将雷达航迹
-发往板端 GCS 的 `192.168.1.100:7790`，并启动 PX4 `dyt_tg_sim striking`。工具只在本次部署副本中把
-`terminal_guidance.enter_on_handover` 设为 `true`，运行包默认配置仍为 `false`。工具实际下发
+发往板端 GCS 的 `192.168.1.100:7790`，并启动 PX4 `dyt_tg_sim striking`。工具在本次部署副本中显式确保
+`terminal_guidance.enter_on_handover` 为 `true`，并按当前 `midcourse.handover_signal` 核对交班证据。工具实际下发
 `AntiUav`，核对有效算法类型、初始化、Offboard、平台式吊舱角度控制、自动锁定请求与状态确认、PX4 交班、`Start`、
 `Striking` 持续运行、Task Stop、`Stop`、解锁请求与状态确认；任一环节缺失都不得报告通过。
 
@@ -256,7 +256,8 @@ cd build/plane
 状态帧转发配置测试覆盖缺省关闭、显式关闭、UDP 和串口目的地址、不同飞机节匹配，以及非法布尔值、
 启用时地址缺失、非法 IP／端口／设备／波特率。加载失败必须保留原有效配置，切换预置时不得残留旧转发地址。
 配置加载失败必须保留原有效配置，切换预置时不得残留另一种飞控连接的信息。
-末制导配置测试覆盖 `terminal_guidance.enter_on_handover` 的缺省 `false`、显式 `true/false` 和非法输入，以及
+末制导与交班配置测试覆盖 `midcourse.handover_signal` 的缺省 `handover_ready`、显式 `handover_ready`/`following` 和非法输入，
+`terminal_guidance.enter_on_handover` 的缺省 `true`、显式 `true/false` 和非法输入，以及
 `status_validity_ms`、`start_timeout_ms`、`status_timeout_ms` 和 `stop_timeout_ms` 的默认值、自定义正整数、
 零、负数和非法输入；重新加载失败时保留原有效配置。
 中制导配置测试覆盖三款 `pod_model` 到内部 `MidcourseSeekerType` 的映射、独立文件中艾晟型号章节的全部九项参数、
@@ -588,12 +589,13 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     `MidcourseAlgorithm::updateTarget` 的 `measurement`、返回值和原始 `error`。
     检查所有地理点的 `latitude`、`longitude`、`height`、`altitude`，
     两种控制指令的全部字段、`yaw_rad=nullopt`、`eta_seconds`、`following`、`terminal_confirmed`、
-    `handover_ready`。`handover_ready=false` 时不得触发，即使 `following=true`；update 失败时同样不得触发。
-    有效 update 首次输出 `handover_ready=true` 后须先请求导引头自动锁定，再执行本 tick 后续目标有效性检查并
+    `handover_ready`。`midcourse.handover_signal` 为 `handover_ready` 时，`handover_ready=false` 不得触发（即使 `following=true`）；
+    为 `following` 时，`following=false` 不得触发（即使 `handover_ready=true`）；update 失败时同样不得触发。
+    有效 update 首次输出配置信号为 `true` 后须先请求导引头自动锁定，再执行本 tick 后续目标有效性检查并
     下发中制导设定值，随后才读取飞控末制导状态；即使后续目标检查或设定值下发失败，本次自动锁定请求也应已经发生。
     持续为 true 或 `true → false → true` 均不得重复声明任务期望；
-    每条包含 `handover_ready=true` 的 `MidcourseAlgorithm::update` 输出日志后，须紧接着单独输出一行
-    “中制导已具备交接”；未实际记录该 update 输出时不得额外输出；
+    每条满足当前配置信号为 `true` 的 `MidcourseAlgorithm::update` 输出日志后，须紧接着单独输出一行
+    “中制导已具备交接: handover_signal=<handover_ready|following>”；未实际记录该 update 输出时不得额外输出；
     只有同时收到当前连接中距最后接收不超过 200 ms 的 `ready=true/state=NotStarted` 才构成完整交班条件。
     `terminal_guidance.enter_on_handover=false` 时，确认条件满足后仍持续逐 tick 下发中制导控制，不释放设定值发布权、
     不发送 `Start`、不进入 `TerminalGuidance`，提示日志在连续满足期间只输出一次、退出后再次满足时重新输出；
@@ -609,7 +611,7 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     `updateGimbal` 返回 false、姿态缺失或输出非法时须清除待发角度并记录 `[warn]`，随后仍下发本 tick 飞控指令。
     每组日志均保留返回值和原始 `error`，失败时不将出参标为有效值，
     高频日志不附加会话号、调用号或更新号；
-    首次 `handover_ready=true` 时先请求 `AutoLockTarget`，只要仍留在中制导（未进入末制导）、未人工接管且导引头未处于有效跟踪状态，
+    首次满足 `midcourse.handover_signal` 时先请求 `AutoLockTarget`，只要仍留在中制导（未进入末制导）、未人工接管且导引头未处于有效跟踪状态，
     须继续调用 `updateGimbal()` 并下发任务 `SetAngles`（不退出自动锁定）；导引头有效跟踪时暂停并清除待发角度，丢目标后立即恢复并在恢复首拍
     立即输出日志；仅在正式交班进入末制导时停止任务云台控制且交班拍及之后不再调用 `updateGimbal()`；每次有效 `update` 并下发控制后调用 `getTelemetry()` 刷新 `MidcourseState` 快照，按
     `camera.pod_state_report_hz` 上报至 `sendToStation`，并在交班、失败、中止、人工接管或停止后立即清空快照停止上报。
@@ -618,14 +620,14 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     Camera Control 还须验证 `tracking_valid()` 随遥测和超时断链更新、有效跟踪期间拦截在途任务角度而不误报人工接管、
     任务角度走 `apply_task_angles` 不发 `0xF5`/`0x0E` 而人工 `SetAngles` 仍先退出自动锁定、任务角度不积压旧 tick、`Hold`／失败／会话结束清除待发角度、人工 `SetRate`／
     单轴归零／`SetAngles` 锁存本会话接管（含暂停期间接管后丢目标不再恢复）、非机械指令不接管、新会话恢复算法控制，并确认人工接管后
-    `handover_ready=true` 仍能触发任务自动锁定。
+    满足 `midcourse.handover_signal` 仍能触发任务自动锁定。
     `agent_info` 覆盖 `MidcourseState` JSON 往返编解码（含非有限数清洗与非法输入拒绝）、无吊舱配置下按 `pod_state_report_hz` 上报以及退出中制导后停发；`midcourse_controller` 与 `midcourse_controller_log` 覆盖真实算法与替身场景下的快照映射、`getTelemetry()` 失败不中断控制和退出清空。
     在板端使用已部署的真实 ARM64 算法库运行 `config_simulation_test`、`midcourse_controller_test` 和
     `midcourse_controller_log_test`；这些测试使用模拟飞控，
     不向飞控发送控制指令，不能替代实际飞行任务验收。
-11. 将 `terminal_guidance.enter_on_handover=true` 并重启后，检查交班 tick 的日志、吊舱抓包和 uORB：
+11. `terminal_guidance.enter_on_handover=true`（默认）时，检查交班 tick 的日志、吊舱抓包和 uORB：
     交班前须连续观察 `updateGimbal AngleTrack` 与对应 `SetAngles` 控制帧，使用吊舱实测角度确认转动方向和到位值；
-    顺序必须为有效 update 输出 `handover_ready=true`、请求自动锁定（若首次）、
+    顺序必须为有效 update 输出 `<handover_signal>=true`、输出 `中制导已具备交接: handover_signal=<handover_signal>`、请求自动锁定（若首次）、
     下发本周期最后一帧中制导设定值、
     读取有效 PX4 末制导状态，随后停止任务云台控制、停止 MAVSDK 定时重发并发送首个
     `Start`；PX4 保持 Offboard，机载和末制导不得持续并发发布控制设定值，交班后不得再出现 `updateGimbal` 日志。

@@ -1288,25 +1288,30 @@ class FleetCtlTest(unittest.TestCase):
             fleetctl.midcourse_gimbal_evidence(text.splitlines()[-1])
 
     def test_midcourse_handover_evidence_requires_order_and_real_pod_state_round_trip(self):
-        plane_text = "\n".join((
-            "AntiUav 任务已创建: taskId=task-1 targetTrackId=<自动>",
-            "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={} gimbal_state={}",
-            "中制导算法 MidcourseAlgorithm::updateGimbal 输出: 返回值=true "
-            "output={mode=AngleTrack az_rad=0.52 el_rad=-0.79} "
-            "pod_angles={yaw_deg=30.00 pitch_deg=-45.00} error=",
-            "MidcourseAlgorithm::update 输出: 返回值=true output={handover_ready=true}",
-            "中制导已请求导引头自动锁定",
-            "导引头自动锁定触发拍中制导设定值已下发",
-            "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true",
-            "中末制导交班条件满足: handover_ready=true ready=true state=NotStarted",
-            "中制导设定值重发已停止，保持飞控当前 Offboard 模式等待末制导接管",
-            "末制导 Start 已首次下发",
-            "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=true",
-            "末制导已进入打击状态: state=Striking",
-            "末制导 Stop 已下发，开始清理自动控制",
-            "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=false",
-            "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=false",
-        ))
+        def build_log(signal: str) -> str:
+            return "\n".join((
+                "AntiUav 任务已创建: taskId=task-1 targetTrackId=<自动>",
+                "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={} gimbal_state={}",
+                "中制导算法 MidcourseAlgorithm::updateGimbal 输出: 返回值=true "
+                "output={mode=AngleTrack az_rad=0.52 el_rad=-0.79} "
+                "pod_angles={yaw_deg=30.00 pitch_deg=-45.00} error=",
+                f"MidcourseAlgorithm::update 输出: 返回值=true output={{{signal}=true}}",
+                f"中制导已具备交接: handover_signal={signal}",
+                "中制导已请求导引头自动锁定",
+                "导引头自动锁定触发拍中制导设定值已下发",
+                "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true",
+                f"中末制导交班条件满足: {signal}=true ready=true state=NotStarted",
+                "中制导设定值重发已停止，保持飞控当前 Offboard 模式等待末制导接管",
+                "末制导 Start 已首次下发",
+                "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=true",
+                "末制导已进入打击状态: state=Striking",
+                "末制导 Stop 已下发，开始清理自动控制",
+                "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=false",
+                "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=false",
+            ))
+
+        plane_text = build_log("handover_ready")
+        following_text = build_log("following")
         payload = lambda enabled: json.dumps({
             "planeId": "uav1", "connected": True,
             "fields": {"自动锁定已启用": enabled},
@@ -1316,12 +1321,17 @@ class FleetCtlTest(unittest.TestCase):
         self.assertIsNotNone(evidence)
         self.assertTrue(evidence["locked_pod_state"]["fields"]["自动锁定已启用"])
         self.assertEqual(evidence["gimbal"], {"pairs": 1, "angle_tracks": 1})
+        self.assertIsNotNone(fleetctl.midcourse_handover_evidence(following_text, gcs_text, "following"))
+        self.assertIsNone(fleetctl.midcourse_handover_evidence(following_text, gcs_text, "handover_ready"))
+        self.assertIsNone(fleetctl.midcourse_handover_evidence(plane_text, gcs_text, "following"))
         cleanup = fleetctl.midcourse_cleanup_evidence(plane_text, gcs_text)
         self.assertIsNotNone(cleanup)
         self.assertFalse(cleanup["unlocked_pod_state"]["fields"]["自动锁定已启用"])
         self.assertEqual(fleetctl.anti_uav_task_log("old\n" + plane_text, "task-1"), plane_text)
         self.assertIsNone(fleetctl.midcourse_handover_evidence(
             plane_text.replace("导引头自动锁定触发拍中制导设定值已下发", "其他日志"), gcs_text))
+        self.assertIsNone(fleetctl.midcourse_handover_evidence(
+            plane_text.replace("中制导已具备交接: handover_signal=handover_ready", "其他日志"), gcs_text))
         late_dispatch_text = plane_text.replace(
             "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true\n",
             "").replace(

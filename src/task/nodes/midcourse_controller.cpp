@@ -366,7 +366,8 @@ struct MidcourseController::Impl {
             "sigma_dot_max_deg_s={:.2f} speed_ratio={} tol_pos_m={} tol_vel_m={:.2f} "
             "tol_accel_m_s2={:.2f} min_altitude_m={} "
             "use_cost_search={} w_time={} w_speed={} w_accel={} platform_direction_count={} "
-            "handover_terminal_weight={} replan_period_s={} replan_freeze_s={} mode_hysteresis={} "
+            "handover_terminal_weight={} replan_period_s={} replan_freeze_s={} short_prediction_max_s={} "
+            "mode_hysteresis={} "
             "mode_dwell_s={} anchor_smooth_max_m={} anchor_smooth_speed_k={} "
             "track_gain_k={} track_gain_d={} track_max_corr={:.2f} recovery_gain_k={} recovery_margin_m={} "
             "recovery_exit_hold_s={} recovery_vz_deadband_m_s={:.2f} recovery_altitude_tolerance_m={} "
@@ -402,7 +403,8 @@ struct MidcourseController::Impl {
             algorithm_config.use_cost_search, algorithm_config.w_time, algorithm_config.w_speed,
             algorithm_config.w_accel, algorithm_config.platform_direction_count,
             algorithm_config.handover_terminal_weight, algorithm_config.replan_period_s,
-            algorithm_config.replan_freeze_s, algorithm_config.mode_hysteresis, algorithm_config.mode_dwell_s,
+            algorithm_config.replan_freeze_s, algorithm_config.short_prediction_max_s,
+            algorithm_config.mode_hysteresis, algorithm_config.mode_dwell_s,
             algorithm_config.anchor_smooth_max_m, algorithm_config.anchor_smooth_speed_k,
             algorithm_config.track_gain_k, algorithm_config.track_gain_d,
             plane::core::normalize_log_zero(algorithm_config.track_max_corr, 2),
@@ -649,10 +651,10 @@ bool MidcourseController::begin(const std::string& requested_track_id,
     impl_->session.emplace();
     SPDLOG_INFO(
         "中制导会话启动: requested_track_id={} target_history_start_revision={} target_history_size={} "
-        "target_timeout_ms={}",
-                requested_track_id.empty() ? "<自动>" : requested_track_id,
-                impl_->target_revision, impl_->config.midcourse_target_history_size,
-                impl_->config.midcourse_target_timeout_ms);
+        "target_timeout_ms={} handover_signal={}",
+        requested_track_id.empty() ? "<自动>" : requested_track_id, impl_->target_revision,
+        impl_->config.midcourse_target_history_size, impl_->config.midcourse_target_timeout_ms,
+        plane::core::midcourse_handover_signal_name(impl_->config.midcourse_handover_signal));
     return true;
 }
 
@@ -722,9 +724,14 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     const bool updated = impl_->session->algorithm.update(vehicle, output, error);
     const std::int64_t now = plane::core::now_ms();
     auto& last_update_log_ms = impl_->session->last_update_log_ms;
-    const bool first_handover_ready = updated && output.handover_ready && !impl_->task_auto_lock_requested;
+    const auto handover_signal = impl_->config.midcourse_handover_signal;
+    const auto handover_signal_name = plane::core::midcourse_handover_signal_name(handover_signal);
+    const bool midcourse_ready = handover_signal == plane::core::MidcourseHandoverSignal::Following
+                                     ? output.following
+                                     : output.handover_ready;
+    const bool first_midcourse_ready = updated && midcourse_ready && !impl_->task_auto_lock_requested;
     if (!updated || !last_update_log_ms || now - *last_update_log_ms >= kUpdateLogIntervalMs ||
-        first_handover_ready) {
+        first_midcourse_ready) {
         SPDLOG_INFO(
             "中制导算法 MidcourseAlgorithm::update 输入: "
             "vehicle={{geoPos={} startPos={} vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} yaw_rad={:.2f} "
@@ -736,8 +743,8 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
             plane::core::normalize_log_zero(*vehicle.yaw_rad, 2), quaternion_text(vehicle.quat_body_to_ned));
         SPDLOG_INFO("中制导算法 MidcourseAlgorithm::update 输出: 返回值={} output={} error={}", updated,
                     updated ? output_text(output) : "<无有效输出>", error);
-        if (updated && output.handover_ready) {
-            SPDLOG_INFO("中制导已具备交接");
+        if (updated && midcourse_ready) {
+            SPDLOG_INFO("中制导已具备交接: handover_signal={}", handover_signal_name);
         }
         last_update_log_ms = now;
     }
@@ -746,7 +753,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         error = "中制导 update 失败: " + error;
         return TickResult::Failure;
     }
-    if (first_handover_ready) {
+    if (first_midcourse_ready) {
         impl_->camera_control.set_task_auto_lock_enabled(true);
         impl_->task_auto_lock_requested = true;
         SPDLOG_INFO("中制导已请求导引头自动锁定");
@@ -772,11 +779,11 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         error = "中制导飞控指令执行失败: " + error;
         return TickResult::Failure;
     }
-    if (first_handover_ready) {
+    if (first_midcourse_ready) {
         SPDLOG_INFO("导引头自动锁定触发拍中制导设定值已下发");
     }
     impl_->refresh_telemetry_locked(now);
-    if (output.handover_ready) {
+    if (midcourse_ready) {
         const auto status = impl_->flight_control.terminal_guidance_status();
         const auto received_now = std::chrono::steady_clock::now();
         const bool status_in_effect = status &&
@@ -787,7 +794,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         const bool terminal_ready = status_in_effect && status->ready &&
                                     status->state == plane::flight_control::TerminalGuidanceState::NotStarted;
         if (terminal_ready && impl_->config.terminal_guidance_enter_on_handover) {
-            SPDLOG_INFO("中末制导交班条件满足: handover_ready=true ready=true state=NotStarted");
+            SPDLOG_INFO("中末制导交班条件满足: {}=true ready=true state=NotStarted", handover_signal_name);
             impl_->end_task_gimbal_control_locked();
             impl_->latest_state.reset();
             impl_->flight_control.release_offboard_setpoints();

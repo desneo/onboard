@@ -81,13 +81,16 @@ int main() {
         defaults.log_flush_interval_ms != 1000 || defaults.pod_state_report_hz != 0 ||
         defaults.bt_update_rate_hz != 0 || defaults.bt_tick_period_s() != 0.0 ||
         defaults.midcourse_target_timeout_ms != 0 || defaults.midcourse_target_history_size != 0 ||
-        defaults.terminal_guidance_enter_on_handover ||
+        defaults.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady ||
+        !defaults.terminal_guidance_enter_on_handover ||
         defaults.terminal_guidance_status_validity_ms != 200 ||
         defaults.terminal_guidance_start_timeout_ms != 200 ||
         defaults.terminal_guidance_status_timeout_ms != 1000 ||
         defaults.terminal_guidance_stop_timeout_ms != 200 ||
         defaults.midcourse_algorithm.replan_period_s != 1.0 ||
         defaults.midcourse_algorithm.replan_freeze_s != 2.5 ||
+        defaults.midcourse_algorithm.short_prediction_max_s != 20.0 ||
+        defaults.midcourse_algorithm.platform_direction_count != 0 ||
         defaults.midcourse_algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
         defaults.midcourse_algorithm.recovery_vz_deadband_m_s != 0.1 ||
         defaults.midcourse_algorithm.recovery_altitude_tolerance_m != 0.3 ||
@@ -144,7 +147,7 @@ int main() {
         return 63;
     }
     if (!write_main("[logging]\nflush_interval_ms = 250\n"
-                    "[midcourse]\ninit_timeout_ms = 12345\n"
+                    "[midcourse]\ninit_timeout_ms = 12345\nhandover_signal = following\n"
                     "target_invalid_grace_s = 2.0\n"
                     "[midcourse_algorithm]\nuse_px4_limits = true\nmax_horizontal_speed_m_s = 30.0\n"
                     "max_climb_speed_m_s = 8.0\nmax_descent_speed_m_s = 4.0\ncmd_accel_max_m_s2 = 7.0\n"
@@ -153,12 +156,12 @@ int main() {
                     "handover_terminal_weight = 1.5\nmode_hysteresis = 1.6\nmode_dwell_s = 2.5\n"
                     "anchor_smooth_max_m = 18.0\nanchor_smooth_speed_k = 1.2\n"
                     "handover_ready_hold_s = 0.8\nhandover_ready_exit_scale = 1.25\n"
-                    "replan_period_s = 0.75\nreplan_freeze_s = 3.25\n"
+                    "replan_period_s = 0.75\nreplan_freeze_s = 3.25\nshort_prediction_max_s = 12.5\n"
                     "recovery_vz_deadband_m_s = 0.25\nrecovery_altitude_tolerance_m = 0.45\n"
                     "follow_gain_k = 0.2\nfollow_ref_natural_freq = 1.2\nfollow_ref_damping_ratio = 0.9\n"
                     "follow_ref_max_accel_m_s2 = 6.5\nfollow_ref_max_speed_m_s = 18.0\n"
                     "control_output_mode = Attitude\nyaw_mode = 0\n"
-                    "[terminal_guidance]\nenter_on_handover = true\n"
+                    "[terminal_guidance]\nenter_on_handover = false\n"
                     "status_validity_ms = 321\nstart_timeout_ms = 322\n"
                     "status_timeout_ms = 1234\nstop_timeout_ms = 323\n", custom_options)) {
         return 4;
@@ -168,7 +171,8 @@ int main() {
     const auto& algorithm = config.midcourse_algorithm;
     if (config.log_flush_interval_ms != 250 || config.midcourse_init_timeout_ms != 12345 ||
         config.midcourse_target_history_size != 30 || config.midcourse_target_timeout_ms != 6500 ||
-        !config.terminal_guidance_enter_on_handover ||
+        config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::Following ||
+        config.terminal_guidance_enter_on_handover ||
         config.terminal_guidance_status_validity_ms != 321 ||
         config.terminal_guidance_start_timeout_ms != 322 ||
         config.terminal_guidance_status_timeout_ms != 1234 ||
@@ -190,6 +194,7 @@ int main() {
         algorithm.anchor_smooth_speed_k != 1.2 || algorithm.handover_ready_hold_s != 0.8 ||
         algorithm.handover_ready_exit_scale != 1.25 ||
         algorithm.replan_period_s != 0.75 || algorithm.replan_freeze_s != 3.25 ||
+        algorithm.short_prediction_max_s != 12.5 ||
         algorithm.recovery_vz_deadband_m_s != 0.25 ||
         algorithm.recovery_altitude_tolerance_m != 0.45 ||
         algorithm.follow_gain_k != 0.2 || algorithm.follow_ref_natural_freq != 1.2 ||
@@ -229,11 +234,21 @@ int main() {
     for (const std::string invalid : {"1", "0", "True", "False", "on", "off", "yes", "abc", ""}) {
         if (!write_main("[terminal_guidance]\nenter_on_handover = " + invalid + '\n')) return 58;
         if (plane::core::load_config(path, config, &first) ||
-            !config.terminal_guidance_enter_on_handover || config.terminal_guidance_status_validity_ms != 321 ||
+            config.terminal_guidance_enter_on_handover ||
+            config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::Following ||
+            config.terminal_guidance_status_validity_ms != 321 ||
             config.terminal_guidance_start_timeout_ms != 322 ||
             config.terminal_guidance_status_timeout_ms != 1234 ||
             config.terminal_guidance_stop_timeout_ms != 323) {
             return 59;
+        }
+    }
+    for (const std::string invalid : {"1", "0", "HandoverReady", "Following", "FOLLOWING", "true", "false", "abc", ""}) {
+        if (!write_main("[midcourse]\nhandover_signal = " + invalid + '\n')) return 68;
+        if (plane::core::load_config(path, config, &first) ||
+            config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::Following ||
+            config.terminal_guidance_enter_on_handover) {
+            return 69;
         }
     }
     for (const std::string invalid : {"0", "-1", "abc", "5.0", "5000ms", "2147483648", ""}) {
@@ -278,12 +293,19 @@ int main() {
         }
     }
     if (!write_main("") || !plane::core::load_config(path, config, &first) ||
-        config.terminal_guidance_enter_on_handover) {
+        !config.terminal_guidance_enter_on_handover ||
+        config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady) {
         return 61;
     }
-    if (!write_main("[terminal_guidance]\nenter_on_handover = false\n") ||
-        !plane::core::load_config(path, config, &first) || config.terminal_guidance_enter_on_handover) {
+    if (!write_main("[midcourse]\nhandover_signal = following\n[terminal_guidance]\nenter_on_handover = false\n") ||
+        !plane::core::load_config(path, config, &first) || config.terminal_guidance_enter_on_handover ||
+        config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::Following) {
         return 60;
+    }
+    if (!write_main("[midcourse]\nhandover_signal = handover_ready\n[terminal_guidance]\nenter_on_handover = true\n") ||
+        !plane::core::load_config(path, config, &first) || !config.terminal_guidance_enter_on_handover ||
+        config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady) {
+        return 70;
     }
     RequiredOptions minimum_history_options;
     minimum_history_options.target_history_size = "5";
@@ -456,6 +478,8 @@ int main() {
              "replan_period_s = -1\n",
              "replan_freeze_s = 0\n",
              "replan_freeze_s = -1\n",
+             "short_prediction_max_s = -0.1\n",
+             "short_prediction_max_s = nan\n",
              "follow_ref_natural_freq = 0\n",
              "follow_ref_natural_freq = -0.5\n",
              "follow_ref_damping_ratio = 0\n",
@@ -469,6 +493,7 @@ int main() {
         if (plane::core::load_config(path, config, &first) ||
             config.midcourse_algorithm.replan_period_s != valid_midcourse_config.replan_period_s ||
             config.midcourse_algorithm.replan_freeze_s != valid_midcourse_config.replan_freeze_s ||
+            config.midcourse_algorithm.short_prediction_max_s != valid_midcourse_config.short_prediction_max_s ||
             config.midcourse_algorithm.follow_ref_natural_freq != valid_midcourse_config.follow_ref_natural_freq ||
             config.midcourse_algorithm.follow_ref_damping_ratio != valid_midcourse_config.follow_ref_damping_ratio ||
             config.midcourse_algorithm.follow_ref_max_accel_m_s2 !=
@@ -485,6 +510,12 @@ int main() {
             config.midcourse_algorithm.platform_direction_count != valid_midcourse_config.platform_direction_count) {
             return 53;
         }
+    }
+    plane::core::AppConfig zero_prediction_config;
+    if (!write_main("[midcourse_algorithm]\nshort_prediction_max_s = 0\n") ||
+        !plane::core::load_config(path, zero_prediction_config, &first) ||
+        zero_prediction_config.midcourse_algorithm.short_prediction_max_s != 0.0) {
+        return 70;
     }
     for (const auto* invalid : {"0", "-1", "5.5", "8Hz", "", "9999999999999999999"}) {
         RequiredOptions options;

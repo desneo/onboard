@@ -23,7 +23,7 @@
 退出自动模式并取消当前目标跟踪。点选坐标为左上原点的归一化图像坐标，`targetX` 向右、`targetY`
 向下，两个值都必须是 `[0, 1]` 内的有限数值。
 
-`AntiUav` 任务在中制导有效输出首次出现 `handover_ready=true` 时，通过 Camera Control 使用同一组
+`AntiUav` 任务在中制导有效输出首次满足 `midcourse.handover_signal`（默认 `handover_ready`，可选 `following`）为 `true` 时，通过 Camera Control 使用同一组
 `AutoLockTarget`／`UnlockTarget` 能力；这属于机内任务编排，不新增北向报文字段。
 
 `aisheng_asd2` 和 `zhongke_d80` 进入中制导后还接受任务内部的 `SetAngles`：在尚未交班进入末制导、会话结束或
@@ -76,7 +76,7 @@ little-endian `int16` 二进制补码编码。边界对应关系为：
 中科使用 `0x0E`；单独开启检测、关闭电锁以及中制导任务在未有效跟踪期间下发的任务 `SetAngles` 不退出自动模式。
 艾晟处于电锁状态且已有 `AutoLockTarget` 等待解锁发送时，任务 `SetAngles` 不覆盖该待发自动锁定。
 中制导会话期间收到人工 `SetRate`、单轴归零或 `SetAngles` 后，本次中制导会话锁存人工接管，不再恢复算法角度；
-若发生在首次 `handover_ready=true` 之前，稍后仍可由任务 `AutoLockTarget` 接管。已经进入自动模式后的人工优先操作
+若发生在首次满足 `midcourse.handover_signal` 之前，稍后仍可由任务 `AutoLockTarget` 接管。已经进入自动模式后的人工优先操作
 不会自动恢复自动锁定，必须重新收到人工 `AutoLockTarget` 或由新任务再次声明任务自动锁定期望，才会进入自动模式。
 
 中科控制帧为 16 字节，命令字位于 `frame[2]`，X/Y 位于 `frame[3..6]`，末字节为前 15 字节

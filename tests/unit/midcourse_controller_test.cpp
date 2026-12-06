@@ -458,6 +458,14 @@ int main() {
         config.midcourse_algorithm.follow_ref_max_accel_m_s2 = 5.0;
         config.midcourse_algorithm.follow_ref_max_speed_m_s = 0.0;
 
+        config.midcourse_algorithm.short_prediction_max_s = -1.0;
+        require(controller.begin("", store.gcs_target_revision(), error), "非法预测时域上限场景未启动");
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
+                    error == "中制导配置校验失败: short_prediction_max_s 必须 ≥ 0",
+                "非法预测时域上限应提前触发配置校验失败: " + error);
+        controller.stop();
+        config.midcourse_algorithm.short_prediction_max_s = 20.0;
+
         for (int index = 0; index < 20; ++index) {
             events.publish(plane::communication::events::kGcsTargetReceived, target("target", index));
         }

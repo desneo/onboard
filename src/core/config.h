@@ -14,6 +14,16 @@ namespace plane::core {
 inline constexpr int kMinMidcourseTargetHistorySize = 5;
 inline constexpr int kMaxMidcourseTargetHistorySize = 30;
 
+/// 中制导满足交班与自动锁定判断使用的算法输出信号。
+enum class MidcourseHandoverSignal {
+    HandoverReady,
+    Following,
+};
+
+inline constexpr std::string_view midcourse_handover_signal_name(MidcourseHandoverSignal signal) {
+    return signal == MidcourseHandoverSignal::Following ? "following" : "handover_ready";
+}
+
 /// 部署文件中的两轴导引头能力；调用中制导算法前再转换为 rad／rad/s。
 struct TwoAxisGimbalDegreesConfig {
     double mount_yaw_deg = 0.0;
@@ -77,8 +87,9 @@ struct AppConfig {
     int midcourse_init_timeout_ms = 30000;
     int midcourse_target_history_size = 0;
     int midcourse_target_timeout_ms = 0;
+    MidcourseHandoverSignal midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;
     bool midcourse_use_px4_limits = false;
-    bool terminal_guidance_enter_on_handover = false;
+    bool terminal_guidance_enter_on_handover = true;
     int terminal_guidance_status_validity_ms = 200;
     int terminal_guidance_start_timeout_ms = 200;
     int terminal_guidance_status_timeout_ms = 1000;
@@ -91,6 +102,7 @@ struct AppConfig {
         config.cmd_accel_max_m_s2 = 20.0;
         config.update_dt_s = tick_period_s;
         config.target_invalid_grace_s = 3.0;
+        config.short_prediction_max_s = 20.0;
         config.control_output_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
         config.yaw_mode = 1;
         config.enable_internal_terminal_confirmation = false;

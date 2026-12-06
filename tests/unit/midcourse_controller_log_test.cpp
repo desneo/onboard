@@ -35,6 +35,7 @@ struct AlgorithmCalls {
     bool invalid_gimbal_output = false;
     bool fail_get_telemetry = false;
     bool omit_yaw = false;
+    bool following = false;
     bool handover_ready = false;
     plane::algorithm::TwoAxisGimbalControlMode gimbal_mode =
         plane::algorithm::TwoAxisGimbalControlMode::AngleTrack;
@@ -232,29 +233,43 @@ void require_update_pairs(CaptureSink& sink, const std::vector<std::int64_t>& ti
     }
 }
 
-void require_handover_ready_prompts(CaptureSink& sink) {
+void require_handover_prompts(CaptureSink& sink) {
     const auto entries = sink.entries();
     std::size_t output_count = 0;
     std::size_t prompt_count = 0;
+    std::string active_signal = "handover_ready";
     for (std::size_t index = 0; index < entries.size(); ++index) {
         const auto& entry = entries[index];
+        if (entry.text.find("中制导会话启动:") != std::string::npos) {
+            if (entry.text.find("handover_signal=following") != std::string::npos) {
+                active_signal = "following";
+            } else {
+                require(entry.text.find("handover_signal=handover_ready") != std::string::npos,
+                        "中制导会话启动日志缺少 handover_signal 字段: " + entry.text);
+                active_signal = "handover_ready";
+            }
+        }
+        const std::string expected_field = active_signal + "=true";
+        const std::string expected_prompt = "中制导已具备交接: handover_signal=" + active_signal;
         const bool ready_output = entry.text.find("MidcourseAlgorithm::update 输出:") != std::string::npos &&
                                   entry.text.find("返回值=true") != std::string::npos &&
-                                  entry.text.find("handover_ready=true") != std::string::npos;
+                                  entry.text.find(expected_field) != std::string::npos;
         if (ready_output) {
             ++output_count;
-            require(index + 1 < entries.size() && entries[index + 1].text == "中制导已具备交接",
-                    "handover_ready=true 的 update 输出下一行未记录交接提示");
+            require(index + 1 < entries.size() && entries[index + 1].text == expected_prompt,
+                    expected_field + " 的 update 输出下一行未记录预期交接提示: " + expected_prompt);
         }
-        if (entry.text == "中制导已具备交接") {
+        if (entry.text.rfind("中制导已具备交接", 0) == 0) {
             ++prompt_count;
+            require(entry.text == expected_prompt,
+                    "交接提示未记录当前 handover_signal，实际: " + entry.text + "，期望: " + expected_prompt);
             require(index > 0 && entries[index - 1].text.find("MidcourseAlgorithm::update 输出:") != std::string::npos &&
                         entries[index - 1].text.find("返回值=true") != std::string::npos &&
-                        entries[index - 1].text.find("handover_ready=true") != std::string::npos,
-                    "交接提示未紧跟在 handover_ready=true 的 update 输出之后");
+                        entries[index - 1].text.find(expected_field) != std::string::npos,
+                    "交接提示未紧跟在 " + expected_field + " 的 update 输出之后");
         }
     }
-    require(prompt_count == output_count, "交接提示数量与 handover_ready=true 的 update 输出数量不一致");
+    require(prompt_count == output_count, "交接提示数量与满足条件的 update 输出数量不一致");
 }
 
 }  // namespace
@@ -313,7 +328,7 @@ bool MidcourseAlgorithm::update(const MidcourseVehicleState&, MidCourseOutput& o
         output.cmd.value = command;
     }
     output.eta_seconds = 41.447048715550814;
-    output.following = true;
+    output.following = algorithm_calls.following;
     output.terminal_confirmed = false;
     output.handover_ready = algorithm_calls.handover_ready;
     error.clear();
@@ -375,6 +390,10 @@ int main() {
         spdlog::set_default_logger(logger);
         plane::core::EventBus events;
         plane::core::AppConfig config;
+        require(config.midcourse_handover_signal == plane::core::MidcourseHandoverSignal::HandoverReady &&
+                    config.terminal_guidance_enter_on_handover,
+                "AppConfig 默认值应为 handover_signal=handover_ready 且 enter_on_handover=true");
+        config.terminal_guidance_enter_on_handover = false;
         config.bt_update_rate_hz = 20;
         config.pod_model = "aisheng_asd2";
         config.midcourse_target_history_size = 20;
@@ -394,6 +413,7 @@ int main() {
             0.8 * kTestRadToDeg, 0.7 * kTestRadToDeg, 0.25};
         config.midcourse_algorithm.platform_direction_count = 12;
         config.midcourse_algorithm.handover_terminal_weight = 2.5;
+        config.midcourse_algorithm.short_prediction_max_s = 18.5;
         config.midcourse_algorithm.mode_hysteresis = 1.8;
         config.midcourse_algorithm.mode_dwell_s = 4.0;
         config.midcourse_algorithm.anchor_smooth_max_m = 17.0;
@@ -494,7 +514,7 @@ int main() {
         const auto velocity_output = sink->matching("::update 输出:").front().text;
         require_fields(velocity_output, {"mode=VelocityAcceleration", "VelocityAccelerationCommand{", "vn_m_s=0.01",
                                         "ve_m_s=0.28", "vd_m_s=0.01", "an_m_s2=0.01", "ae_m_s2=0.49", "ad_m_s2=0.00",
-                                        "yaw_rad=1.54", "eta_seconds=41.45", "following=true",
+                                        "yaw_rad=1.54", "eta_seconds=41.45", "following=false",
                                         "terminal_confirmed=false", "handover_ready=false", "返回值=true", "error="});
         require(velocity_output.find("-0.00") == std::string::npos, "两位小数日志不应保留负零");
         require_fields(sink->matching("::update 输入:").front().text,
@@ -517,7 +537,8 @@ int main() {
                         "gimbal.az_max_rad=1.10", "gimbal.el_min_rad=-1.20", "gimbal.el_max_rad=0.40",
                         "gimbal.az_rate_max_rad_s=0.80", "gimbal.el_rate_max_rad_s=0.70",
                         "gimbal.state_timeout_s=0.25", "platform_direction_count=12",
-                        "handover_terminal_weight=2.5", "mode_hysteresis=1.8", "mode_dwell_s=4",
+                        "handover_terminal_weight=2.5", "short_prediction_max_s=18.5",
+                        "mode_hysteresis=1.8", "mode_dwell_s=4",
                         "anchor_smooth_max_m=17", "anchor_smooth_speed_k=1.5",
                         "follow_gain_k=0.25", "follow_ref_natural_freq=1.5",
                         "follow_ref_damping_ratio=0.85", "follow_ref_max_accel_m_s2=6.13",
@@ -594,9 +615,10 @@ int main() {
         require_update_pairs(*sink, {1'000'000, 1'001'000, 1'001'001, 1'001'002, 1'001'003});
         controller.stop();
 
-        // update 返回成功但计算期间跨过超时阈值时，仍须拦截本次控制下发。
+        // update 返回成功但计算期间跨过超时阈值时，仍须拦截本次控制下发（默认 handover_ready 模式）。
         algorithm_calls.init_advance_ms = 0;
         algorithm_calls.update_advance_ms = 11;
+        algorithm_calls.following = false;
         algorithm_calls.handover_ready = true;
         test_now_ms = 1'003'000;
         const int update_before_slow_update = algorithm_calls.update;
@@ -617,9 +639,10 @@ int main() {
                              {1'000'000, 1'001'000, 1'001'001, 1'001'002, 1'001'003, 1'003'011});
         controller.stop();
 
-        // handover_ready 只表示中制导侧允许交班；飞控状态必须有效、ready 且为 NotStarted。
+        // 默认 handover_ready 模式下：handover_ready 只表示中制导侧允许交班；飞控状态必须有效、ready 且为 NotStarted。
         algorithm_calls.update_advance_ms = 0;
         algorithm_calls.omit_yaw = false;
+        algorithm_calls.following = true;
         algorithm_calls.handover_ready = false;
         config.midcourse_target_timeout_ms = 5000;
         config.midcourse_algorithm.control_output_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
@@ -716,10 +739,22 @@ int main() {
         require(!sink->matching("人工吊舱机械指令已接管").empty(), "人工接管未记录中文提示");
 
         require(camera.enable_calls == auto_lock_before_handover_session,
-                "following=true 但 handover_ready=false 时不得请求自动锁定");
+                "handover_ready 模式下 following=true 但 handover_ready=false 时不得请求自动锁定");
+        config.terminal_guidance_enter_on_handover = true;
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            true, 0x0F, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    camera.enable_calls == auto_lock_before_handover_session &&
+                    flight.release_calls == 0 && flight.start_terminal_calls == 0,
+                "handover_ready 模式下 following=true 但 handover_ready=false 时即使飞控就绪也不得交班或请求自动锁定");
+        config.terminal_guidance_enter_on_handover = false;
+
         test_now_ms = 1'006'000;
+        algorithm_calls.following = false;
         algorithm_calls.handover_ready = true;
-        const auto handover_ready_logs_before = sink->matching("中制导已具备交接").size();
+        const auto handover_ready_logs_before =
+            sink->matching("中制导已具备交接: handover_signal=handover_ready").size();
         const auto operations_before_auto_lock = flight.operations.size();
         const int auto_lock_before_handover_ready = camera.enable_calls;
         flight.terminal_status.reset();
@@ -727,8 +762,9 @@ int main() {
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "没有飞控末制导状态时不得交班");
         flight.record_terminal_status = false;
-        require(sink->matching("中制导已具备交接").size() == handover_ready_logs_before + 1,
-                "handover_ready=true 的 update 输出后未单独记录交接提示");
+        require(sink->matching("中制导已具备交接: handover_signal=handover_ready").size() ==
+                    handover_ready_logs_before + 1,
+                "handover_ready=true 的 update 输出后未单独记录带判断条件的交接提示");
         require(camera.enable_calls == auto_lock_before_handover_ready + 1 &&
                     flight.operations.size() == operations_before_auto_lock + 3 &&
                     flight.operations[operations_before_auto_lock] == "auto_lock_on" &&
@@ -781,7 +817,8 @@ int main() {
                 "交班条件退出后再次满足时应重新记录禁止交班提示");
         require(camera.enable_calls == auto_lock_before_handover_ready + 1,
                 "同一中制导会话持续或重新进入 handover_ready 不得重复创建自动锁定请求");
-        require(sink->matching("中制导已具备交接").size() == handover_ready_logs_before + 2,
+        require(sink->matching("中制导已具备交接: handover_signal=handover_ready").size() ==
+                    handover_ready_logs_before + 2,
                 "handover_ready 持续为 true 时应随下一次 update 输出再次记录交接提示");
 
         algorithm_calls.handover_ready = false;
@@ -795,10 +832,15 @@ int main() {
 
         config.terminal_guidance_enter_on_handover = true;
         const auto operations_before_handover = flight.operations.size();
+        const auto handover_complete_logs_before =
+            sink->matching("中末制导交班条件满足: handover_ready=true ready=true state=NotStarted").size();
         flight.record_terminal_status = true;
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Handover,
                 "有效 ready+NotStarted 状态未触发交班: " + error);
         flight.record_terminal_status = false;
+        require(sink->matching("中末制导交班条件满足: handover_ready=true ready=true state=NotStarted").size() ==
+                    handover_complete_logs_before + 1,
+                "handover_ready 模式交班时未输出包含 handover_ready=true 的交班满足日志");
         require(!controller.latest_state().has_value(), "交班后应立即清空 MidcourseState 快照");
         require(flight.release_calls == 1 && flight.start_terminal_calls == 1 &&
                     flight.last_start_link_generation == 1,
@@ -811,7 +853,56 @@ int main() {
                 "交班顺序必须为最后设定值、PX4 状态检查、release、Start");
         controller.stop();
 
+        // following 配置模式：handover_ready=true 且 following=false 不触发，following=true 且 handover_ready=false 触发并交班。
+        config.midcourse_handover_signal = plane::core::MidcourseHandoverSignal::Following;
+        config.terminal_guidance_enter_on_handover = true;
+        algorithm_calls.handover_ready = true;
+        algorithm_calls.following = false;
+        flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
+            true, 0x0F, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
+            std::chrono::steady_clock::now()};
+        test_now_ms = 1'008'000;
+        const int auto_lock_before_following_mode = camera.enable_calls;
+        const int release_before_following_mode = flight.release_calls;
+        const int start_before_following_mode = flight.start_terminal_calls;
+        const auto following_prompts_before = sink->matching("中制导已具备交接: handover_signal=following").size();
+        const auto following_complete_before =
+            sink->matching("中末制导交班条件满足: following=true ready=true state=NotStarted").size();
+        require(controller.begin("log-target", store.gcs_target_revision(), error), "following 模式会话启动失败");
+        publish_session_history();
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    camera.enable_calls == auto_lock_before_following_mode &&
+                    flight.release_calls == release_before_following_mode &&
+                    flight.start_terminal_calls == start_before_following_mode &&
+                    sink->matching("中制导已具备交接: handover_signal=following").size() == following_prompts_before,
+                "following 模式下 handover_ready=true 但 following=false 时不得触发自动锁定、交接提示或交班");
+        algorithm_calls.handover_ready = false;
+        algorithm_calls.following = true;
+        test_now_ms += 50;
+        const auto ops_before_following_handover = flight.operations.size();
+        flight.record_terminal_status = true;
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Handover,
+                "following 模式下 following=true 且飞控就绪时未触发交班: " + error);
+        flight.record_terminal_status = false;
+        require(camera.enable_calls == auto_lock_before_following_mode + 1 &&
+                    flight.release_calls == release_before_following_mode + 1 &&
+                    flight.start_terminal_calls == start_before_following_mode + 1 &&
+                    sink->matching("中制导已具备交接: handover_signal=following").size() ==
+                        following_prompts_before + 1 &&
+                    sink->matching("中末制导交班条件满足: following=true ready=true state=NotStarted").size() ==
+                        following_complete_before + 1 &&
+                    flight.operations.size() == ops_before_following_handover + 5 &&
+                    flight.operations[ops_before_following_handover] == "auto_lock_on" &&
+                    flight.operations[ops_before_following_handover + 1] == "setpoint" &&
+                    flight.operations[ops_before_following_handover + 2] == "terminal_status" &&
+                    flight.operations[ops_before_following_handover + 3] == "release" &&
+                    flight.operations[ops_before_following_handover + 4] == "start",
+                "following 模式交班顺序、交接提示或交班日志不符合预期");
+        controller.stop();
+        config.midcourse_handover_signal = plane::core::MidcourseHandoverSignal::HandoverReady;
+
         // 中制导启动不以前置末制导状态为门槛；状态缺失或未复位时各告警一次并继续下发控制。
+        algorithm_calls.following = false;
         algorithm_calls.handover_ready = false;
         flight.terminal_status.reset();
         const auto startup_warn_before = sink->matching("中制导启动时飞控末制导状态异常").size();
@@ -847,6 +938,7 @@ int main() {
         controller.stop();
 
         // 自动锁定请求先于本拍设定值；即使设定值发送失败，也由任务失败清理路径关闭自动锁定。
+        algorithm_calls.following = false;
         algorithm_calls.handover_ready = true;
         flight.fail_setpoint = true;
         test_now_ms = 1'010'000;
@@ -865,10 +957,11 @@ int main() {
         flight.fail_setpoint = false;
         controller.stop();
 
-        // 中制导全程（含 handover_ready=true 但尚未进入末制导）按导引头有效跟踪状态暂停/恢复云台控制；
+        // 中制导全程（含满足交班信号但尚未进入末制导）按导引头有效跟踪状态暂停/恢复云台控制；
         // 丢目标后立即恢复指向，正式交班进入末制导时才结束任务云台控制。
         config.pod_model = "aisheng_asd2";
         config.terminal_guidance_enter_on_handover = false;
+        algorithm_calls.following = false;
         algorithm_calls.handover_ready = false;
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
@@ -881,9 +974,9 @@ int main() {
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
                     algorithm_calls.update_gimbal == gimbal_before_loop + 1 && camera.task_gimbal_active &&
                     camera.last_angles.has_value(),
-                "handover_ready=false 且未跟踪时应调用 updateGimbal 并下发角度");
+                "未满足交班信号且未跟踪时应调用 updateGimbal 并下发角度");
 
-        // handover_ready=false 期间若导引头已处于有效跟踪状态，暂停算法云台控制；丢目标立即恢复。
+        // 未满足交班信号期间若导引头已处于有效跟踪状态，暂停算法云台控制；丢目标立即恢复。
         camera.tracking = true;
         test_now_ms += 50;
         const auto pause_logs_before = sink->matching("导引头已处于有效跟踪状态，暂停中制导云台角度控制").size();
@@ -916,7 +1009,7 @@ int main() {
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
                     camera.enable_calls == auto_lock_before_reacquire + 1 && camera.task_gimbal_active &&
                     algorithm_calls.update_gimbal == gimbal_before_loop + 3 && camera.last_angles.has_value(),
-                "首次 handover_ready=true 但未进入末制导且未跟踪时，必须请求自动锁定并继续控制云台");
+                "首次满足交班信号但未进入末制导且未跟踪时，必须请求自动锁定并继续控制云台");
 
         // 后续 handover_ready=true、enter_on_handover=false 且飞控 ready=true 但仍未跟踪：继续指向目标。
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
@@ -933,17 +1026,17 @@ int main() {
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
                     algorithm_calls.update_gimbal == gimbal_before_loop + 4 && !camera.last_angles.has_value() &&
                     camera.task_gimbal_active,
-                "handover_ready=true 后导引头进入有效跟踪时应暂停 updateGimbal");
+                "满足交班信号后导引头进入有效跟踪时应暂停 updateGimbal");
         camera.tracking = false;
         test_now_ms += 50;
         const auto gimbal_logs_before_handover_resume =
             sink->matching("MidcourseAlgorithm::updateGimbal 输出:").size();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
                     algorithm_calls.update_gimbal == gimbal_before_loop + 5 && camera.last_angles.has_value(),
-                "handover_ready=true 后导引头丢目标必须立即恢复 updateGimbal 重新指向目标");
+                "满足交班信号后导引头丢目标必须立即恢复 updateGimbal 重新指向目标");
         require(sink->matching("MidcourseAlgorithm::updateGimbal 输出:").size() ==
                     gimbal_logs_before_handover_resume + 1,
-                "handover_ready=true 后丢目标恢复首拍未立即输出 updateGimbal 日志");
+                "满足交班信号后丢目标恢复首拍未立即输出 updateGimbal 日志");
 
         // 开启 enter_on_handover 并满足交班条件：即使当拍未跟踪，交班拍也不再调用 updateGimbal 并结束任务云台控制。
         config.terminal_guidance_enter_on_handover = true;
@@ -968,6 +1061,7 @@ int main() {
 
         // 导引头有效跟踪暂停期间若发生人工机械接管，应立刻锁存接管；后续丢目标也不得恢复算法云台控制。
         config.terminal_guidance_enter_on_handover = false;
+        algorithm_calls.following = false;
         algorithm_calls.handover_ready = false;
         camera.tracking = true;
         test_now_ms = 1'015'000;
@@ -991,6 +1085,7 @@ int main() {
 
         // 捷联式只执行飞行中制导，不进入两轴云台接口。
         config.pod_model = "jielian_a2416a";
+        algorithm_calls.following = false;
         algorithm_calls.handover_ready = false;
         test_now_ms = 1'011'000;
         const int gimbal_before_strapdown = algorithm_calls.update_gimbal;
@@ -1002,7 +1097,7 @@ int main() {
                     camera.begin_calls == gimbal_begin_before_strapdown,
                 "Strapdown 会话不得调用 updateGimbal 或启动任务云台控制");
         controller.stop();
-        require_handover_ready_prompts(*sink);
+        require_handover_prompts(*sink);
     } catch (const std::exception& exception) {
         spdlog::set_default_logger(spdlog::stderr_color_mt("中制导日志测试错误"));
         SPDLOG_ERROR("中制导日志测试失败: {}", exception.what());
