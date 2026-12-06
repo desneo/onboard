@@ -47,7 +47,7 @@
 
 ### 相机／吊舱控制
 
-机载通过 TCP 接入 D75 平台式导引头（艾晟 ASD-2-075-DD0），通过 UDP 接入中科 D80 和捷联 A2416A 吊舱。
+机载通过 TCP 接入 D75 平台式导引头（艾晟 `aisheng-D75`，安装直径 75 mm），通过 UDP 接入中科 D80 和捷联 A2416A 吊舱。
 TCP/UDP socket 均绑定预置中的 `pod_local_ip`，使吊舱流量使用板卡上与组网地址分离的本地源地址。艾晟和中科支持双轴连续转动、
 单轴归零和指定机械角；三款型号均支持点选锁定、自动锁定、取消锁定和目标检测开关。自动锁定会先开启
 目标检测再要求导引头自动选择视频目标，取消锁定会退出自动模式并停止当前跟踪；后续人工点选和机械控制
@@ -69,7 +69,7 @@ TCP/UDP socket 均绑定预置中的 `pod_local_ip`，使吊舱流量使用板�
 - 调度器按控制优先级仲裁单个 Task 或 Command，执行引擎通过 BehaviorTree 执行。
 - 中制导控制器使用 common 公共类型直接调用 `libmidcourse_alg.so` 中的聚合门面 `MidcourseAlgorithm`。
 - 机载按部署预置的 `pod_model` 设置中制导算法内部导引头类型：`jielian_a2416a` 使用
-  `Strapdown`，`aisheng_asd2` 和 `zhongke_d80` 使用 `TwoAxisGimbal`；该类型不接受 INI 配置。
+  `Strapdown`，`aisheng-D75` 和 `zhongke_d80` 使用 `TwoAxisGimbal`；该类型不接受 INI 配置。
   两轴策略使用配置的安装角、机械限位和角速度能力参与交班候选规划；在留在中制导期间，只要未人工接管且导引头未处于有效跟踪状态，
   机载在每个有效 tick 的 `update` 后将实际吊舱角度和角速度由度制转换为弧度制，并调用 `updateGimbal()` 生成角度指令；
   任务编排按 `midcourse.handover_signal`（默认 `handover_ready`，可选 `following`）在有效输出首次满足时请求导引头自动锁定，
@@ -315,11 +315,11 @@ cd build/plane
 ### 机群部署预置
 
 `config/plane.ini` 的 `[deployment].profile` 必填且不能为空；部署时必须以包内相对路径引用随包预置。
-默认使用场景 02 的 D75 平台式导引头（艾晟 ASD-2-075-DD0）仿真预置；只运行一架飞机时，也使用仅包含该飞机的预置。
+默认使用场景 02 的 D75 平台式导引头（艾晟 `aisheng-D75`，安装直径 75 mm）仿真预置；只运行一架飞机时，也使用仅包含该飞机的预置。
 
 ```ini
 [deployment]
-profile = config/profiles/sitl_aisheng_asd2.ini
+profile = config/profiles/sitl_aisheng-D75.ini
 ```
 
 预置使用飞机 ID 作为飞机节名，`board_ip` 和 `fc_url` 必填。UDP 飞控可填写 `udpout://192.168.1.56:14580`，串口可填写 `serial:///dev/ttyS0:57600`。使用 TCP 或 UDP 吊舱时均须填写 `pod_local_ip`，并由 Ubuntu 网络配置在对应网口预先配置该地址。以下为默认预置中的地面站和一号机。
@@ -337,9 +337,9 @@ pod_local_ip = 192.168.1.120
 # 飞控连接地址
 fc_url = udpout://192.168.1.56:14580
 # 吊舱型号
-pod_model = aisheng_asd2
+pod_model = aisheng-D75
 # 吊舱视频流地址
-pod_video_url = rtsp://192.168.1.56:8554/aisheng_seeker
+pod_video_url = rtsp://192.168.1.56:8554/aisheng_d75
 # 吊舱控制和遥测 TCP 远端地址
 pod_control_url = tcp://192.168.1.56:8001
 # 是否转发收到且校验通过的导引头状态原始帧
@@ -369,7 +369,7 @@ pod_status_forward_url = udp://192.168.1.56:9000
 连接和监听端点由预置统一生成。`groundstation.ip` 可省略或留空，填写时须为单播 IPv4，且与所有板卡 IP 不同。
 同一机群的 `board_ip` 应是节点之间可达的地址。地面站使用现有的 `tcp/0.0.0.0:7447` 监听。
 
-随包预置文件按 `sitl_<pod_model>.ini` 命名，可选 `jielian_a2416a`、`two_axis`、`aisheng_asd2` 和 `zhongke_d80`。
+随包预置文件按 `sitl_<pod_model>.ini` 命名，可选 `jielian_a2416a`、`two_axis`、`aisheng-D75` 和 `zhongke_d80`。
 艾晟、捷联和中科 SITL 预置将 uav1～uav4 的有效原始状态帧分别转发到仿真主机
 `9000`～`9003` 端口；`real_test.ini` 和尚未接入 `PodDriver` 的 `sitl_two_axis.ini` 关闭转发。
 这些端口由 PX4 SITL 的型号桥接模块监听，桥接模块校验并解析厂商原始帧后发布相应
@@ -446,7 +446,7 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `midcourse_algorithm.enable_internal_terminal_confirmation` | 固定为 `false`，不使用算法内部末端确认 |
 | `midcourse_algorithm.handover_ready_hold_s` / `handover_ready_exit_scale` | 算法 `handover_ready` 距离进窗去抖时长和退出距离倍率，默认 `1.0 s`、`1.1`；当 `midcourse.handover_signal=handover_ready` 时结果参与交班判断 |
 
-D75 静态能力在 `config/gimbal.ini` 的 `[aisheng_asd2]` 章节配置为 `mount_yaw_deg=0`、`mount_pitch_deg=90`，
+D75 静态能力在 `config/gimbal.ini` 的 `[aisheng-D75]` 章节配置为 `mount_yaw_deg=0`、`mount_pitch_deg=90`，
 方位限位 `[-60, 60] deg`，俯仰限位 `[-80, 30] deg`，两轴最大角速度均为
 `60 deg/s`，`state_timeout_s=0.1`。`TwoAxisGimbal` 使用换算后的弧度参数约束交班候选和角度跟踪，
 并以 `state_timeout_s` 判定实际吊舱反馈是否仍可用于控制；

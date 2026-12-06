@@ -1067,7 +1067,7 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
         raise FleetError(f"{plane.plane_id} 读取运行包配置失败: {exc}") from exc
     configuration = PlaneConfiguration(main, profile, profile_text, settings)
     validate_deployment_identity(plane, configuration)
-    if configuration.get("camera", "pod_model") in {"aisheng_asd2", "zhongke_d80"}:
+    if configuration.get("camera", "pod_model") in {"aisheng-D75", "zhongke_d80"}:
         gimbal_reference = configuration.get("deployment", "gimbal_config_file").strip()
         if not gimbal_reference:
             raise FleetError(f"运行包 {PLANE_CONFIG} 的 deployment.gimbal_config_file 缺失或为空")
@@ -1948,7 +1948,7 @@ def midcourse_handover_evidence(
     if "中制导算法 MidcourseAlgorithm::updateGimbal" in plane_text[indices["handover_complete"]:]:
         return None
 
-    dispatched_marker = "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=true"
+    dispatched_marker = "任务请求吊舱自动锁定状态: pod_model=aisheng-D75 enabled=true"
     # set_task_auto_lock_enabled() 只负责提交异步请求；吊舱线程实际发送命令时，
     # 交班线程可能已经完成 PX4 Start。这里验证请求先于交班，并验证命令最终发送、
     # 收到真实状态确认，不对两个线程的日志先后作额外假设。
@@ -1959,7 +1959,7 @@ def midcourse_handover_evidence(
 
     required = (
         dispatched_marker,
-        "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=true",
+        "任务吊舱自动锁定状态已确认: pod_model=aisheng-D75 enabled=true",
         "末制导已进入打击状态: state=Striking",
     )
     if any(marker not in plane_text for marker in required):
@@ -1983,8 +1983,8 @@ def midcourse_cleanup_evidence(plane_text: str, gcs_text: str) -> dict[str, obje
     """核对外部 Task Stop 后的末制导停止和导引头解锁顺序。"""
     markers = (
         "末制导 Stop 已下发，开始清理自动控制",
-        "任务请求吊舱自动锁定状态: pod_model=aisheng_asd2 enabled=false",
-        "任务吊舱自动锁定状态已确认: pod_model=aisheng_asd2 enabled=false",
+        "任务请求吊舱自动锁定状态: pod_model=aisheng-D75 enabled=false",
+        "任务吊舱自动锁定状态已确认: pod_model=aisheng-D75 enabled=false",
     )
     indices = [plane_text.find(marker) for marker in markers]
     if any(index < 0 for index in indices):
@@ -2243,13 +2243,13 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         pod_model = configuration.get("camera", "pod_model")
         seeker_type = {
             "jielian_a2416a": "Strapdown",
-            "aisheng_asd2": "TwoAxisGimbal",
+            "aisheng-D75": "TwoAxisGimbal",
             "zhongke_d80": "TwoAxisGimbal",
         }.get(pod_model)
         if seeker_type is None:
             raise FleetError(f"中制导验收不支持当前 pod_model: {pod_model or '<空>'}")
-        if sitl_auto_target and pod_model != "aisheng_asd2":
-            raise FleetError("--sitl-auto-target 要求默认 aisheng_asd2 场景预置")
+        if sitl_auto_target and pod_model != "aisheng-D75":
+            raise FleetError("--sitl-auto-target 要求默认 aisheng-D75 场景预置")
         raw_target_history_size = configuration.get("midcourse", "target_history_size", "20")
         try:
             target_history_size = int(raw_target_history_size)

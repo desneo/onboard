@@ -64,7 +64,7 @@ struct AutoLockFeedback {
 
 bool task_auto_lock_confirmed(const std::string& pod_model, bool desired, const AutoLockFeedback& feedback) {
     if (desired) {
-        if (pod_model == "aisheng_asd2") {
+        if (pod_model == "aisheng-D75") {
             return feedback.enabled.value_or(false);
         }
         if (pod_model == "jielian_a2416a" || pod_model == "zhongke_d80") {
@@ -72,7 +72,7 @@ bool task_auto_lock_confirmed(const std::string& pod_model, bool desired, const 
         }
         return false;
     }
-    if (pod_model == "aisheng_asd2") {
+    if (pod_model == "aisheng-D75") {
         return feedback.enabled.has_value() && !*feedback.enabled;
     }
     return (pod_model == "jielian_a2416a" || pod_model == "zhongke_d80") && !feedback.tracking;

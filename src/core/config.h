@@ -119,7 +119,7 @@ inline std::optional<plane::algorithm::MidcourseSeekerType> midcourse_seeker_typ
     if (pod_model == "jielian_a2416a") {
         return MidcourseSeekerType::Strapdown;
     }
-    if (pod_model == "aisheng_asd2" || pod_model == "zhongke_d80") {
+    if (pod_model == "aisheng-D75" || pod_model == "zhongke_d80") {
         return MidcourseSeekerType::TwoAxisGimbal;
     }
     return std::nullopt;

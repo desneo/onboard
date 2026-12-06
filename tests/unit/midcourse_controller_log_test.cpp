@@ -395,7 +395,7 @@ int main() {
                 "AppConfig 默认值应为 handover_signal=handover_ready 且 enter_on_handover=true");
         config.terminal_guidance_enter_on_handover = false;
         config.bt_update_rate_hz = 20;
-        config.pod_model = "aisheng_asd2";
+        config.pod_model = "aisheng-D75";
         config.midcourse_target_history_size = 20;
         config.midcourse_target_timeout_ms = 5000;
         config.midcourse_algorithm.update_dt_s = config.bt_tick_period_s();
@@ -959,7 +959,7 @@ int main() {
 
         // 中制导全程（含满足交班信号但尚未进入末制导）按导引头有效跟踪状态暂停/恢复云台控制；
         // 丢目标后立即恢复指向，正式交班进入末制导时才结束任务云台控制。
-        config.pod_model = "aisheng_asd2";
+        config.pod_model = "aisheng-D75";
         config.terminal_guidance_enter_on_handover = false;
         algorithm_calls.following = false;
         algorithm_calls.handover_ready = false;

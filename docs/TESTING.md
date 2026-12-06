@@ -194,8 +194,8 @@ cd build/plane
 
 ### 3.3 部署预置板端验收
 
-1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_seeker` 一号机，在 `192.168.1.56:14580` 提供飞控 UDP 连接、`192.168.1.56:8001` 提供吊舱 TCP 服务端，并提供 `rtsp://192.168.1.56:8554/aisheng_seeker` 视频流。
-2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_aisheng_asd2.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
+1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_d75` 一号机，在 `192.168.1.56:14580` 提供飞控 UDP 连接、`192.168.1.56:8001` 提供吊舱 TCP 服务端，并提供 `rtsp://192.168.1.56:8554/aisheng_d75` 视频流。
+2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_aisheng-D75.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
 3. 确认机载监听 `192.168.1.100:7447`，主动连接正在 TCP `7447` 监听的地面站 `192.168.1.41`，以及其他飞机。检查地面站收到 `uav1` 的 `AgentInfo` 和持续的 `VehicleState`。可从同一网络显式连接机载并查询。
 
 ```bash
@@ -203,7 +203,7 @@ cd build/plane
 ```
 
 通过标准为启动日志显示匹配 `uav1`、飞控实际连接到 `14580`、吊舱 TCP 使用本地源地址 `192.168.1.120` 连接远端 `8001`，并收到 `fcLinkState=connected` 的有效位置遥测。
-查询结果应包含 `agentId=uav1`、`boardIp=192.168.1.100`、`videoUrl=rtsp://192.168.1.56:8554/aisheng_seeker` 和 `isSim=true`。
+查询结果应包含 `agentId=uav1`、`boardIp=192.168.1.100`、`videoUrl=rtsp://192.168.1.56:8554/aisheng_d75` 和 `isSim=true`。
 
 ### 3.4 开机自启和崩溃恢复验收
 
@@ -390,7 +390,7 @@ TCP 与 UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地�
 完整字节序列、部分写入和重连。输出断开、发送失败和队列溢出时，应丢弃旧帧、限频告警并恢复新帧转发，
 不得改变吊舱控制、遥测连接状态和 `PodState`。
 
-板端默认验收使用 D75 平台式导引头模型 `rocket_aisheng_seeker`；其他型号验收再按 `--aircraft-model` 选择 `rocket_jielian_a2416a` 或 `rocket_zhongke_d80`。按 `interfaces.tsv` 核对飞控 UDP 与吊舱控制（艾晟为 `control_tcp`，其余为 `control_udp`）端口。部署到 `uav1` 前确认同一网口同时存在 `192.168.1.100/24` 和 `192.168.1.120/24`；启动后确认吊舱使用 `.120`，Zenoh 仍监听 `.100:7447`，并收到 `fcLinkState=connected` 的实际位置遥测。
+板端默认验收使用 D75 平台式导引头模型 `rocket_aisheng_d75`；其他型号验收再按 `--aircraft-model` 选择 `rocket_jielian_a2416a` 或 `rocket_zhongke_d80`。按 `interfaces.tsv` 核对飞控 UDP 与吊舱控制（艾晟为 `control_tcp`，其余为 `control_udp`）端口。部署到 `uav1` 前确认同一网口同时存在 `192.168.1.100/24` 和 `192.168.1.120/24`；启动后确认吊舱使用 `.120`，Zenoh 仍监听 `.100:7447`，并收到 `fcLinkState=connected` 的实际位置遥测。
 默认艾晟 SITL 还须在仿真主机同时抓取 TCP `8001` 和 UDP `9000` 的载荷，确认机载从 TCP 字节流提取的每个有效 104 字节帧
 都逐字节送达 `9000`。同时使用 `px4-listener dyt_aisheng_telemetry` 采集 uORB，按
 `device_timestamp` 在 `9000` 抓包中选择候选帧，并将除 PX4 本地 `timestamp` 外的全部协议字段
@@ -423,8 +423,8 @@ TCP 与 UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地�
   --control-settle-ms 700 --listen-seconds 4 --pod-disable-electric-lock
 ```
 
-三款型号分别使用包内 `sitl_aisheng_asd2.ini`、`sitl_jielian_a2416a.ini` 和
-`sitl_zhongke_d80.ini` 全量部署，并将 SITL 模型切换为 `rocket_aisheng_seeker`、
+三款型号分别使用包内 `sitl_aisheng-D75.ini`、`sitl_jielian_a2416a.ini` 和
+`sitl_zhongke_d80.ini` 全量部署，并将 SITL 模型切换为 `rocket_aisheng_d75`、
 `rocket_jielian_a2416a` 和 `rocket_zhongke_d80`。艾晟在仿真主机抓取发往 TCP `8001` 的载荷，
 捷联抓取发往 UDP `8001` 的载荷，中科抓取发往 UDP `8880` 的载荷；过滤源地址 `192.168.1.120`，
 按单条指令时间窗保存 pcap 和十六进制证据。
@@ -553,8 +553,8 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
    `use_px4_limits = true` 时分别使用 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 缓存值，
    缓存未就绪时任务失败，断连时缓存失效，重连后重新获取。
    `seeker_type` 不得从 INI 配置；机载必须将 `jielian_a2416a` 映射为 `Strapdown`，将
-   `aisheng_asd2` 和 `zhongke_d80` 映射为 `TwoAxisGimbal`，未知型号不得启动中制导。
-   `config/gimbal.ini` 的 `[aisheng_asd2]` 章节采用 D75 静态安装角/限位/角速度的 deg／deg/s 数值，
+   `aisheng-D75` 和 `zhongke_d80` 映射为 `TwoAxisGimbal`，未知型号不得启动中制导。
+   `config/gimbal.ini` 的 `[aisheng-D75]` 章节采用 D75 静态安装角/限位/角速度的 deg／deg/s 数值，
    `[zhongke_d80]` 章节采用中科模型的 deg／deg/s 数值；缺项或非法值时配置加载失败。捷联不读取云台章节。
    中制导初始化日志中的对应算法参数须为换算后的 rad／rad/s 数值。
    `enable_internal_terminal_confirmation=false`；

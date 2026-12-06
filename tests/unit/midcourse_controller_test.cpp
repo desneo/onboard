@@ -149,7 +149,7 @@ struct TimeoutFixture {
         : store(events, config), controller(events, config, flight, state, store, camera) {
         test_now_ms = 1'000'000;
         config.bt_update_rate_hz = 20;
-        config.pod_model = "aisheng_asd2";
+        config.pod_model = "aisheng-D75";
         config.gimbal_degrees = default_gimbal_degrees();
         config.midcourse_target_history_size = target_history_size;
         config.midcourse_target_timeout_ms = 5000;
@@ -409,7 +409,7 @@ int main() {
         plane::core::EventBus events;
         plane::core::AppConfig config;
         config.bt_update_rate_hz = 20;
-        config.pod_model = "aisheng_asd2";
+        config.pod_model = "aisheng-D75";
         config.gimbal_degrees = default_gimbal_degrees();
         config.midcourse_init_timeout_ms = 30000;
         config.midcourse_target_history_size = 20;
@@ -437,7 +437,7 @@ int main() {
                     error == "无法根据 pod_model 设置中制导导引头类型: pod_model=unknown",
                 "未知吊舱型号不得启动中制导算法: " + error);
         controller.stop();
-        config.pod_model = "aisheng_asd2";
+        config.pod_model = "aisheng-D75";
 
         config.midcourse_algorithm.r_capture_max_m = config.midcourse_algorithm.r_capture_min_m;
         require(controller.begin("", store.gcs_target_revision(), error), "自动选目标非法配置场景未启动");

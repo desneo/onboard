@@ -508,9 +508,9 @@ class MovingPodDriver : public FramePodDriver {
     double measured_pitch_ = 0.0;
 };
 
-class AishengAsd2Driver final : public MovingPodDriver {
+class AishengD75Driver final : public MovingPodDriver {
    public:
-    AishengAsd2Driver(std::unique_ptr<PodTransport> transport, std::optional<SessionKeepalive> keepalive,
+    AishengD75Driver(std::unique_ptr<PodTransport> transport, std::optional<SessionKeepalive> keepalive,
                       std::unique_ptr<PodFrameForwarder> forwarder)
         : MovingPodDriver(std::move(transport), std::move(keepalive), {60.0, -80.0, 30.0, 60.0},
                           std::move(forwarder)) {}
@@ -1054,8 +1054,8 @@ std::unique_ptr<PodDriver> make_pod_driver(std::string_view model, std::unique_p
         error = "吊舱驱动缺少有效传输";
         return nullptr;
     }
-    if (model == "aisheng_asd2") {
-        return std::make_unique<AishengAsd2Driver>(std::move(transport), std::nullopt, std::move(forwarder));
+    if (model == "aisheng-D75") {
+        return std::make_unique<AishengD75Driver>(std::move(transport), std::nullopt, std::move(forwarder));
     }
     if (model == "jielian_a2416a") {
         return std::make_unique<JielianA2416aDriver>(std::move(transport),

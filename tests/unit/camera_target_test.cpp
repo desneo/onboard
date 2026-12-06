@@ -148,7 +148,7 @@ int main() {
 
     plane::camera::CameraControlModule disabled(config);
     if (!disabled.init() || !disabled.start() || disabled.pod_state()) return 11;
-    config.pod_model = "aisheng_asd2";
+    config.pod_model = "aisheng-D75";
     auto fake = std::make_unique<FakePod>();
     auto* pod = fake.get();
     plane::camera::CameraControlModule camera(config, std::move(fake));
