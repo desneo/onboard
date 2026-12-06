@@ -21,6 +21,15 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     int route_calls = 0;
     int waypoint_calls = 0;
 
+    FakeFlightControl() {
+        status.connected = true;
+        status.armed = true;
+        status.in_air = true;
+        status.on_ground = false;
+        status.flight_mode = "Mission";
+        status.link_generation = 1;
+    }
+
     bool arm(std::string&) override { return false; }
     bool disarm(std::string&) override { return false; }
     bool takeoff(float, std::string&) override { return false; }
@@ -46,7 +55,7 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
         return false;
     }
     void clear_offboard() override {}
-    std::string link_state() const override { return "connected"; }
+    std::string link_state() const override { return status.connected ? "connected" : "disconnected"; }
     plane::flight_control::FlightStatus flight_status() const override { return status; }
 };
 
@@ -175,7 +184,6 @@ void route_logs_received_waypoint_progress(std::ostringstream& output) {
     context.type = plane::model::CommandType::Route;
     context.waypoints.resize(100);
     FakeFlightControl flight;
-    flight.status.connected = true;
     // 航线启动后可以先缓存航点总数，收到回调前的 0/100 只是初始值。
     flight.status.mission_total = 100;
     plane::task::MissionNode node("Mission", BT::NodeConfig{}, &flight, nullptr, &config, &context);
@@ -210,6 +218,238 @@ void route_logs_received_waypoint_progress(std::ostringstream& output) {
             "航线运行和完成日志应省略耗时和 tick 次数");
 }
 
+void preflight_rejects_unready_vehicle() {
+    test_now_ms = 1000;
+    plane::core::AppConfig config;
+    config.bt_update_rate_hz = 20;
+    plane::task::CommandContext context;
+    context.type = plane::model::CommandType::Waypoint;
+    context.waypoints.resize(1);
+
+    // 未连接
+    {
+        FakeFlightControl flight;
+        flight.status.connected = false;
+        BT::NodeConfig node_config;
+        node_config.blackboard = BT::Blackboard::create();
+        plane::task::MissionNode node("Mission", node_config, &flight, nullptr, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::FAILURE && flight.waypoint_calls == 0,
+                "飞控未连接时应前置拦截，不得下发单航点");
+        std::string detail;
+        require(node_config.blackboard->get(plane::task::FlightActionNode::kFailureDetail, detail) &&
+                    detail.find("飞控未连接") != std::string::npos,
+                "未连接失败详情缺失");
+    }
+    // 未解锁
+    {
+        FakeFlightControl flight;
+        flight.status.armed = false;
+        flight.status.flight_mode = "Posctl";
+        BT::NodeConfig node_config;
+        node_config.blackboard = BT::Blackboard::create();
+        plane::task::MissionNode node("Mission", node_config, &flight, nullptr, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::FAILURE && flight.waypoint_calls == 0,
+                "飞机未解锁时应前置拦截");
+        std::string detail;
+        require(node_config.blackboard->get(plane::task::FlightActionNode::kFailureDetail, detail) &&
+                    detail.find("飞机未解锁") != std::string::npos &&
+                    detail.find("flight_mode=Posctl") != std::string::npos,
+                "未解锁失败详情不完整");
+    }
+    // 未起飞/在地面
+    {
+        FakeFlightControl flight;
+        flight.status.in_air = false;
+        flight.status.on_ground = true;
+        flight.status.flight_mode = "Hold";
+        BT::NodeConfig node_config;
+        node_config.blackboard = BT::Blackboard::create();
+        plane::task::MissionNode node("Mission", node_config, &flight, nullptr, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::FAILURE && flight.waypoint_calls == 0,
+                "飞机未起飞时应前置拦截");
+        std::string detail;
+        require(node_config.blackboard->get(plane::task::FlightActionNode::kFailureDetail, detail) &&
+                    detail.find("飞机未起飞") != std::string::npos &&
+                    detail.find("in_air=false") != std::string::npos,
+                "未起飞失败详情不完整");
+    }
+}
+
+void start_timeout_detects_mission_mode_rejection(std::ostringstream& output) {
+    output.str({});
+    test_now_ms = 1000;
+    plane::core::AppConfig config;
+    config.bt_update_rate_hz = 2;
+    config.bt_mission_start_timeout_ms = 3000;
+    plane::task::CommandContext context;
+    context.type = plane::model::CommandType::Waypoint;
+    context.waypoints.resize(1);
+    FakeFlightControl flight;
+    flight.status.flight_mode = "Hold";
+    flight.status.mission_total = 1;
+    flight.status.mission_current = 0;
+    flight.status.mission_progress_received = true;
+    BT::NodeConfig node_config;
+    node_config.blackboard = BT::Blackboard::create();
+    plane::task::MissionNode node("Mission", node_config, &flight, nullptr, &config, &context);
+
+    // 复现 1 号机场景：StartMission 返回成功，但飞控回报 Critical STATUSTEXT 且未切入 Mission 模式。
+    require(node.executeTick() == BT::NodeStatus::RUNNING, "下发后进入启动确认窗口");
+    flight.status.last_alert_status_text_type = "Critical";
+    flight.status.last_alert_status_text = "Switching to Mission is currently not available";
+    flight.status.last_alert_status_text_ms = 1014;
+
+    test_now_ms = 4000;
+    // 在 3000 ms 边界内运行 9 个 tick（含第 10 tick 触发进度日志），不得误报「单航点飞行中」。
+    run_ticks(node, 9);
+    require(output.str().find("单航点飞行中") == std::string::npos,
+            "未进入 Mission 模式前不得误报单航点飞行中");
+    require(output.str().find("等待进入 Mission 模式，flight_mode=Hold") != std::string::npos,
+            "未进入 Mission 模式时进度日志应提示当前 flight_mode");
+
+    test_now_ms = 4001;
+    require(node.executeTick() == BT::NodeStatus::FAILURE, "超过 mission_start_timeout_ms 未进入 Mission 应失败");
+    std::string detail;
+    require(node_config.blackboard->get(plane::task::FlightActionNode::kFailureDetail, detail) &&
+                detail.find("单航点启动异常") != std::string::npos &&
+                detail.find("3000 毫秒") != std::string::npos &&
+                detail.find("flight_mode=Hold") != std::string::npos &&
+                detail.find("type=Critical text=Switching to Mission is currently not available") != std::string::npos,
+            "启动超时失败详情应包含超时阈值、实际 flight_mode 及飞控 STATUSTEXT 原文");
+}
+
+void fast_completion_before_mission_heartbeat_succeeds() {
+    test_now_ms = 1000;
+    plane::core::AppConfig config;
+    config.bt_update_rate_hz = 20;
+    plane::task::CommandContext context;
+    context.type = plane::model::CommandType::Waypoint;
+    context.waypoints.resize(1);
+    FakeFlightControl flight;
+    flight.status.flight_mode = "Hold";
+    flight.status.mission_total = 1;
+    flight.status.mission_current = 0;
+    plane::task::MissionNode node("Mission", BT::NodeConfig{}, &flight, nullptr, &config, &context);
+
+    require(node.executeTick() == BT::NodeStatus::RUNNING, "等待进入 Mission 或完成");
+    test_now_ms += 400;
+    flight.status.mission_progress_received = true;
+    flight.status.mission_current = 1;
+    require(node.executeTick() == BT::NodeStatus::SUCCESS, "在 1 Hz 心跳到达前已完成单航点应直接成功");
+}
+
+void unexpected_mode_exit_and_runtime_anomalies() {
+    plane::core::AppConfig config;
+    config.bt_update_rate_hz = 20;
+    plane::task::CommandContext context;
+    context.type = plane::model::CommandType::Route;
+    context.waypoints.resize(3);
+
+    // 1. 进入 Mission 后切入 ReturnToLaunch 立即失败
+    {
+        test_now_ms = 1000;
+        FakeFlightControl flight;
+        flight.status.flight_mode = "Hold";
+        flight.status.mission_total = 3;
+        BT::NodeConfig node_config;
+        node_config.blackboard = BT::Blackboard::create();
+        plane::task::MissionNode node("Mission", node_config, &flight, nullptr, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "等待进入 Mission");
+        test_now_ms += 500;
+        flight.status.flight_mode = "Mission";
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "进入 Mission 模式后正常运行");
+
+        test_now_ms += 5000;
+        flight.status.flight_mode = "ReturnToLaunch";
+        flight.status.last_alert_status_text_type = "Critical";
+        flight.status.last_alert_status_text = "Failsafe enabled: no datalink";
+        flight.status.last_alert_status_text_ms = test_now_ms;
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "执行中切入 ReturnToLaunch 应立即失败");
+        std::string detail;
+        require(node_config.blackboard->get(plane::task::FlightActionNode::kFailureDetail, detail) &&
+                    detail.find("异常退出 Mission 模式") != std::string::npos &&
+                    detail.find("flight_mode=ReturnToLaunch") != std::string::npos &&
+                    detail.find("Failsafe enabled: no datalink") != std::string::npos,
+                "异常退模式详情不完整");
+    }
+
+    // 2. 进入 Mission 后切入 Hold：500 ms 内完成仍成功，超过 500 ms 未完成失败
+    {
+        test_now_ms = 1000;
+        FakeFlightControl flight;
+        flight.status.mission_total = 3;
+        plane::task::MissionNode node("Mission", BT::NodeConfig{}, &flight, nullptr, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "Mission 正常启动");
+        test_now_ms += 1000;
+        flight.status.flight_mode = "Hold";
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "Hold 500ms 核对宽限内不误报");
+        test_now_ms += 300;
+        flight.status.mission_current = 3;
+        require(node.executeTick() == BT::NodeStatus::SUCCESS, "Hold 宽限期内收到完成进度应成功");
+    }
+    {
+        test_now_ms = 1000;
+        FakeFlightControl flight;
+        flight.status.mission_total = 3;
+        BT::NodeConfig node_config;
+        node_config.blackboard = BT::Blackboard::create();
+        plane::task::MissionNode node("Mission", node_config, &flight, nullptr, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "Mission 正常启动");
+        test_now_ms += 1000;
+        flight.status.flight_mode = "Hold";
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "Hold 首次观测进入宽限");
+        test_now_ms += 500;
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "恰好 500ms 时仍宽限");
+        test_now_ms += 1;
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "超过 500ms 仍停留在 Hold 未完成应失败");
+        std::string detail;
+        require(node_config.blackboard->get(plane::task::FlightActionNode::kFailureDetail, detail) &&
+                    detail.find("flight_mode=Hold") != std::string::npos,
+                "Hold 退出失败详情不完整");
+    }
+
+    // 3. 飞控断连 / 重连、上锁、离地丢失、航点总数异常变化
+    {
+        test_now_ms = 1000;
+        FakeFlightControl flight;
+        flight.status.mission_total = 3;
+        BT::NodeConfig node_config;
+        node_config.blackboard = BT::Blackboard::create();
+        plane::task::MissionNode node("Mission", node_config, &flight, nullptr, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "启动");
+        flight.status.link_generation = 2;
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "飞控重连代次变化应失败");
+    }
+    {
+        test_now_ms = 1000;
+        FakeFlightControl flight;
+        flight.status.mission_total = 3;
+        plane::task::MissionNode node("Mission", BT::NodeConfig{}, &flight, nullptr, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "启动");
+        flight.status.armed = false;
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "执行中上锁应失败");
+    }
+    {
+        test_now_ms = 1000;
+        FakeFlightControl flight;
+        flight.status.mission_total = 3;
+        plane::task::MissionNode node("Mission", BT::NodeConfig{}, &flight, nullptr, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "启动");
+        flight.status.in_air = false;
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "执行中离地状态丢失应失败");
+    }
+    {
+        test_now_ms = 1000;
+        FakeFlightControl flight;
+        flight.status.mission_total = 3;
+        plane::task::MissionNode node("Mission", BT::NodeConfig{}, &flight, nullptr, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "启动");
+        flight.status.mission_progress_received = true;
+        flight.status.mission_total = 0;
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "执行中航点总数异常变为 0 应失败");
+    }
+}
+
 }  // namespace
 
 // 测试目标替换时间源，验证长时间运行而无需真实等待或连接飞控。
@@ -231,12 +471,16 @@ int main() {
         route_can_be_halted(output);
         route_dispatch_failure_is_preserved();
         route_logs_received_waypoint_progress(output);
+        preflight_rejects_unready_vehicle();
+        start_timeout_detects_mission_mode_rejection(output);
+        fast_completion_before_mission_heartbeat_succeeds();
+        unexpected_mode_exit_and_runtime_anomalies();
     } catch (const std::exception& error) {
         spdlog::set_default_logger(previous_logger);
-        SPDLOG_ERROR("航线超时回归测试失败: {}", error.what());
+        SPDLOG_ERROR("航线超时与异常识别回归测试失败: {}", error.what());
         return 1;
     }
     spdlog::set_default_logger(previous_logger);
-    SPDLOG_INFO("航线超时回归测试通过");
+    SPDLOG_INFO("航线超时与异常识别回归测试通过");
     return 0;
 }

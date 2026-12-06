@@ -27,7 +27,10 @@ struct FlightStatus {
     std::chrono::steady_clock::time_point mode_updated{};
     std::string flight_mode;
     std::uint64_t link_generation = 0;
-    bool mission_progress_received = false;  ///< 已收到航点进度回调
+    bool mission_progress_received = false;      ///< 已收到航点进度回调
+    std::string last_alert_status_text_type;     ///< 最近一条 Warning 及以上飞控 STATUSTEXT 原始级别
+    std::string last_alert_status_text;          ///< 最近一条 Warning 及以上飞控 STATUSTEXT 原文
+    std::int64_t last_alert_status_text_ms = 0;  ///< 最近一条告警级 STATUSTEXT 的本机单调接收时间（now_ms）
 };
 
 inline constexpr auto kSelfCheckTelemetryMaxAge = std::chrono::seconds(3);

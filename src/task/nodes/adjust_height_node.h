@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "task/command_context.h"
 #include "task/nodes/flight_action_node.h"
 
@@ -31,6 +33,10 @@ class AdjustHeightNode final : public FlightActionNode {
     bool already_at_target_ = false;
     bool temporary_mission_active_ = false;
     bool mission_mode_seen_ = false;
+    std::int64_t dispatch_start_ms_ = 0;
+    std::int64_t mission_started_ms_ = 0;
+    std::int64_t hold_exit_since_ms_ = 0;
+    std::uint64_t dispatch_link_generation_ = 0;
 };
 
 }  // namespace plane::task

@@ -347,10 +347,12 @@ ctest --test-dir build -R '^mission_node_timeout$' --output-on-failure
 
 使用模拟飞控与测试时间源验证，无需仿真飞控或真实等待：
 
-- Route 在等待首次进度、飞行时间超过普通节点超时和长时间运行时均保持 RUNNING，直到任务进度完成。
+- Route 在正常进入 `Mission` 模式后，等待首次进度、飞行时间超过普通节点超时和长时间运行时均保持 RUNNING，直到任务进度完成。
 - Waypoint 仍遵守普通节点超时。
 - 长航线仍支持中止和重新启动，飞控分发失败仍返回 FAILURE。
-- 航线进度每 `5 × tree_update_rate_hz` 次 tick 打印一次。首条进度回调到达前提示等待，收到后记录当前航点，飞向第 10 个航点时显示 `10/100`。
+- 航点/航线前置拦截未连接、未解锁或未起飞状态；`StartMission` 后超过 `[behavior_tree].mission_start_timeout_ms`（默认 3000 毫秒）仍未进入 `Mission` 模式且任务未完成时立即失败，并在详情中附带实际 `flight_mode` 与本次下发后的飞控告警级 `STATUSTEXT` 原文；未进入 `Mission` 前不误报「单航点/航线飞行中」。
+- 进入 `Mission` 后发生飞控异常退出 `Mission`（如 `ReturnToLaunch`、`Land`、`Offboard` 或持续超过 500 毫秒的未完成 `Hold`）、飞控断连/重连、上锁、离地状态丢失或航点总数异常变化时立即失败。
+- 航线进度每 `5 × tree_update_rate_hz` 次 tick 打印一次。未进入 `Mission` 模式前提示等待进入 `Mission` 模式，进入后首条进度回调到达前提示等待，收到后记录当前航点，飞向第 10 个航点时显示 `10/100`。
   飞向最后一个航点时显示 `100/100`，完成时记录节点结果。
 - 频率为 20 Hz 时第 99 次 tick 无进度日志，第 100 次打印。节点实例独立计数，中止后重新进入从头计数。
 - 板端实际执行航点或航线时，每次 `MissionProgress` 回调均记录 MAVSDK 原始 `current` 和 `total`。
@@ -368,7 +370,7 @@ ctest --test-dir build -R '^route_preflight$' --output-on-failure
 - 高度调整只使用首航点和当前状态的相对高度，不混用海拔高度；
 - 高度调整向飞控下发当前位置、目标相对高度的临时非穿越航点，不使用 Offboard；
 - 临时航点任务完成、达到高度容差并退出 Mission 后才开始正式航线；
-- 高度调整使用 `behavior_tree.node_timeout_ms`，常规中止和超时时切换 Hold，人工接管中止时保留飞手选定的模式；
+- 高度调整使用 `behavior_tree.node_timeout_ms`，常规中止和超时时切换 Hold，人工接管中止时保留飞手选定的模式；若超过 `behavior_tree.mission_start_timeout_ms` 未进入 `Mission`、异常切入 `ReturnToLaunch`/`Land` 等其他模式、飞控断连或上锁，均立即失败且不下发 `Hold`；临时航点结束切回 `Hold` 后若超过 2000 毫秒高度仍未达目标容差则判定失败。
 - 起飞节点使用指定高度或默认安全高度下发起飞指令，观测到 `Takeoff` 后等待 `Hold` 和 `InAir` 才判定完成。
 - 起飞运行日志每 `5 × tree_update_rate_hz` 次 tick 输出 `geoPos.height` 和 `geoPos.altitude`，分别为相对高度和海拔，固定保留 1 位小数。
   高度来自本机状态缓存，高度为零时显示实际数值。飞控未连接或高度数值无效时显示「位置遥测不可用」。
@@ -470,8 +472,8 @@ TCP 与 UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地�
 | Takeoff | 使用指定高度；未指定时使用安全高度；进入 `Takeoff` 后确认在空中（`InAir`）且切换回 `Hold` 模式后完成，默认超时 600 秒 |
 | Land/RTL | 以实际离地状态判定完成 |
 | Hover | PX4 接受 Hold 指令 |
-| Waypoint | 上传单航点并以 Mission Progress 判定完成 |
-| Route | 未起飞时自动解锁并起飞；开始前调整到首航点相对高度；随后按顺序执行多航点并以 Mission Progress 判定完成；飞行超过普通节点超时仍继续等待完成，新指令仍可替换航线 |
+| Waypoint | 上传单航点并校验进入 `Mission` 模式与 Mission Progress；前置状态不满足、启动超时未进 `Mission` 或运行中异常退模式/断连/上锁/着地时立即失败并向地面站上报 `command_finished(Failed)` 与 `command_dispatch_failed` |
+| Route | 未起飞时自动解锁并起飞；开始前调整到首航点相对高度；随后按顺序执行多航点并以 `Mission` 状态和 Mission Progress 判定异常与完成；正常飞行超过普通节点超时仍继续等待完成，新指令仍可替换航线 |
 | StopMotor | 仅接受地面站人工指令，不由任务自主触发 |
 | Attitude Offboard | 先发送合法姿态／推力设定值再启动 Offboard，按 50 ms 重发；起飞完成切换覆盖 Offboard 时能够限频恢复；停止任务时停止 Offboard 并清空缓存 |
 

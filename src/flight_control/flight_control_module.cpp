@@ -106,6 +106,12 @@ const char* terminal_guidance_state_text(TerminalGuidanceState state) {
     return "Unknown";
 }
 
+bool is_alert_status_text_type(mavsdk::Telemetry::StatusTextType type) {
+    using Type = mavsdk::Telemetry::StatusTextType;
+    return type == Type::Warning || type == Type::Error || type == Type::Critical || type == Type::Alert ||
+           type == Type::Emergency;
+}
+
 }  // namespace
 
 FlightControlModule::FlightControlModule(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
@@ -448,14 +454,19 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     publish_diagnostic(link_alert);
 
     telemetry_->subscribe_status_text([this, generation](mavsdk::Telemetry::StatusText value) {
+        const std::string type_name(magic_enum::enum_name(value.type));
         std::optional<plane::model::Alert> diagnostic;
         {
             std::lock_guard<std::mutex> lock(cache_mutex_);
             if (!connected_ || connection_generation_ != generation) return;
-            diagnostic = diagnostics_.status_text(generation, std::string(magic_enum::enum_name(value.type)),
-                                                   value.text);
+            if (is_alert_status_text_type(value.type) && !value.text.empty()) {
+                cache_.last_alert_status_text_type = type_name;
+                cache_.last_alert_status_text = value.text;
+                cache_.last_alert_status_text_ms = now_ms();
+            }
+            diagnostic = diagnostics_.status_text(generation, type_name, value.text);
         }
-        SPDLOG_INFO("飞控 STATUSTEXT：type={} text={}", magic_enum::enum_name(value.type), value.text);
+        SPDLOG_INFO("飞控 STATUSTEXT：type={} text={}", type_name, value.text);
         publish_diagnostic(diagnostic);
     });
     telemetry_->subscribe_position([this, generation](mavsdk::Telemetry::Position value) {
@@ -662,6 +673,9 @@ void FlightControlModule::detach_system() {
         cache_.mission_total = 0;
         cache_.position_updated = {};
         cache_.mission_progress_updated = {};
+        cache_.last_alert_status_text_type.clear();
+        cache_.last_alert_status_text.clear();
+        cache_.last_alert_status_text_ms = 0;
     }
     mission_.reset();
     param_.reset();
@@ -687,6 +701,9 @@ std::optional<plane::model::Alert> FlightControlModule::update_link_state_locked
     cache_.armed_updated = {};
     cache_.ground_updated = {};
     cache_.mode_updated = {};
+    cache_.last_alert_status_text_type.clear();
+    cache_.last_alert_status_text.clear();
+    cache_.last_alert_status_text_ms = 0;
     last_landed_state_stream_request_ = {};
     return diagnostic;
 }
@@ -1483,6 +1500,9 @@ FlightStatus FlightControlModule::flight_status_locked() const {
     status.link_generation = link_generation_;
     status.mission_progress_received =
         status.connected && cache_.mission_progress_updated != ManualTakeover::Clock::time_point{};
+    status.last_alert_status_text_type = cache_.last_alert_status_text_type;
+    status.last_alert_status_text = cache_.last_alert_status_text;
+    status.last_alert_status_text_ms = cache_.last_alert_status_text_ms;
     return status;
 }
 

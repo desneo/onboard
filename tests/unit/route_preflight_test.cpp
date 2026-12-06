@@ -143,7 +143,11 @@ void height_adjust_uses_relative_height(std::ostringstream& output) {
     // 海拔目标刻意低于当前海拔；若误用 altitude，控制方向会与相对高度相反。
     context.waypoints.front().altitude = 90.0F;
     FakeFlightControl flight;
+    flight.status.connected = true;
+    flight.status.armed = true;
     flight.status.in_air = true;
+    flight.status.flight_mode = "Mission";
+    flight.status.link_generation = 1;
     FakeStateStore states;
     states.state.geoPos.latitude = 32.217857;
     states.state.geoPos.longitude = 119.105878;
@@ -171,9 +175,11 @@ void height_adjust_uses_relative_height(std::ostringstream& output) {
     states.state.geoPos.height = 19.2F;
     states.state.geoPos.altitude = 119.2F;
     states.state.flightMode = "Mission";
+    flight.status.flight_mode = "Mission";
     flight.status.mission_current = 1;
     require(node.executeTick() == BT::NodeStatus::RUNNING, "临时航点完成后应等待退出 Mission");
     states.state.flightMode = "Hold";
+    flight.status.flight_mode = "Hold";
     require(node.executeTick() == BT::NodeStatus::SUCCESS, "退出临时 Mission 后高度调整应完成");
 }
 
@@ -185,7 +191,11 @@ void height_adjust_supports_descent_and_halt() {
     context.waypoints.resize(1);
     context.waypoints.front().height = 20.0F;
     FakeFlightControl flight;
+    flight.status.connected = true;
+    flight.status.armed = true;
     flight.status.in_air = true;
+    flight.status.flight_mode = "Mission";
+    flight.status.link_generation = 1;
     FakeStateStore states;
     states.state.geoPos.latitude = 32.217857;
     states.state.geoPos.longitude = 119.105878;
@@ -208,7 +218,11 @@ void height_adjust_timeout_stops_temporary_mission() {
     context.waypoints.resize(1);
     context.waypoints.front().height = 20.0F;
     FakeFlightControl flight;
+    flight.status.connected = true;
+    flight.status.armed = true;
     flight.status.in_air = true;
+    flight.status.flight_mode = "Mission";
+    flight.status.link_generation = 1;
     FakeStateStore states;
     states.state.geoPos.height = 5.0F;
     plane::task::AdjustHeightNode node("AdjustHeight", BT::NodeConfig{}, &flight, &states, &config, &context);
@@ -232,7 +246,11 @@ void height_adjust_reports_in_air_loss(std::ostringstream& output) {
     context.waypoints.resize(1);
     context.waypoints.front().height = 20.0F;
     FakeFlightControl flight;
+    flight.status.connected = true;
+    flight.status.armed = true;
     flight.status.in_air = true;
+    flight.status.flight_mode = "Mission";
+    flight.status.link_generation = 1;
     FakeStateStore states;
     states.state.geoPos.height = 5.0F;
     BT::NodeConfig node_config;
@@ -249,6 +267,93 @@ void height_adjust_reports_in_air_loss(std::ostringstream& output) {
                 messages.find("节点 AdjustHeight 执行失败\n") != std::string::npos &&
                 messages.find("tick_count") == std::string::npos,
             "失败日志应保留业务根因并移除 tick 次数");
+}
+
+void height_adjust_detects_mission_anomalies() {
+    plane::core::AppConfig config;
+    config.bt_update_rate_hz = 20;
+    config.bt_mission_start_timeout_ms = 3000;
+    plane::task::CommandContext context;
+    context.type = plane::model::CommandType::Route;
+    context.waypoints.resize(1);
+    context.waypoints.front().height = 20.0F;
+
+    // 1. 启动超时未进入 Mission，不主动发 Hold，附带飞控 STATUSTEXT
+    {
+        test_now_ms = 1000;
+        FakeFlightControl flight;
+        flight.status.connected = true;
+        flight.status.armed = true;
+        flight.status.in_air = true;
+        flight.status.flight_mode = "Hold";
+        flight.status.link_generation = 1;
+        FakeStateStore states;
+        states.state.geoPos.height = 5.0F;
+        states.state.flightMode = "Hold";
+        BT::NodeConfig node_config;
+        node_config.blackboard = BT::Blackboard::create();
+        plane::task::AdjustHeightNode node("AdjustHeight", node_config, &flight, &states, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "高度调整启动后等待进入 Mission");
+        flight.status.last_alert_status_text_type = "Critical";
+        flight.status.last_alert_status_text = "Switching to Mission is currently not available";
+        flight.status.last_alert_status_text_ms = 1020;
+        test_now_ms = 4000;
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "恰好达到启动超时阈值时仍等待");
+        test_now_ms = 4001;
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "超过启动超时仍未进入 Mission 应失败");
+        require(flight.hold_calls == 0, "未进入 Mission 时失败不得下发 Hold");
+        std::string detail;
+        require(node_config.blackboard->get(plane::task::FlightActionNode::kFailureDetail, detail) &&
+                    detail.find("调整高度启动异常") != std::string::npos &&
+                    detail.find("Switching to Mission is currently not available") != std::string::npos,
+                "高度调整启动异常详情缺失");
+    }
+
+    // 2. 进入 Mission 后异常切入 ReturnToLaunch，不得下发 Hold 覆盖 Failsafe
+    {
+        test_now_ms = 1000;
+        FakeFlightControl flight;
+        flight.status.connected = true;
+        flight.status.armed = true;
+        flight.status.in_air = true;
+        flight.status.flight_mode = "Mission";
+        flight.status.link_generation = 1;
+        FakeStateStore states;
+        states.state.geoPos.height = 5.0F;
+        BT::NodeConfig node_config;
+        node_config.blackboard = BT::Blackboard::create();
+        plane::task::AdjustHeightNode node("AdjustHeight", node_config, &flight, &states, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "高度调整进入 Mission");
+        flight.status.flight_mode = "ReturnToLaunch";
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "高度调整切入 RTL 应立即失败");
+        require(flight.hold_calls == 0, "异常退出到 RTL 时不得下发 Hold 覆盖返航");
+    }
+
+    // 3. 临时航点结束切回 Hold 但高度未达容差，等待稳定窗口后失败
+    {
+        test_now_ms = 1000;
+        FakeFlightControl flight;
+        flight.status.connected = true;
+        flight.status.armed = true;
+        flight.status.in_air = true;
+        flight.status.flight_mode = "Mission";
+        flight.status.link_generation = 1;
+        FakeStateStore states;
+        states.state.geoPos.height = 10.0F;
+        BT::NodeConfig node_config;
+        node_config.blackboard = BT::Blackboard::create();
+        plane::task::AdjustHeightNode node("AdjustHeight", node_config, &flight, &states, &config, &context);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "启动高度调整");
+        flight.status.mission_current = 1;
+        flight.status.flight_mode = "Hold";
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "临时航点刚结束允许高度遥测短暂稳定");
+        test_now_ms += 2001;
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "高度持续未达目标应失败");
+        std::string detail;
+        require(node_config.blackboard->get(plane::task::FlightActionNode::kFailureDetail, detail) &&
+                    detail.find("相对高度未达目标") != std::string::npos,
+                "高度未达目标详情缺失");
+    }
 }
 
 void takeoff_waits_for_hold_after_in_air() {
@@ -379,6 +484,7 @@ int main() {
         height_adjust_supports_descent_and_halt();
         height_adjust_timeout_stops_temporary_mission();
         height_adjust_reports_in_air_loss(output);
+        height_adjust_detects_mission_anomalies();
         takeoff_waits_for_hold_after_in_air();
         takeoff_uses_configured_timeout();
         takeoff_logs_current_altitudes(output);

@@ -466,6 +466,7 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"flight_control.route_speed_m_s", "fc_route_speed_m_s"},
         {"behavior_tree.tree_update_rate_hz", "bt_update_rate_hz"},
         {"behavior_tree.node_timeout_ms", "bt_node_timeout_ms"},
+        {"behavior_tree.mission_start_timeout_ms", "bt_mission_start_timeout_ms"},
         {"behavior_tree.height_adjust_tolerance_m", "bt_height_adjust_tolerance_m"},
         {"safety.alert_voltage_threshold_v", "alert_voltage_threshold_v"},
         {"midcourse.init_timeout_ms", "midcourse_init_timeout_ms"},
@@ -601,6 +602,12 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             out.bt_update_rate_hz = rate_hz;
         } else if (key == "bt_node_timeout_ms") {
             out.bt_node_timeout_ms = std::stoi(value);
+        } else if (key == "bt_mission_start_timeout_ms") {
+            const int timeout_ms = parse_positive_int(value);
+            if (timeout_ms == 0) {
+                throw std::invalid_argument("behavior_tree.mission_start_timeout_ms 必须为正整数");
+            }
+            out.bt_mission_start_timeout_ms = timeout_ms;
         } else if (key == "bt_height_adjust_tolerance_m") {
             out.bt_height_adjust_tolerance_m = std::stod(value);
         } else if (key == "alert_voltage_threshold_v") {
@@ -698,6 +705,7 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
     loaded.gimbal_config_file.clear();
     loaded.gimbal_degrees.reset();
     loaded.bt_update_rate_hz = 0;
+    loaded.bt_mission_start_timeout_ms = 3000;
     loaded.midcourse_target_history_size = 0;
     loaded.midcourse_target_timeout_ms = 0;
     loaded.midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;

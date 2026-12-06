@@ -102,6 +102,9 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
         ManualTakeover::Clock::time_point armed_updated{};
         ManualTakeover::Clock::time_point ground_updated{};
         ManualTakeover::Clock::time_point mode_updated{};
+        std::string last_alert_status_text_type;
+        std::string last_alert_status_text;
+        std::int64_t last_alert_status_text_ms = 0;
     };
 
     struct SelfCheckAction {

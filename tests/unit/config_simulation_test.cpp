@@ -80,7 +80,8 @@ int main() {
         !defaults.fc_link_type.empty() ||
         !defaults.fc_udp_url.empty() || !defaults.fc_serial_device.empty() || defaults.fc_serial_baud != 0 ||
         defaults.log_flush_interval_ms != 1000 || defaults.pod_state_report_hz != 0 ||
-        defaults.bt_update_rate_hz != 0 || defaults.bt_tick_period_s() != 0.0 ||
+        defaults.bt_update_rate_hz != 0 || defaults.bt_mission_start_timeout_ms != 3000 ||
+        defaults.bt_tick_period_s() != 0.0 ||
         defaults.midcourse_target_timeout_ms != 0 || defaults.midcourse_target_history_size != 0 ||
         defaults.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady ||
         !defaults.terminal_guidance_enter_on_handover ||
@@ -556,6 +557,22 @@ int main() {
             algorithm.update_dt_s != 0.025) {
             return 32;
         }
+    }
+    if (!write_main("[behavior_tree]\nmission_start_timeout_ms = 4500\n", tree_options) ||
+        !plane::core::load_config(path, config, &first) || config.bt_mission_start_timeout_ms != 4500) {
+        return 71;
+    }
+    for (const auto* invalid : {"0", "-100", "3.5", "3000ms", "", "9999999999999999999"}) {
+        if (!write_main(std::string("[behavior_tree]\nmission_start_timeout_ms = ") + invalid + '\n', tree_options)) {
+            return 72;
+        }
+        if (plane::core::load_config(path, config, &first) || config.bt_mission_start_timeout_ms != 4500) {
+            return 73;
+        }
+    }
+    if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
+        config.bt_mission_start_timeout_ms != 3000) {
+        return 74;
     }
     for (const auto member : {&RequiredOptions::pod_state_report_hz, &RequiredOptions::tree_update_rate_hz,
                               &RequiredOptions::target_history_size, &RequiredOptions::target_timeout_ms}) {

@@ -78,6 +78,7 @@ struct AppConfig {
 
     int bt_update_rate_hz = 0;
     int bt_node_timeout_ms = 600000;
+    int bt_mission_start_timeout_ms = 3000;  ///< 下发 StartMission 后等待进入 Mission 模式的启动确认超时（毫秒）
     double bt_height_adjust_tolerance_m = 1.0;
 
     double bt_tick_period_s() const { return bt_update_rate_hz > 0 ? 1.0 / bt_update_rate_hz : 0.0; }

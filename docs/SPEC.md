@@ -52,7 +52,7 @@
 各节点分别从本次进入时开始计数，进入节点的 tick 计为第 1 次。
 起飞运行和完成时记录本机状态缓存中的相对高度 `geoPos.height` 和海拔 `geoPos.altitude`。
 飞控未连接或高度数值无效时显示「位置遥测不可用」。已连接且首个位置样本尚未写入时，显示缓存中的高度。
-航点进度以 `10/100` 形式显示当前正在飞向的航点序号和总数，序号从 1 开始。收到飞控进度前提示等待遥测。
+航点进度以 `10/100` 形式显示当前正在飞向的航点序号和总数，序号从 1 开始。尚未观测到飞控进入 `Mission` 模式前提示等待进入 `Mission` 模式及当前 `flight_mode`；进入 `Mission` 模式后收到飞控进度前提示等待遥测。
 飞控每次收到 `MissionProgress` 回调时，记录 MAVSDK 原始字段 `current` 和 `total`。
 飞控动作节点的结果日志记录执行结果，运行和结果日志均省略计时和 tick 次数。发生超时仍记录触发阈值。
 
@@ -145,9 +145,10 @@
 - 中制导支持 NED 速度和加速度前馈以及 Attitude Offboard。设定值必须校验、缓存，并以 50 ms 周期重发。
 - StopMotor 只能由地面站人工触发，任务和其他机载模块不得自主触发。
 - 指令完成必须依据实际状态判断，不能只依据指令下发成功。其中 `Takeoff` 须观测到飞控进入过 `Takeoff` 模式、确认在空中（`InAir`）并切换回 `Hold` 状态后才判定完成，使用普通行为树节点的默认超时 600 秒。
-- Route 航线飞行不设置执行超时，持续等待飞控任务进度完成；新的 Task 或 Command 仍可中止并替换当前航线。
+- Route 航线飞行不设置整体执行超时，持续等待飞控任务进度完成；新的 Task 或 Command 仍可中止并替换当前航线。
+- `Waypoint`、`Route` 的 `Mission` 节点和 `Route` 前置的 `AdjustHeight` 节点均依据飞控实际状态监测异常：下发前须确认飞控已连接、已解锁且处于空中；下发 `StartMission` 后须在 `[behavior_tree].mission_start_timeout_ms`（默认 `3000` 毫秒，正整数）内进入 `Mission` 模式（任务已直接完成时除外）；运行期间若发生飞控断连或连接重建、意外上锁、离地状态丢失、航点总数异常变化，或在任务未完成时异常退出 `Mission` 模式（`Posctl`/`Stabilized`/`Hold` 仍由人工接管机制优先处理，并对 `Hold` 保留 `500` 毫秒兜底），均立即判定节点失败。失败详情包含实际 `flight_mode`、`armed`、`in_air`、航点进度及本次下发后飞控最近一条 `Warning` 及以上 `STATUSTEXT` 原文，并通过既有 `command_finished`（`status=Failed`）与 `command_dispatch_failed` 告警及时反馈地面站。
 - Route 开始前必须通过当前位置的临时非穿越航点调整到首航点的相对起飞点高度；未起飞时先自动解锁并起飞到默认安全高度。
-  高度调整使用普通行为树节点的统一超时配置 `behavior_tree.node_timeout_ms`。
+  高度调整使用普通行为树节点的统一超时配置 `behavior_tree.node_timeout_ms`；因未进入 `Mission` 或已切入非 `Mission` 模式而失败时不额外下发 `Hold`。
 - `SelfCheck` 由地面端向指定飞机单播。飞机须连接 PX4，在有效遥测中处于地面、已上锁且飞行模式为
   `Posctl`、`Altctl`、`Stabilized` 或 `Manual`。自检下发普通解锁，确认实际解锁后立即执行普通上锁。
   每个动作返回后最多等待 3 秒确认实际解锁状态。两次确认均完成时自检通过，起飞由后续指令触发。
