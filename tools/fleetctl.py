@@ -2262,8 +2262,9 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         flight_endpoint = configuration.get("flight_control", "udp_url")
         if configuration.get("flight_control", "link_type") == "serial":
             flight_endpoint = f"serial://{configuration.get('flight_control', 'serial_device')}:{configuration.get('flight_control', 'serial_baud')}"
-        mode = configuration.get("midcourse_algorithm", "control_output_mode", "VelocityAcceleration")
+        mode = configuration.get("midcourse_algorithm", "control_output_mode", "Velocity")
         midcourse_command = {
+            "Velocity": "mode=Velocity value=VelocityAccelerationCommand",
             "VelocityAcceleration": "mode=VelocityAcceleration value=VelocityAccelerationCommand",
             "Attitude": "mode=Attitude value=AttitudeCommand",
         }.get(mode)

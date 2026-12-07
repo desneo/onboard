@@ -1375,7 +1375,7 @@ class FleetCtlTest(unittest.TestCase):
             "AntiUav 任务已创建: taskId=user-task targetTrackId=target\n"
             "中制导会话启动\n中制导初始化完成: trackId=target history_size=30\n"
             "中制导算法 MidcourseAlgorithm::update 输出: 返回值=true "
-            "output={cmd={mode=VelocityAcceleration value=VelocityAccelerationCommand{}}} error=\n"
+            "output={cmd={mode=Velocity value=VelocityAccelerationCommand{}}} error=\n"
             "中制导算法首次增量量测更新\n"
         ) + self.midcourse_update_logs()
         failure = (

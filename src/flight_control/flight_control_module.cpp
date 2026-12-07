@@ -1464,6 +1464,14 @@ bool FlightControlModule::upload_and_start_mission(const std::vector<plane::mode
 }
 
 bool FlightControlModule::set_ned_velocity(const plane::model::NedVelocity& velocity, std::string& error) {
+    const std::array values{velocity.north_m_s, velocity.east_m_s, velocity.down_m_s, velocity.yaw_deg};
+    if (!std::all_of(values.begin(), values.end(), [](double value) {
+            return std::abs(value) <= std::numeric_limits<float>::max();
+        })) {
+        error = "Offboard 速度或航向超出有限浮点范围";
+        report_offboard_error("Offboard 速度", error, true);
+        return false;
+    }
     return set_velocity_setpoint({static_cast<float>(velocity.north_m_s), static_cast<float>(velocity.east_m_s),
                                   static_cast<float>(velocity.down_m_s), static_cast<float>(velocity.yaw_deg)},
                                  std::nullopt, error);

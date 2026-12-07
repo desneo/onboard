@@ -76,7 +76,7 @@ TCP/UDP socket 均绑定预置中的 `pod_local_ip`，使吊舱流量使用板�
   并与飞控末制导准备状态共同完成交班，正式进入末制导时停止任务云台角度控制。
 - 中制导规划限值默认来自 `[midcourse_algorithm]`；设置 `use_px4_limits = true` 后，会话使用飞控在连接阶段读取的四项 PX4 缓存值。
 - 配套 `gcs_sim` 监听 UDP 7790，将雷达 confirmed 航迹与 Zenoh 友机状态匹配，过滤友机后发布靶机。
-- 中制导默认下发 NED 速度、加速度前馈和航向，也支持 Attitude Offboard 的姿态与推力设定值。
+- 中制导默认使用 `Velocity` 档，且 `Velocity` 与 `VelocityAcceleration` 均下发纯 NED 速度与航向（不含加速度前馈），也支持 Attitude Offboard 的姿态与推力设定值。
 - 通过标准 MAVLink `TUNNEL` 接收飞控末制导 `ready/ready_msg/state`，并幂等下发 `Start/Stop`；应用负载只包含必要字段。
 - `TerminalGuidance` 将 `Striking` 保持为任务执行中，将 `Failed` 映射为失败；末制导不提供成功终态，
   任务由 Task Stop、新控制内容、人工接管、异常或进程退出结束；
@@ -428,7 +428,7 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `midcourse_algorithm.cmd_accel_max_m_s2` | 指令加速度限值，默认 20 m/s² |
 | `midcourse_algorithm.update_dt_s` | 中制导算法更新周期，默认 0.05 秒，须与行为树 tick 周期一致 |
 | `midcourse_algorithm.target_invalid_grace_s` | 目标预测宽限期，默认 3 秒 |
-| `midcourse_algorithm.control_output_mode` | 默认 `VelocityAcceleration`，可选 `Attitude` |
+| `midcourse_algorithm.control_output_mode` | 默认 `Velocity`，可选 `VelocityAcceleration`（二者均下发纯 NED 速度与航向）或 `Attitude` |
 | `midcourse_algorithm.hover_brake_accel_m_s2` | 速度档触发悬停时的减速度，默认 5 m/s² |
 | `midcourse_algorithm.yaw_mode` / `yaw_rate_max_deg_s` | 默认 `1` 按速度方向调整期望航向，变化率上限 45 deg/s；`0` 保持当前航向 |
 | `deployment.gimbal_config_file` | 两轴导引头参数文件；按 `pod_model` 选择同名章节，角度使用 deg，角速度使用 deg/s，状态超时使用 s |

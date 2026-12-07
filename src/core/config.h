@@ -105,7 +105,7 @@ struct AppConfig {
         config.update_dt_s = tick_period_s;
         config.target_invalid_grace_s = 3.0;
         config.short_prediction_max_s = 20.0;
-        config.control_output_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
+        config.control_output_mode = plane::algorithm::MidcourseControlMode::Velocity;
         config.yaw_mode = 1;
         config.enable_internal_terminal_confirmation = false;
         config.seeker_type = plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;

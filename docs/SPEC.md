@@ -145,7 +145,7 @@
 
 - 未指定起飞高度时使用当前默认安全高度。
 - NED 速度是机载内部控制能力，不允许地面站直接下发。
-- 中制导支持 NED 速度和加速度前馈以及 Attitude Offboard。设定值必须校验、缓存，并以 50 ms 周期重发。
+- 中制导支持 NED 纯速度以及 Attitude Offboard。设定值必须校验、缓存，并以 50 ms 周期重发。
 - StopMotor 只能由地面站人工触发，任务和其他机载模块不得自主触发。
 - 指令完成必须依据实际状态判断，不能只依据指令下发成功。其中 `Takeoff` 须观测到飞控进入过 `Takeoff` 模式、确认在空中（`InAir`）并切换回 `Hold` 状态后才判定完成，使用普通行为树节点的默认超时 600 秒。
 - Route 航线飞行不设置整体执行超时，持续等待飞控任务进度完成；新的 Task 或 Command 仍可中止并替换当前航线。
@@ -237,7 +237,7 @@
   使新估计在下一 tick 生效；
   `getTelemetry()` 失败时仅限频记录 `[warn]`，不中断中制导控制；
   中制导阶段按 `camera.pod_state_report_hz` 周期向 `sendToStation` 上报 `MidcourseState`（飞机 ID 取信封 `senderId`，保留算法原字段名，`phase` 与 `trajectory_kind` 使用枚举名字符串，`trajectory_points` 仅含前 `trajectory_point_count` 个有效采样点）；交班、失败、中止、人工接管或关闭退出中制导后立即清空快照并停止上报；
-- 默认的 `VelocityAcceleration` 档下发 NED 速度、加速度前馈及航向，算法未提供期望航向时保持当前航向。
+- 默认的 `Velocity` 档以及 `VelocityAcceleration` 档均下发纯 NED 速度与航向（不含加速度前馈），算法未提供期望航向时保持当前航向。
   `Attitude` 档下发由四元数和推力换算得到的姿态及推力设定值；
 - 使用 PX4 限值时缓存未就绪，或配置校验、`init/update/updateTarget` 调用、飞行控制输出校验或飞控下发错误时，
   整个 `AntiUav` 任务失败，停止 Offboard 并重置中制导会话。机载日志记录失败原因并向地面站上报任务失败状态；

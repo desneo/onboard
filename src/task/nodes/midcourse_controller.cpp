@@ -381,7 +381,7 @@ struct MidcourseController::Impl {
             plane::core::normalize_log_zero(algorithm_config.max_descent_speed_m_s, 2),
             algorithm_config.vehicle_mass_kg, algorithm_config.max_thrust_n,
             plane::core::normalize_log_zero(algorithm_config.cmd_accel_max_m_s2, 2), algorithm_config.update_dt_s,
-            algorithm_config.target_invalid_grace_s, static_cast<int>(algorithm_config.control_output_mode),
+            algorithm_config.target_invalid_grace_s, magic_enum::enum_name(algorithm_config.control_output_mode),
             plane::core::normalize_log_zero(algorithm_config.hover_brake_accel_m_s2, 2), algorithm_config.yaw_mode,
             plane::core::normalize_log_zero(algorithm_config.yaw_rate_max_deg_s, 2),
             algorithm_config.enable_internal_terminal_confirmation, magic_enum::enum_name(algorithm_config.seeker_type),
@@ -765,8 +765,15 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     const auto* velocity = std::get_if<plane::algorithm::VelocityAccelerationCommand>(&output.cmd.value);
     const auto* attitude = std::get_if<plane::algorithm::AttitudeCommand>(&output.cmd.value);
     bool sent;
-    if (output.cmd.mode == plane::algorithm::MidcourseControlMode::VelocityAcceleration && velocity) {
-        sent = impl_->flight_control.set_ned_velocity_acceleration(*velocity, own.yaw_deg, error);
+    if ((output.cmd.mode == plane::algorithm::MidcourseControlMode::VelocityAcceleration ||
+         output.cmd.mode == plane::algorithm::MidcourseControlMode::Velocity) &&
+        velocity) {
+        plane::model::NedVelocity command;
+        command.north_m_s = velocity->vn_m_s;
+        command.east_m_s = velocity->ve_m_s;
+        command.down_m_s = velocity->vd_m_s;
+        command.yaw_deg = velocity->yaw_rad ? *velocity->yaw_rad * kRadToDeg : static_cast<double>(own.yaw_deg);
+        sent = impl_->flight_control.set_ned_velocity(command, error);
     } else if (output.cmd.mode == plane::algorithm::MidcourseControlMode::Attitude && attitude) {
         sent = impl_->flight_control.set_attitude(*attitude, error);
     } else {

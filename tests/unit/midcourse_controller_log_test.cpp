@@ -102,9 +102,9 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool stop_motor(std::string&) override { return true; }
     bool goto_waypoint(const plane::model::GeoPoint&, std::string&) override { return true; }
     bool execute_route(const std::vector<plane::model::GeoPoint>&, std::string&) override { return true; }
-    bool set_ned_velocity(const plane::model::NedVelocity&, std::string&) override { return true; }
-    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
-                                       std::string& error) override {
+    std::optional<plane::model::NedVelocity> last_velocity;
+    bool set_ned_velocity(const plane::model::NedVelocity& velocity, std::string& error) override {
+        last_velocity = velocity;
         ++velocity_calls;
         operations.emplace_back("setpoint");
         if (fail_setpoint) {
@@ -112,6 +112,10 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
             return false;
         }
         return true;
+    }
+    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
+                                       std::string&) override {
+        throw std::runtime_error("中制导速度控制不应下发加速度前馈");
     }
     bool set_attitude(const plane::flight_control::AttitudeSetpoint&, std::string& error) override {
         ++attitude_calls;
@@ -315,10 +319,14 @@ bool MidcourseAlgorithm::update(const MidcourseVehicleState&, MidCourseOutput& o
         return false;
     }
     output.cmd.mode = impl_->mode;
-    if (impl_->mode == MidcourseControlMode::VelocityAcceleration) {
+    if (impl_->mode == MidcourseControlMode::VelocityAcceleration ||
+        impl_->mode == MidcourseControlMode::Velocity) {
         VelocityAccelerationCommand command{0.009278524384440798, 0.27982782173076415,
-                                            0.013101633880611299, 0.006265106536505695,
-                                            0.4904096053615025, -0.0014927602889805757, std::nullopt};
+                                            0.013101633880611299,
+                                            impl_->mode == MidcourseControlMode::Velocity ? 0.0 : 0.006265106536505695,
+                                            impl_->mode == MidcourseControlMode::Velocity ? 0.0 : 0.4904096053615025,
+                                            impl_->mode == MidcourseControlMode::Velocity ? 0.0 : -0.0014927602889805757,
+                                            std::nullopt};
         if (!algorithm_calls.omit_yaw) command.yaw_rad = 1.5376504939768798;
         output.cmd.value = command;
     } else {
@@ -512,10 +520,13 @@ int main() {
                     sink->matching("::updateTarget 输出:").size() == 2,
                 "updateTarget 日志不应跟随 update 降频");
         const auto velocity_output = sink->matching("::update 输出:").front().text;
-        require_fields(velocity_output, {"mode=VelocityAcceleration", "VelocityAccelerationCommand{", "vn_m_s=0.01",
-                                        "ve_m_s=0.28", "vd_m_s=0.01", "an_m_s2=0.01", "ae_m_s2=0.49", "ad_m_s2=0.00",
+        require_fields(velocity_output, {"mode=Velocity", "VelocityAccelerationCommand{", "vn_m_s=0.01",
+                                        "ve_m_s=0.28", "vd_m_s=0.01", "an_m_s2=0.00", "ae_m_s2=0.00", "ad_m_s2=0.00",
                                         "yaw_rad=1.54", "eta_seconds=41.45", "following=false",
                                         "terminal_confirmed=false", "handover_ready=false", "返回值=true", "error="});
+        require(flight.last_velocity &&
+                    std::abs(flight.last_velocity->yaw_deg - 1.5376504939768798 * 180.0 / kTestPi) < 1e-6,
+                "Velocity 模式未按期望航向换算后下发纯速度");
         require(velocity_output.find("-0.00") == std::string::npos, "两位小数日志不应保留负零");
         require_fields(sink->matching("::update 输入:").front().text,
                        {"geoPos={latitude=-30.123457 longitude=120.000000 height=20.0 altitude=300.0}", "startPos={latitude=",
@@ -591,7 +602,10 @@ int main() {
         require(controller.begin("log-target", store.gcs_target_revision(), error), "缺省航向日志会话启动失败");
         publish_session_history();
         tick(1003);
-        require_fields(sink->matching("::update 输出:").back().text, {"yaw_rad=nullopt", "返回值=true"});
+        require_fields(sink->matching("::update 输出:").back().text,
+                       {"mode=VelocityAcceleration", "an_m_s2=0.01", "ae_m_s2=0.49", "yaw_rad=nullopt", "返回值=true"});
+        require(flight.last_velocity && std::abs(flight.last_velocity->yaw_deg - 42.0) < 1e-6,
+                "VelocityAcceleration 模式缺省航向未回退本机当前航向并下发纯速度");
         require_update_pairs(*sink, {1'000'000, 1'001'000, 1'001'001, 1'001'002, 1'001'003});
         controller.stop();
 

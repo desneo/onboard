@@ -39,7 +39,7 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     int velocity_calls = 0;
     int clear_calls = 0;
     plane::flight_control::AttitudeSetpoint last_attitude;
-    std::optional<plane::algorithm::VelocityAccelerationCommand> last_velocity;
+    std::optional<plane::model::NedVelocity> last_velocity;
 
     bool arm(std::string&) override { return true; }
     bool disarm(std::string&) override { return true; }
@@ -50,17 +50,17 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool stop_motor(std::string&) override { return true; }
     bool goto_waypoint(const plane::model::GeoPoint&, std::string&) override { return true; }
     bool execute_route(const std::vector<plane::model::GeoPoint>&, std::string&) override { return true; }
-    bool set_ned_velocity(const plane::model::NedVelocity&, std::string&) override {
-        throw std::runtime_error("中制导下发速度时遗漏加速度前馈");
-    }
-    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand& value,
-                                       double current_yaw_deg, std::string&) override {
-        require(std::isfinite(value.an_m_s2) && std::isfinite(value.ae_m_s2) && std::isfinite(value.ad_m_s2),
-                "中制导下发的加速度必须是有限数");
-        require(current_yaw_deg == 42.0, "未传入当前航向用于缺省航向");
+    bool set_ned_velocity(const plane::model::NedVelocity& value, std::string&) override {
+        require(std::isfinite(value.north_m_s) && std::isfinite(value.east_m_s) && std::isfinite(value.down_m_s) &&
+                    std::isfinite(value.yaw_deg),
+                "中制导下发的速度和航向必须是有限数");
         last_velocity = value;
         ++velocity_calls;
         return true;
+    }
+    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
+                                       std::string&) override {
+        throw std::runtime_error("中制导速度控制不应下发加速度前馈");
     }
     bool set_attitude(const plane::flight_control::AttitudeSetpoint& value, std::string&) override {
         last_attitude = value;
@@ -480,18 +480,15 @@ int main() {
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "使用本次会话 20 帧初始化失败: " + error);
         require(flight.cached_flight_params_gets == 0 && flight.velocity_calls == 1,
-                "INI 限值模式不应读取 PX4 缓存，且应下发首个速度及加速度指令");
+                "INI 限值模式不应读取 PX4 缓存，且应下发首个纯速度指令");
         require(camera.begin_calls == 1 && camera.gimbal_set_calls == 1 && camera.last_angles &&
                     std::isfinite(camera.last_angles->yaw_deg) && std::isfinite(camera.last_angles->pitch_deg),
                 "真实中制导 SO 未逐 tick 生成有限的两轴吊舱角度");
-        constexpr double kPi = 3.14159265358979323846;
-        const double actual_yaw_rad = 42.0 * kPi / 180.0;
-        const double max_first_step_rad = config.midcourse_algorithm.yaw_rate_max_deg_s * kPi / 180.0 *
-                                          config.midcourse_algorithm.update_dt_s;
-        require(flight.last_velocity && flight.last_velocity->yaw_rad &&
-                    std::isfinite(*flight.last_velocity->yaw_rad) &&
-                    std::abs(std::remainder(*flight.last_velocity->yaw_rad - actual_yaw_rad, 2.0 * kPi)) <=
-                        max_first_step_rad + 1e-9,
+        const double max_first_step_deg =
+            config.midcourse_algorithm.yaw_rate_max_deg_s * config.midcourse_algorithm.update_dt_s;
+        require(flight.last_velocity && std::isfinite(flight.last_velocity->yaw_deg) &&
+                    std::abs(std::remainder(flight.last_velocity->yaw_deg - 42.0, 360.0)) <=
+                        max_first_step_deg + 1e-6,
                 "中制导航向首拍未从实际 yaw_rad 按配置速率限幅");
 
         events.publish(plane::communication::events::kGcsTargetReceived, target("target", 40));

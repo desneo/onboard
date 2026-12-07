@@ -567,8 +567,7 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
    转为 az/el/rates 的 rad／rad/s，输出 `az_rad/el_rad` 直接转为右偏航、上俯仰为正的 `yaw_deg/pitch_deg`，
    不交换轴、不反号。`AngleTrack` 只保留最新角度且任务 `SetAngles` 不退出自动锁定，`Hold` 不发送机械指令；
    调用或输出错误只产生限频告警，飞行中制导仍继续。机载不得调用 `notifyHandoverConfirmed()`。
-6. 使用 `VelocityAcceleration` 时，SITL 实际进入 Offboard。检查发往 SITL 的 `SET_POSITION_TARGET_LOCAL_NED`，
-   三轴速度和加速度均有效，跟踪时至少一帧具有非零加速度，位置字段无效，航向使用弧度。使用 `Attitude` 时，
+6. 使用 `Velocity` 或 `VelocityAcceleration` 时，SITL 实际进入 Offboard，且均按纯 NED 速度与航向（不含加速度前馈）下发。检查发往 SITL 的 `SET_POSITION_TARGET_LOCAL_NED` 和启动日志 `Offboard 速度启动`，三轴速度有效、位置与加速度字段无效、航向使用弧度。使用 `Attitude` 时，
    校验 body→NED 四元数及推力，横向推力接近零，使用换算后的姿态和推力设定值。
 7. `[midcourse].target_timeout_ms` 必填正整数。缺失、零、负数及非法输入加载失败并保留原配置。
    WaitTarget 要求本次任务首帧在 5 秒内到达且最新接收时间未超时，之后由 Midcourse 按最后接收时间检查。

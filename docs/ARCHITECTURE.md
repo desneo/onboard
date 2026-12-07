@@ -407,7 +407,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 | 地理计算 | 统一封装 GeographicLib |
 | GCS 目标历史 | 按 `midcourse.target_history_size` 为每个目标全局保留最近 N 条；Midcourse 初始化仅使用本次会话进入后重新收到的 N 条 |
 | 中制导集成 | 引用 `common_include/algorithm/midcourse_alg.h`，直连带 SONAME 的 `libmidcourse_alg.so`，不使用 Pluma |
-| 中制导输出 | 读取 `MidCourseOutput`，按指令类型使用 NED 速度和加速度前馈或 Attitude Offboard；飞控层转换单位及 MAVSDK 设定值格式，先发设定值再启动 Offboard |
+| 中制导输出 | 读取 `MidCourseOutput`，`Velocity` 与 `VelocityAcceleration` 均下发纯 NED 速度与航向（无加速度前馈），`Attitude` 下发姿态与推力 Offboard；飞控层转换单位及 MAVSDK 设定值格式，先发设定值再启动 Offboard |
 | 导引头规划边界 | 机载按 `pod_model` 将捷联映射为 `Strapdown`、艾晟和中科映射为 `TwoAxisGimbal`；平台式在中制导期间按导引头有效跟踪状态暂停或恢复 `updateGimbal()`（未跟踪或丢目标时持续以任务 `SetAngles` 保持目标在视野中，不退出自动锁定）；首次满足 `midcourse.handover_signal`（默认 `handover_ready`，可选 `following`）时声明任务自动锁定；完整交班条件须同时满足配置信号与当前连接内有效的飞控准备状态，正式进入末制导时停止任务云台控制 |
 | 末制导交互 | 标准 MAVLink `TUNNEL` 承载最小状态和命令；飞控算法通过专用 uORB 解耦，SITL 模拟模块使用相同契约 |
 | 雷达友机过滤 | 友机状态来自 Zenoh；只过滤门限内实际匹配航迹，友机未出现在雷达帧中不阻塞靶机 |

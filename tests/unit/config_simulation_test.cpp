@@ -101,7 +101,8 @@ int main() {
         defaults.midcourse_algorithm.follow_ref_natural_freq != 0.5 ||
         defaults.midcourse_algorithm.follow_ref_damping_ratio != 1.0 ||
         defaults.midcourse_algorithm.follow_ref_max_accel_m_s2 != 10.0 ||
-        defaults.midcourse_algorithm.follow_ref_max_speed_m_s != 0.0) {
+        defaults.midcourse_algorithm.follow_ref_max_speed_m_s != 0.0 ||
+        defaults.midcourse_algorithm.control_output_mode != plane::algorithm::MidcourseControlMode::Velocity) {
         return 28;
     }
 
@@ -206,6 +207,25 @@ int main() {
         algorithm.control_output_mode != plane::algorithm::MidcourseControlMode::Attitude ||
         algorithm.yaw_mode != 0) {
         return 6;
+    }
+
+    plane::core::AppConfig mode_config;
+    if (!write_main("[midcourse_algorithm]\ncontrol_output_mode = Velocity\n") ||
+        !plane::core::load_config(path, mode_config, &first) ||
+        mode_config.midcourse_algorithm.control_output_mode != plane::algorithm::MidcourseControlMode::Velocity) {
+        return 71;
+    }
+    if (!write_main("[midcourse_algorithm]\ncontrol_output_mode = VelocityAcceleration\n") ||
+        !plane::core::load_config(path, mode_config, &first) ||
+        mode_config.midcourse_algorithm.control_output_mode !=
+            plane::algorithm::MidcourseControlMode::VelocityAcceleration) {
+        return 72;
+    }
+    if (!write_main("[midcourse_algorithm]\ncontrol_output_mode = InvalidMode\n") ||
+        plane::core::load_config(path, mode_config, &first) ||
+        mode_config.midcourse_algorithm.control_output_mode !=
+            plane::algorithm::MidcourseControlMode::VelocityAcceleration) {
+        return 73;
     }
 
     const auto valid_aisheng_config = *config.gimbal_degrees;

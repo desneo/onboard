@@ -418,9 +418,16 @@ bool load_midcourse_algorithm_option(const std::string& key, const std::string& 
                 return true;
             }
         } else if (key == "control_output_mode") {
-            if (value == "VelocityAcceleration" || value == "Attitude") {
-                out.midcourse_algorithm.control_output_mode = value == "Attitude"
-                    ? MidcourseControlMode::Attitude : MidcourseControlMode::VelocityAcceleration;
+            if (value == "VelocityAcceleration") {
+                out.midcourse_algorithm.control_output_mode = MidcourseControlMode::VelocityAcceleration;
+                return true;
+            }
+            if (value == "Velocity") {
+                out.midcourse_algorithm.control_output_mode = MidcourseControlMode::Velocity;
+                return true;
+            }
+            if (value == "Attitude") {
+                out.midcourse_algorithm.control_output_mode = MidcourseControlMode::Attitude;
                 return true;
             }
         } else if (key == "yaw_mode") {
