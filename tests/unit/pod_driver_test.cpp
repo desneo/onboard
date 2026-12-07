@@ -1433,6 +1433,45 @@ void test_rx_notify_immediate_wakeup() {
     ::close(master);
 }
 
+void test_lazy_fields_decoding() {
+    auto verify_model = [](std::string_view model, const PodFrame& sample_frame) {
+        std::string error;
+        auto fast_transport_owned = std::make_unique<MemoryTransport>();
+        auto* fast_transport = fast_transport_owned.get();
+        auto fast_driver = make_pod_driver(model, std::move(fast_transport_owned), error);
+        require(fast_driver && fast_driver->start(error), "启动快速解码测试驱动失败");
+
+        auto full_transport_owned = std::make_unique<MemoryTransport>();
+        auto* full_transport = full_transport_owned.get();
+        auto full_driver = make_pod_driver(model, std::move(full_transport_owned), error);
+        require(full_driver && full_driver->start(error), "启动完整解码测试驱动失败");
+
+        const auto now = Clock::now();
+        fast_transport->incoming.push_back(sample_frame);
+        full_transport->incoming.push_back(sample_frame);
+
+        const auto fast_sample = fast_driver->tick(now, /*include_fields=*/false);
+        const auto full_sample = full_driver->tick(now, /*include_fields=*/true);
+        require(fast_sample.has_value() && full_sample.has_value(), "延迟字段解码测试未返回有效遥测");
+        require(fast_sample->fields.empty(), "include_fields=false 时不应预先构造 fields 字典");
+        require(fast_sample->fields_decoder != nullptr && fast_sample->raw_frame == sample_frame,
+                "include_fields=false 时应携带原始帧和字段解码器");
+        require(fast_sample->tracking_valid == full_sample->tracking_valid &&
+                    fast_sample->auto_lock_enabled == full_sample->auto_lock_enabled &&
+                    fast_sample->gimbal.has_value() == full_sample->gimbal.has_value(),
+                "快速解码标量状态与完整解码不一致");
+
+        std::map<std::string, plane::model::PodStateField> lazy_fields;
+        fast_sample->fields_decoder(fast_sample->raw_frame, lazy_fields);
+        require(!full_sample->fields.empty() && lazy_fields == full_sample->fields,
+                "按需调用 fields_decoder 生成的字典与完整解码结果不一致");
+    };
+
+    verify_model("aisheng-D75", aisheng_telemetry(true));
+    verify_model("jielian_a2416a", aisheng_telemetry(true));
+    verify_model("zhongke_d80", zhongke_telemetry());
+}
+
 }  // namespace
 
 int main() {
@@ -1448,5 +1487,6 @@ int main() {
     test_tcp();
     test_serial();
     test_rx_notify_immediate_wakeup();
+    test_lazy_fields_decoding();
     return 0;
 }

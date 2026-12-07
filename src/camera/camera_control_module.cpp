@@ -196,6 +196,8 @@ void CameraControlModule::stop() {
     std::unique_lock<std::shared_mutex> state_lock(state_mutex_);
     gimbal_state_.reset();
     tracking_valid_ = false;
+    latest_raw_frame_.clear();
+    fields_decoder_ = nullptr;
     if (state_) {
         state_->connected = false;
         state_->fields.clear();
@@ -319,10 +321,26 @@ void CameraControlModule::set_task_auto_lock_enabled(bool enabled) {
 }
 
 std::optional<model::PodState> CameraControlModule::pod_state() const {
-    std::shared_lock<std::shared_mutex> lock(state_mutex_);
-    auto result = state_;
-    if (result && !control_error_.empty()) {
-        result->fields["控制提示"] = control_error_;
+    std::optional<model::PodState> result;
+    PodFrame raw_frame;
+    PodFieldsDecoder decoder = nullptr;
+    std::string control_error;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mutex_);
+        result = state_;
+        if (result && fields_decoder_ != nullptr && !latest_raw_frame_.empty()) {
+            decoder = fields_decoder_;
+            raw_frame = latest_raw_frame_;
+        }
+        control_error = control_error_;
+    }
+    if (result) {
+        if (decoder != nullptr) {
+            decoder(raw_frame, result->fields);
+        }
+        if (!control_error.empty()) {
+            result->fields["控制提示"] = std::move(control_error);
+        }
     }
     return result;
 }
@@ -402,6 +420,8 @@ void CameraControlModule::worker_loop() {
                 std::unique_lock<std::shared_mutex> state_lock(state_mutex_);
                 state_->connected = false;
                 state_->fields.clear();
+                latest_raw_frame_.clear();
+                fields_decoder_ = nullptr;
                 gimbal_state_.reset();
                 tracking_valid_ = false;
             }
@@ -480,7 +500,7 @@ void CameraControlModule::worker_loop() {
             last_rate_sent = now;
         }
         if (opened) {
-            if (auto telemetry = driver_->tick(now)) {
+            if (auto telemetry = driver_->tick(now, /*include_fields=*/false)) {
                 if (!last_telemetry) {
                     SPDLOG_INFO("收到有效吊舱遥测: pod_model={}", config_.pod_model);
                 }
@@ -504,7 +524,15 @@ void CameraControlModule::worker_loop() {
                     } else {
                         gimbal_state_.reset();
                     }
-                    state_->fields = std::move(telemetry->fields);
+                    if (telemetry->fields_decoder != nullptr && !telemetry->raw_frame.empty()) {
+                        fields_decoder_ = telemetry->fields_decoder;
+                        latest_raw_frame_.assign(telemetry->raw_frame.begin(), telemetry->raw_frame.end());
+                        state_->fields.clear();
+                    } else {
+                        fields_decoder_ = nullptr;
+                        latest_raw_frame_.clear();
+                        state_->fields = std::move(telemetry->fields);
+                    }
                 }
                 if (tracking_valid) {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -610,7 +638,7 @@ void CameraControlModule::worker_loop() {
         const auto flush_deadline = Clock::now() + 200ms;
         while (driver_->has_pending_commands() && Clock::now() < flush_deadline) {
             std::this_thread::sleep_for(10ms);
-            driver_->tick(Clock::now());
+            driver_->tick(Clock::now(), /*include_fields=*/false);
         }
         driver_->stop();
     }

@@ -78,6 +78,14 @@ void write_u32(PodFrame& frame, std::size_t offset, std::uint32_t value) {
     write_u16(frame, offset + 2, static_cast<std::uint16_t>(value >> 16));
 }
 
+void populate_gimbal_fields(double yaw, double pitch, double yaw_rate, double pitch_rate,
+                            std::map<std::string, plane::model::PodStateField>& fields) {
+    fields.emplace("俯仰角（°）", pitch);
+    fields.emplace("偏航角（°）", yaw);
+    fields.emplace("俯仰角速度（°/s）", pitch_rate);
+    fields.emplace("偏航角速度（°/s）", yaw_rate);
+}
+
 namespace aisheng_frame {
 
 constexpr std::uint8_t kElectricLockOn = 0xE9;
@@ -118,7 +126,19 @@ bool valid(const PodFrame& frame) {
            frame[2] == kTelemetryPrefix[2] && frame.back() == checksum(frame, 3);
 }
 
-PodTelemetry decode_shared(const PodFrame& frame, bool auto_lock_from_mode) {
+PodTelemetry decode_shared_fast(const PodFrame& frame, bool auto_lock_from_mode) {
+    const bool tracking = (frame[4] & 0x01) != 0;
+    const unsigned mode = (frame[76] >> 2) & 0x03;
+    const bool autonomous_enabled = frame[27] == 1;
+    const bool auto_lock_enabled = auto_lock_from_mode ? (mode == 3) : autonomous_enabled;
+    PodTelemetry result;
+    result.auto_lock_enabled = auto_lock_enabled;
+    result.tracking_valid = tracking;
+    return result;
+}
+
+void populate_shared_fields(const PodFrame& frame, bool auto_lock_from_mode,
+                            std::map<std::string, plane::model::PodStateField>& fields) {
     const bool tracking = (frame[4] & 0x01) != 0;
     const int zoom = frame[76] & 0x03;
     const unsigned mode = (frame[76] >> 2) & 0x03;
@@ -132,10 +152,6 @@ PodTelemetry decode_shared(const PodFrame& frame, bool auto_lock_from_mode) {
         case 3: self_check = "自检中"; break;
         default: break;
     }
-    PodTelemetry result;
-    result.auto_lock_enabled = auto_lock_enabled;
-    result.tracking_valid = tracking;
-    auto& fields = result.fields;
     fields.emplace("自检状态", std::string(self_check));
     fields.emplace("跟踪有效", tracking);
     fields.emplace("工作状态字", std::int64_t{frame[4]});
@@ -163,7 +179,6 @@ PodTelemetry decode_shared(const PodFrame& frame, bool auto_lock_from_mode) {
         fields.emplace("波门高度（px）", std::int64_t{read_u16(frame, 79)});
         fields.emplace("跟踪置信度", frame[21] / 10.0);
     }
-    return result;
 }
 
 }  // namespace aisheng_frame
@@ -278,6 +293,10 @@ class FramePodDriver : public PodDriver {
     }
 
     std::optional<PodTelemetry> tick(Clock::time_point now) override {
+        return tick(now, /*include_fields=*/true);
+    }
+
+    std::optional<PodTelemetry> tick(Clock::time_point now, bool include_fields) override {
         transport_->poll(now);
         if (transport_->consume_stream_reset()) {
             on_stream_reset();
@@ -295,23 +314,34 @@ class FramePodDriver : public PodDriver {
         }
 
         std::optional<PodTelemetry> latest;
-        PodFrame chunk;
-        std::vector<PodFrame> frames;
+        PodFrame latest_raw_frame;
         int decoded_count = 0;
-        for (int reads = 0; reads < kMaxFramesPerTick && decoded_count < kMaxFramesPerTick && transport_->receive(chunk);
+        for (int reads = 0;
+             reads < kMaxFramesPerTick && decoded_count < kMaxFramesPerTick && transport_->receive(rx_chunk_);
              ++reads) {
-            frames.clear();
-            extract_frames(chunk, frames);
-            for (const auto& frame : frames) {
-                if (auto sample = decode(frame)) {
+            rx_frames_.clear();
+            extract_frames(rx_chunk_, rx_frames_);
+            const PodFrame* batch_latest_frame = nullptr;
+            for (const auto& frame : rx_frames_) {
+                if (auto sample = decode_fast(frame)) {
                     if (forwarder_) {
                         forwarder_->submit(frame);
                     }
                     last_sample_ = now;
                     latest = std::move(sample);
+                    batch_latest_frame = &frame;
                     ++decoded_count;
                 }
             }
+            if (batch_latest_frame != nullptr) {
+                latest_raw_frame.assign(batch_latest_frame->begin(), batch_latest_frame->end());
+            }
+        }
+        if (latest && !latest_raw_frame.empty()) {
+            if (include_fields && latest->fields_decoder != nullptr) {
+                latest->fields_decoder(latest_raw_frame, latest->fields);
+            }
+            latest->raw_frame = std::move(latest_raw_frame);
         }
         after_receive(now);
         return latest;
@@ -380,7 +410,7 @@ class FramePodDriver : public PodDriver {
     }
 
    private:
-    virtual std::optional<PodTelemetry> decode(const PodFrame& frame) = 0;
+    virtual std::optional<PodTelemetry> decode_fast(const PodFrame& frame) = 0;
     virtual bool lock_target(long, long, Clock::time_point, std::string& error) {
         error = "该型号不支持点选锁定";
         return false;
@@ -411,6 +441,8 @@ class FramePodDriver : public PodDriver {
     std::unique_ptr<PodFrameForwarder> forwarder_;
     Clock::time_point next_keepalive_ = Clock::time_point::min();
     std::optional<Clock::time_point> last_sample_;
+    PodFrame rx_chunk_;
+    std::vector<PodFrame> rx_frames_;
 };
 
 struct MotionLimits {
@@ -480,10 +512,6 @@ class MovingPodDriver : public FramePodDriver {
         measured_yaw_ = yaw;
         measured_pitch_ = pitch;
         telemetry.gimbal = PodGimbalTelemetry{yaw, pitch, yaw_rate, pitch_rate};
-        telemetry.fields.emplace("俯仰角（°）", pitch);
-        telemetry.fields.emplace("偏航角（°）", yaw);
-        telemetry.fields.emplace("俯仰角速度（°/s）", pitch_rate);
-        telemetry.fields.emplace("偏航角速度（°/s）", yaw_rate);
     }
 
    private:
@@ -535,14 +563,13 @@ class AishengD75Driver final : public MovingPodDriver {
 
     void on_stream_reset() override { stream_parser_.clear(); }
 
-    std::optional<PodTelemetry> decode(const PodFrame& frame) override {
+    static void decode_fields(const PodFrame& frame, std::map<std::string, plane::model::PodStateField>& fields) {
         if (!aisheng_frame::valid(frame)) {
-            return std::nullopt;
+            return;
         }
-        auto telemetry = aisheng_frame::decode_shared(frame, /*auto_lock_from_mode=*/true);
-        set_measurement(telemetry, read_i16(frame, 7) / 100.0, read_i16(frame, 5) / 100.0,
-                        read_i16(frame, 15) / 100.0, read_i16(frame, 13) / 100.0);
-        auto& fields = telemetry.fields;
+        aisheng_frame::populate_shared_fields(frame, /*auto_lock_from_mode=*/true, fields);
+        populate_gimbal_fields(read_i16(frame, 7) / 100.0, read_i16(frame, 5) / 100.0,
+                               read_i16(frame, 15) / 100.0, read_i16(frame, 13) / 100.0, fields);
         const unsigned lens = (frame[4] >> 3) & 0x03;
         const char* lens_name = "未知";
         switch (lens) {
@@ -552,43 +579,39 @@ class AishengD75Driver final : public MovingPodDriver {
         }
         fields.emplace("活动镜头", std::string(lens_name));
         const unsigned servo = (frame[26] >> 5) & 0x07;
-        servo_state_ = ServoState::Unknown;
         const char* servo_state = "未知";
         switch (servo) {
-            case 0:
-                servo_state_ = ServoState::Locked;
-                servo_state = "归中电锁";
-                break;
-            case 1:
-                servo_state_ = ServoState::Locked;
-                servo_state = "电锁";
-                break;
-            case 2:
-                servo_state_ = ServoState::Locked;
-                servo_state = "收藏电锁";
-                break;
-            case 3:
-                servo_state_ = ServoState::Ready;
-                servo_state = "地理跟踪";
-                break;
-            case 4:
-                servo_state_ = ServoState::Ready;
-                servo_state = "自稳";
-                break;
-            case 5:
-                servo_state_ = ServoState::Ready;
-                servo_state = "随动";
-                break;
-            case 6:
-                servo_state_ = ServoState::Ready;
-                servo_state = "跟踪";
-                break;
+            case 0: servo_state = "归中电锁"; break;
+            case 1: servo_state = "电锁"; break;
+            case 2: servo_state = "收藏电锁"; break;
+            case 3: servo_state = "地理跟踪"; break;
+            case 4: servo_state = "自稳"; break;
+            case 5: servo_state = "随动"; break;
+            case 6: servo_state = "跟踪"; break;
             default: break;
         }
         fields.emplace("伺服状态", std::string(servo_state));
+    }
+
+    std::optional<PodTelemetry> decode_fast(const PodFrame& frame) override {
+        if (!aisheng_frame::valid(frame)) {
+            return std::nullopt;
+        }
+        auto telemetry = aisheng_frame::decode_shared_fast(frame, /*auto_lock_from_mode=*/true);
+        set_measurement(telemetry, read_i16(frame, 7) / 100.0, read_i16(frame, 5) / 100.0,
+                        read_i16(frame, 15) / 100.0, read_i16(frame, 13) / 100.0);
+        const unsigned servo = (frame[26] >> 5) & 0x07;
+        if (servo <= 2) {
+            servo_state_ = ServoState::Locked;
+        } else if (servo <= 6) {
+            servo_state_ = ServoState::Ready;
+        } else {
+            servo_state_ = ServoState::Unknown;
+        }
         if (telemetry.tracking_valid) {
             pending_task_angles_.reset();
         }
+        telemetry.fields_decoder = &AishengD75Driver::decode_fields;
         return telemetry;
     }
 
@@ -853,11 +876,20 @@ class JielianA2416aDriver final : public FramePodDriver {
 
     void on_stream_reset() override { stream_parser_.clear(); }
 
-    std::optional<PodTelemetry> decode(const PodFrame& frame) override {
+    static void decode_fields(const PodFrame& frame, std::map<std::string, plane::model::PodStateField>& fields) {
+        if (!aisheng_frame::valid(frame)) {
+            return;
+        }
+        aisheng_frame::populate_shared_fields(frame, /*auto_lock_from_mode=*/false, fields);
+    }
+
+    std::optional<PodTelemetry> decode_fast(const PodFrame& frame) override {
         if (!aisheng_frame::valid(frame)) {
             return std::nullopt;
         }
-        return aisheng_frame::decode_shared(frame, /*auto_lock_from_mode=*/false);
+        auto telemetry = aisheng_frame::decode_shared_fast(frame, /*auto_lock_from_mode=*/false);
+        telemetry.fields_decoder = &JielianA2416aDriver::decode_fields;
+        return telemetry;
     }
 
     bool lock_target(long x, long y, Clock::time_point now, std::string& error) override {
@@ -942,16 +974,13 @@ class ZhongkeD80Driver final : public MovingPodDriver {
 
     void on_stream_reset() override { stream_parser_.clear(); }
 
-    std::optional<PodTelemetry> decode(const PodFrame& frame) override {
+    static void decode_fields(const PodFrame& frame, std::map<std::string, plane::model::PodStateField>& fields) {
         if (!zhongke_frame::valid(frame)) {
-            return std::nullopt;
+            return;
         }
-        PodTelemetry telemetry;
-        set_measurement(telemetry, read_i16(frame, 14) / 100.0, read_i16(frame, 12) / 100.0,
-                        read_i16(frame, 24) / 100.0, read_i16(frame, 22) / 100.0);
-        auto& fields = telemetry.fields;
+        populate_gimbal_fields(read_i16(frame, 14) / 100.0, read_i16(frame, 12) / 100.0,
+                               read_i16(frame, 24) / 100.0, read_i16(frame, 22) / 100.0, fields);
         const bool tracking = (frame[2] & 0x04) != 0;
-        telemetry.tracking_valid = tracking;
         fields.emplace("跟踪有效", tracking);
         fields.emplace("目标自动提示", (frame[2] & 0x08) != 0);
         fields.emplace("电锁模式", (frame[3] & 0x02) != 0);
@@ -967,6 +996,17 @@ class ZhongkeD80Driver final : public MovingPodDriver {
             fields.emplace("俯仰失调角（°）", read_i16(frame, 8) / 20.0);
             fields.emplace("偏航失调角（°）", read_i16(frame, 6) / 20.0);
         }
+    }
+
+    std::optional<PodTelemetry> decode_fast(const PodFrame& frame) override {
+        if (!zhongke_frame::valid(frame)) {
+            return std::nullopt;
+        }
+        PodTelemetry telemetry;
+        set_measurement(telemetry, read_i16(frame, 14) / 100.0, read_i16(frame, 12) / 100.0,
+                        read_i16(frame, 24) / 100.0, read_i16(frame, 22) / 100.0);
+        telemetry.tracking_valid = (frame[2] & 0x04) != 0;
+        telemetry.fields_decoder = &ZhongkeD80Driver::decode_fields;
         return telemetry;
     }
 

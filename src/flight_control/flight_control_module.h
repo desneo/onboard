@@ -124,6 +124,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void detach_system();
     void request_landed_state_stream_if_needed();
     void request_motion_telemetry_rates_if_needed();
+    void suppress_raw_unused_streams_if_needed();
     void refresh_flight_control_params_cache_if_needed();
     void invalidate_flight_control_params_cache(const std::string& reason);
     plane::model::VehicleState build_own_state_locked() const;
@@ -176,9 +177,11 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     ManualTakeover::Clock::time_point last_landed_state_stream_request_{};
     ManualTakeover::Clock::time_point last_motion_rate_request_{};
     bool position_rate_configured_ = false;
-    bool velocity_rate_configured_ = false;
     bool attitude_rate_configured_ = false;
     bool motion_rates_logged_ = false;
+    bool telemetry_unused_rates_requested_ = false;
+    std::size_t pending_telemetry_rate_requests_ = 0;
+    bool raw_unused_streams_suppressed_ = false;
     std::optional<SelfCheckAction> self_check_action_;
     std::atomic<bool> connected_{false};
     std::atomic<std::uint64_t> connection_generation_{0};

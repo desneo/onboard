@@ -12,12 +12,11 @@
 #include <thread>
 
 #include "camera/camera_control_api.h"
+#include "camera/pod_driver.h"
 #include "core/config.h"
 #include "core/module.h"
 
 namespace plane::camera {
-
-class PodDriver;
 
 class CameraControlModule final : public plane::core::IModule, public CameraControlApi {
    public:
@@ -58,6 +57,8 @@ class CameraControlModule final : public plane::core::IModule, public CameraCont
     bool rx_ready_ = false;
     mutable std::shared_mutex state_mutex_;
     std::optional<model::PodState> state_;
+    PodFrame latest_raw_frame_;
+    PodFieldsDecoder fields_decoder_ = nullptr;
     std::optional<PodGimbalState> gimbal_state_;
     bool tracking_valid_ = false;
     std::string control_error_;

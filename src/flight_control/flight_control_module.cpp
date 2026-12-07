@@ -36,6 +36,9 @@ constexpr int kFlightControlParamsRetryIntervalMs = 5000;
 constexpr double kLandedStateRateHz = 2.0;
 // 场景 02 的机载 MAVLink 链路会按带宽压低遥测速率。
 constexpr double kSimLandedStateRateHz = 10.0;
+constexpr double kFixedwingMetricsRateHz = 2.0;
+constexpr double kDisableStreamRateHz = -1.0;
+constexpr float kDisableMessageIntervalUs = -1.0F;
 constexpr auto kLandedStateStreamRetryInterval = std::chrono::seconds(5);
 constexpr auto kMotionRateRetryInterval = std::chrono::seconds(5);
 constexpr double kPi = 3.14159265358979323846;
@@ -345,6 +348,7 @@ void FlightControlModule::monitor_loop() {
         }
         request_landed_state_stream_if_needed();
         request_motion_telemetry_rates_if_needed();
+        suppress_raw_unused_streams_if_needed();
         refresh_flight_control_params_cache_if_needed();
     }
 }
@@ -768,14 +772,21 @@ std::optional<plane::model::Alert> FlightControlModule::update_link_state_locked
     last_landed_state_stream_request_ = {};
     last_motion_rate_request_ = {};
     position_rate_configured_ = false;
-    velocity_rate_configured_ = false;
     attitude_rate_configured_ = false;
     motion_rates_logged_ = false;
+    telemetry_unused_rates_requested_ = false;
+    pending_telemetry_rate_requests_ = 0;
+    raw_unused_streams_suppressed_ = false;
     return diagnostic;
 }
 
 void FlightControlModule::request_landed_state_stream_if_needed() {
+    if (!telemetry_) {
+        return;
+    }
     const auto now = ManualTakeover::Clock::now();
+    std::uint64_t generation = 0;
+    std::uint64_t link_gen = 0;
     {
         std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         if (!connected_ || self_check_action_) {
@@ -787,13 +798,27 @@ void FlightControlModule::request_landed_state_stream_if_needed() {
             return;
         }
         last_landed_state_stream_request_ = now;
+        generation = connection_generation_.load();
+        link_gen = link_generation_;
+        ++pending_telemetry_rate_requests_;
     }
     const double rate_hz = config_.is_sim ? kSimLandedStateRateHz : kLandedStateRateHz;
-    telemetry_->set_rate_landed_state_async(rate_hz, [](mavsdk::Telemetry::Result result) {
-        if (result != mavsdk::Telemetry::Result::Success) {
-            SPDLOG_WARN("请求飞控着地遥测失败（{}）", result_text(result));
-        }
-    });
+    telemetry_->set_rate_landed_state_async(
+        rate_hz, [this, generation, link_gen](mavsdk::Telemetry::Result result) {
+            if (!running_) {
+                return;
+            }
+            {
+                std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+                if (connection_generation_ == generation && link_generation_ == link_gen &&
+                    pending_telemetry_rate_requests_ > 0) {
+                    --pending_telemetry_rate_requests_;
+                }
+            }
+            if (result != mavsdk::Telemetry::Result::Success) {
+                SPDLOG_WARN("请求飞控着地遥测失败（{}）", result_text(result));
+            }
+        });
 }
 
 void FlightControlModule::request_motion_telemetry_rates_if_needed() {
@@ -804,53 +829,73 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
     std::uint64_t generation = 0;
     std::uint64_t link_gen = 0;
     bool need_position = false;
-    bool need_velocity = false;
     bool need_attitude = false;
+    bool need_unused_suppression = false;
     {
         std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         if (!connected_ || self_check_action_) {
             return;
         }
         need_position = !position_rate_configured_;
-        need_velocity = !velocity_rate_configured_;
         need_attitude = !attitude_rate_configured_;
-        if (!need_position && !need_velocity && !need_attitude) {
+        need_unused_suppression = !telemetry_unused_rates_requested_;
+        if (!need_position && !need_attitude && !need_unused_suppression) {
             return;
         }
-        if (last_motion_rate_request_ != ManualTakeover::Clock::time_point{} &&
+        if (!need_unused_suppression && last_motion_rate_request_ != ManualTakeover::Clock::time_point{} &&
             now - last_motion_rate_request_ < kMotionRateRetryInterval) {
             return;
         }
-        last_motion_rate_request_ = now;
+        if ((need_position || need_attitude) && last_motion_rate_request_ != ManualTakeover::Clock::time_point{} &&
+            now - last_motion_rate_request_ < kMotionRateRetryInterval) {
+            need_position = false;
+            need_attitude = false;
+            if (!need_unused_suppression) {
+                return;
+            }
+        }
+        if (need_position || need_attitude) {
+            last_motion_rate_request_ = now;
+        }
+        if (need_unused_suppression) {
+            telemetry_unused_rates_requested_ = true;
+        }
         generation = connection_generation_.load();
         link_gen = link_generation_;
+        pending_telemetry_rate_requests_ += static_cast<std::size_t>(need_position) +
+                                            static_cast<std::size_t>(need_attitude) +
+                                            (need_unused_suppression ? 10U : 0U);
     }
 
     const int configured_rate_hz = config_.fc_telemetry_rate_hz > 0 ? config_.fc_telemetry_rate_hz : 30;
     const double rate_hz = static_cast<double>(configured_rate_hz);
-    auto make_callback = [this, generation, link_gen, configured_rate_hz](const char* stream_name,
-                                                                          bool FlightControlModule::*flag) {
+    auto make_motion_callback = [this, generation, link_gen, configured_rate_hz](const char* stream_name,
+                                                                                 bool FlightControlModule::*flag) {
         return [this, generation, link_gen, configured_rate_hz, stream_name, flag](mavsdk::Telemetry::Result result) {
             if (!running_) {
-                return;
-            }
-            if (result != mavsdk::Telemetry::Result::Success) {
-                SPDLOG_WARN("请求飞控 {} 遥测速率失败: telemetry_rate_hz={} ({})", stream_name, configured_rate_hz,
-                            result_text(result));
                 return;
             }
             bool all_configured = false;
             {
                 std::unique_lock<std::shared_mutex> lock(cache_mutex_);
-                if (!connected_ || connection_generation_ != generation || link_generation_ != link_gen) {
+                if (connection_generation_ != generation || link_generation_ != link_gen) {
                     return;
                 }
-                this->*flag = true;
-                if (position_rate_configured_ && velocity_rate_configured_ && attitude_rate_configured_ &&
-                    !motion_rates_logged_) {
-                    motion_rates_logged_ = true;
-                    all_configured = true;
+                if (pending_telemetry_rate_requests_ > 0) {
+                    --pending_telemetry_rate_requests_;
                 }
+                if (result == mavsdk::Telemetry::Result::Success && connected_) {
+                    this->*flag = true;
+                    if (position_rate_configured_ && attitude_rate_configured_ && !motion_rates_logged_) {
+                        motion_rates_logged_ = true;
+                        all_configured = true;
+                    }
+                }
+            }
+            if (result != mavsdk::Telemetry::Result::Success) {
+                SPDLOG_WARN("请求飞控 {} 遥测速率失败: telemetry_rate_hz={} ({})", stream_name, configured_rate_hz,
+                            result_text(result));
+                return;
             }
             if (all_configured) {
                 SPDLOG_INFO("飞控运动遥测速率已设置: telemetry_rate_hz={} (position, velocity_ned, attitude_euler)",
@@ -859,17 +904,95 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
         };
     };
 
+    // MAVSDK 的 subscribe_position 与 subscribe_velocity_ned 均由 GLOBAL_POSITION_INT (33) 解码，
+    // 仅请求一次 set_rate_position_async 即可同时驱动位置与速度遥测。
     if (need_position) {
-        telemetry_->set_rate_position_async(rate_hz, make_callback("position", &FlightControlModule::position_rate_configured_));
-    }
-    if (need_velocity) {
-        telemetry_->set_rate_velocity_ned_async(
-            rate_hz, make_callback("velocity_ned", &FlightControlModule::velocity_rate_configured_));
+        telemetry_->set_rate_position_async(
+            rate_hz, make_motion_callback("position", &FlightControlModule::position_rate_configured_));
     }
     if (need_attitude) {
         telemetry_->set_rate_attitude_euler_async(
-            rate_hz, make_callback("attitude_euler", &FlightControlModule::attitude_rate_configured_));
+            rate_hz, make_motion_callback("attitude_euler", &FlightControlModule::attitude_rate_configured_));
     }
+
+    if (!need_unused_suppression) {
+        return;
+    }
+
+    auto make_aux_callback = [this, generation, link_gen](const char* stream_name) {
+        return [this, generation, link_gen, stream_name](mavsdk::Telemetry::Result result) {
+            if (!running_) {
+                return;
+            }
+            {
+                std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+                if (connection_generation_ == generation && link_generation_ == link_gen &&
+                    pending_telemetry_rate_requests_ > 0) {
+                    --pending_telemetry_rate_requests_;
+                }
+            }
+            if (result != mavsdk::Telemetry::Result::Success) {
+                SPDLOG_DEBUG("裁剪飞控机载链路遥测流未生效: stream={} ({})", stream_name, result_text(result));
+            }
+        };
+    };
+
+    telemetry_->set_rate_fixedwing_metrics_async(kFixedwingMetricsRateHz, make_aux_callback("VFR_HUD"));
+    telemetry_->set_rate_imu_async(kDisableStreamRateHz, make_aux_callback("HIGHRES_IMU"));
+    telemetry_->set_rate_attitude_quaternion_async(kDisableStreamRateHz, make_aux_callback("ATTITUDE_QUATERNION"));
+    telemetry_->set_rate_position_velocity_ned_async(kDisableStreamRateHz, make_aux_callback("LOCAL_POSITION_NED"));
+    telemetry_->set_rate_odometry_async(kDisableStreamRateHz, make_aux_callback("ODOMETRY"));
+    telemetry_->set_rate_altitude_async(kDisableStreamRateHz, make_aux_callback("ALTITUDE"));
+    telemetry_->set_rate_scaled_imu_async(kDisableStreamRateHz, make_aux_callback("SCALED_IMU"));
+    telemetry_->set_rate_raw_imu_async(kDisableStreamRateHz, make_aux_callback("RAW_IMU"));
+    telemetry_->set_rate_actuator_control_target_async(kDisableStreamRateHz,
+                                                       make_aux_callback("ACTUATOR_CONTROL_TARGET"));
+    telemetry_->set_rate_actuator_output_status_async(kDisableStreamRateHz,
+                                                      make_aux_callback("ACTUATOR_OUTPUT_STATUS"));
+}
+
+void FlightControlModule::suppress_raw_unused_streams_if_needed() {
+    std::shared_ptr<mavsdk::MavlinkPassthrough> link;
+    {
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (!connected_ || self_check_action_ || !self_check_link_ || raw_unused_streams_suppressed_ ||
+            !position_rate_configured_ || !attitude_rate_configured_ || !telemetry_unused_rates_requested_ ||
+            pending_telemetry_rate_requests_ != 0) {
+            return;
+        }
+        raw_unused_streams_suppressed_ = true;
+        link = self_check_link_;
+    }
+
+    // GPS_RAW_INT (24) 在 MAVSDK TelemetryImpl 内与 _gps_info_rate_hz (默认 0.0) 取 std::max，
+    // 经 set_rate_raw_gps_async(-1.0) 会被夹断为 0.0（恢复默认速率），因此直接通过原生指令停发。
+    static constexpr std::array<std::uint16_t, 7> kSuppressedMsgIds = {
+        MAVLINK_MSG_ID_GPS_RAW_INT,
+        MAVLINK_MSG_ID_SERVO_OUTPUT_RAW,
+        MAVLINK_MSG_ID_ATTITUDE_TARGET,
+        MAVLINK_MSG_ID_POSITION_TARGET_LOCAL_NED,
+        MAVLINK_MSG_ID_POSITION_TARGET_GLOBAL_INT,
+        MAVLINK_MSG_ID_ESC_INFO,
+        MAVLINK_MSG_ID_ESC_STATUS,
+    };
+
+    const std::uint8_t target_system_id = link->get_target_sysid();
+    const std::uint8_t target_component_id = link->get_target_compid();
+    for (const std::uint16_t msgid : kSuppressedMsgIds) {
+        const auto result = link->queue_message(
+            [target_system_id, target_component_id, msgid](MavlinkAddress address, std::uint8_t channel) {
+                mavlink_message_t message{};
+                mavlink_msg_command_long_pack_chan(address.system_id, address.component_id, channel, &message,
+                                                   target_system_id, target_component_id,
+                                                   MAV_CMD_SET_MESSAGE_INTERVAL, 0, static_cast<float>(msgid),
+                                                   kDisableMessageIntervalUs, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F);
+                return message;
+            });
+        if (result != mavsdk::MavlinkPassthrough::Result::Success) {
+            SPDLOG_DEBUG("发送飞控机载链路遥测停发报文失败: msgid={} ({})", msgid, result_text(result));
+        }
+    }
+    SPDLOG_INFO("飞控机载链路冗余高频遥测流裁剪已下发");
 }
 
 void FlightControlModule::invalidate_flight_control_params_cache(const std::string& reason) {

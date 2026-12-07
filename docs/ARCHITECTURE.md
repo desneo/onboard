@@ -101,7 +101,7 @@ Midcourse Controller 通过 Camera Control 声明任务自动锁定期望：按 
   执行引擎通过自检节点确认两次飞控状态，调度器按飞行指令 ID 上报 `SelfCheckResult`。
   Flight Control 请求 PX4 发送 `EXTENDED_SYS_STATE`，用于确认当前连接中的着地状态。
   实机请求 2 Hz，SITL 请求 10 Hz 以适应仿真 MAVLink 链路的限速。
-  同时，Flight Control 在连接后按 `[flight_control].telemetry_rate_hz`（默认 30 Hz）异步请求 `position`、`velocity_ned` 与 `attitude_euler` 核心运动遥测流，并在连接重建或设置失败时按周期重试。
+  同时，Flight Control 在连接后按 `[flight_control].telemetry_rate_hz`（默认 30 Hz）异步请求 `GLOBAL_POSITION_INT`（同时驱动 `position` 与 `velocity_ned`）和 `ATTITUDE`（驱动 `attitude_euler`）核心运动遥测流，在连接重建或设置失败时按周期重试；并将 `VFR_HUD` 设为 2 Hz，同时在当前机载链路上停发 `HIGHRES_IMU`、`ATTITUDE_QUATERNION`、`GPS_RAW_INT`、`LOCAL_POSITION_NED`、`ODOMETRY` 等机载未使用的默认高频遥测流（不影响 QGC 链路与飞控日志）。
   Flight Control 直接作为本机状态的唯一真源（`std::shared_mutex` 读共享／写独占），遥测回调原地更新缓存字段；`StateStore` 通过直读回调代理返回最新本机快照，无双份拷贝或周期同步线程。仅在电压或飞控连接状态变化时发布 `kOwnStateChanged` 通知 `StateMonitor`，对外状态上报由 Communication 按 `[system].state_report_period_ms` 独立拉取。
 - Task Scheduler 不创建 BehaviorTree，也不直接控制 PX4。
 - Task Execution Engine 可同步调用 Flight Control、State 和 Camera Control 能力。
@@ -146,8 +146,8 @@ Camera Control 同时保存艾晟和中科最新有效偏航／俯仰角、角�
 驱动映射和协议来源见
 [`POD_PROTOCOLS.md`](POD_PROTOCOLS.md)。
 
-型号驱动只在 `decode` 验证成功后将原始状态帧提交给转发器，因此一次 tick 内的多个有效帧
-会逐帧输出，而非只转发 `PodState` 保留的最新遥测。转发器使用独立工作线程和有界队列；
+型号驱动在快速帧校验与标量解码成功后立即将每个有效原始状态帧提交给转发器，因此一次 tick 内的多个有效帧
+会逐帧输出，而非只转发 `PodState` 保留的最新遥测。高频接收路径仅更新控制所需的轻量测量字段并缓存最新有效原始帧；`PodState.fields` 中文键值字典推迟到 `CameraControlModule::pod_state()` 读取时在锁外按需解码生成。转发器使用独立工作线程和有界队列；
 目的链路打开、重试、部分串口写入和丢帧统计不阻塞 Camera 工作线程。失败会清理过期队列并限频记录中文日志，
 恢复时记录一次结果，不向 `PodState` 添加转发状态。
 

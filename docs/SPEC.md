@@ -95,7 +95,7 @@
 
 - 必须支持通过 UDP 或串口连接 PX4。
 - 必须监测飞控连接建立、异常和恢复，并向业务模块提供当前链路状态。
-- 飞控连接建立后，必须按 `[flight_control].telemetry_rate_hz`（正整数，默认 30 Hz）向 PX4 请求核心运动遥测（`position`、`velocity_ned`、`attitude_euler`）的发送频率，并在重连或设置失败时自动重试；着地状态等慢变遥测保持独立低频请求。
+- 飞控连接建立后，必须按 `[flight_control].telemetry_rate_hz`（正整数，默认 30 Hz）向 PX4 请求核心运动遥测（`position`、`velocity_ned`、`attitude_euler`）的发送频率，并在重连或设置失败时自动重试；着地状态与固定翼空速等慢变遥测保持独立低频请求，同时对当前机载链路未使用的默认高频 MAVLink 遥测流下发停发请求，避免无效解码开销。
 - 飞控异常不得导致业务模块直接依赖 MAVSDK 或 PX4 细节。
 - 必须将 MAVSDK 接收的 `STATUSTEXT` 以 `[info]` 写入运行日志，保留原始 `type` 和 `text`，不翻译飞控文本。
 - 连接场景 02 的 SITL 端口并判定为仿真时，必须持续提供 MAVSDK `GroundStation` 心跳，以满足 PX4 的 GCS 预检；其他连接保持 `CompanionComputer` 身份。
@@ -322,7 +322,7 @@
   满足 `midcourse.handover_signal` 指定信号时通过相同 Camera 能力声明任务自动锁定期望。`PodState` 按
   `camera.pod_state_report_hz` 指定的频率向地面站上报，该项必填正整数，单位为 Hz。型号特有信息使用中文键值对象，连续 1 秒无有效遥测时标记断开并清除过期测量。
 - `debug` 日志在 `PodState` 成功发布后记录完整 `payload`，用于核对 `fields` 的实际键值；默认 `info` 级别不输出该高频日志。
-- 相机控制接口处理控制帧和遥测帧。吊舱传输层通过专用异步 I/O 线程接收 UDP、TCP 或串口遥测数据，字节到达后立即回调通知相机控制工作线程解码并更新最新状态快照，不依赖固定周期轮询等待；对外仍由通信模块按 `camera.pod_state_report_hz` 低频拉取上报。预置记录型号、本地源地址和控制地址，视频流地址通过
+- 相机控制接口处理控制帧和遥测帧。吊舱传输层通过专用异步 I/O 线程接收 UDP、TCP 或串口遥测数据，字节到达后立即回调通知相机控制工作线程提取最新控制测量（云台角、角速度、跟踪与自动锁定状态）并缓存最新原始帧；`PodState.fields` 中文键值字典仅在对外读取 `PodState`（由通信模块按 `camera.pod_state_report_hz` 低频拉取）时按需组装。预置记录型号、本地源地址和控制地址，视频流地址通过
   `AgentInfo` 上报。吊舱 TCP/UDP socket 在连接远端前均绑定 `pod_local_ip:0`；配置或绑定失败时吊舱控制
   降级为不可用，主程序继续运行。TCP 对端断开或遥测超时后自动重连并清空流拆帧缓存。
 - 启用导引头状态转发时，型号驱动将每个通过帧长、帧头和校验和检查的厂商原始状态帧

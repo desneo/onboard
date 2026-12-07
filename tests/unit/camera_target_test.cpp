@@ -9,6 +9,7 @@
 
 #include "camera/camera_control_module.h"
 #include "camera/pod_driver.h"
+#include "camera/pod_frame_forwarder.h"
 #include "communication/communication_events.h"
 #include "target/target_store.h"
 
@@ -572,5 +573,92 @@ int main() {
         return 74;
     }
     unavailable_tcp.stop();
+
+    class RawFrameTransport final : public plane::camera::PodTransport {
+       public:
+        bool is_stream() const override { return false; }
+        bool start(std::string&) override { return true; }
+        void stop() override {}
+        bool send(const plane::camera::PodFrame&, std::string&) override { return true; }
+        bool receive(plane::camera::PodFrame& frame) override {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (frames.empty()) {
+                return false;
+            }
+            frame = std::move(frames.front());
+            frames.pop_front();
+            return true;
+        }
+        void set_rx_notify(std::function<void()> callback) override {
+            std::lock_guard<std::mutex> lock(mutex);
+            notify = std::move(callback);
+        }
+        void push(plane::camera::PodFrame frame) {
+            std::function<void()> cb;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                frames.push_back(std::move(frame));
+                cb = notify;
+            }
+            if (cb) {
+                cb();
+            }
+        }
+
+        std::mutex mutex;
+        std::deque<plane::camera::PodFrame> frames;
+        std::function<void()> notify;
+    };
+
+    std::string real_driver_error;
+    auto raw_transport_owned = std::make_unique<RawFrameTransport>();
+    auto* raw_transport = raw_transport_owned.get();
+    auto real_driver = plane::camera::make_pod_driver("aisheng-D75", std::move(raw_transport_owned), real_driver_error);
+    if (!real_driver) return 75;
+    auto lazy_config = config;
+    lazy_config.pod_model = "aisheng-D75";
+    plane::camera::CameraControlModule lazy_camera(lazy_config, std::move(real_driver));
+    if (!lazy_camera.init() || !lazy_camera.start()) return 76;
+
+    plane::camera::PodFrame aisheng_raw(104, 0);
+    aisheng_raw[0] = 0x55;
+    aisheng_raw[1] = 0xAA;
+    aisheng_raw[2] = 0x68;
+    aisheng_raw[3] = 1;
+    aisheng_raw[4] = 0x89;
+    aisheng_raw[5] = static_cast<std::uint8_t>(-1200 & 0xFF);
+    aisheng_raw[6] = static_cast<std::uint8_t>((-1200 >> 8) & 0xFF);
+    aisheng_raw[7] = static_cast<std::uint8_t>(750 & 0xFF);
+    aisheng_raw[8] = static_cast<std::uint8_t>((750 >> 8) & 0xFF);
+    aisheng_raw[26] = static_cast<std::uint8_t>(4U << 5);
+    aisheng_raw[76] = static_cast<std::uint8_t>((3U << 2) | 1U);
+    unsigned sum = 0;
+    for (std::size_t idx = 3; idx + 1 < aisheng_raw.size(); ++idx) {
+        sum += aisheng_raw[idx];
+    }
+    aisheng_raw.back() = static_cast<std::uint8_t>(sum);
+    raw_transport->push(aisheng_raw);
+
+    if (!wait_for([&] {
+            const auto gimbal = lazy_camera.gimbal_state();
+            const auto state = lazy_camera.pod_state();
+            if (!gimbal || !state || !state->connected || !lazy_camera.tracking_valid()) {
+                return false;
+            }
+            const auto yaw_it = state->fields.find("偏航角（°）");
+            const auto servo_it = state->fields.find("伺服状态");
+            const auto mode_it = state->fields.find("导引头模式");
+            return gimbal->yaw_deg == 7.5 && gimbal->pitch_deg == -12.0 &&
+                   yaw_it != state->fields.end() && std::get<double>(yaw_it->second) == 7.5 &&
+                   servo_it != state->fields.end() && std::get<std::string>(servo_it->second) == "自稳" &&
+                   mode_it != state->fields.end() && std::get<std::string>(mode_it->second) == "自动锁定";
+        })) {
+        return 77;
+    }
+    lazy_camera.stop();
+    if (const auto stopped_state = lazy_camera.pod_state();
+        !stopped_state || stopped_state->connected || !stopped_state->fields.empty()) {
+        return 78;
+    }
     return 0;
 }
