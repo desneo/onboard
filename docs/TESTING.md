@@ -195,7 +195,7 @@ cd build/plane
 ### 3.3 部署预置板端验收
 
 1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_d75` 一号机，在 `192.168.1.56:14580` 提供飞控 UDP 连接、`192.168.1.56:8001` 提供吊舱 TCP 服务端，并提供 `rtsp://192.168.1.56:8554/aisheng_d75` 视频流。
-2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_aisheng-D75.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
+2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_aisheng-d75.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
 3. 确认机载监听 `192.168.1.100:7447`，主动连接正在 TCP `7447` 监听的地面站 `192.168.1.41`，以及其他飞机。检查地面站收到 `uav1` 的 `AgentInfo` 和持续的 `VehicleState`。可从同一网络显式连接机载并查询。
 
 ```bash
@@ -425,7 +425,7 @@ TCP 与 UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地�
   --control-settle-ms 700 --listen-seconds 4 --pod-disable-electric-lock
 ```
 
-三款型号分别使用包内 `sitl_aisheng-D75.ini`、`sitl_jielian_a2416a.ini` 和
+三款型号分别使用包内 `sitl_aisheng-d75.ini`、`sitl_jielian_a2416a.ini` 和
 `sitl_zhongke_d80.ini` 全量部署，并将 SITL 模型切换为 `rocket_aisheng_d75`、
 `rocket_jielian_a2416a` 和 `rocket_zhongke_d80`。艾晟在仿真主机抓取发往 TCP `8001` 的载荷，
 捷联抓取发往 UDP `8001` 的载荷，中科抓取发往 UDP `8880` 的载荷；过滤源地址 `192.168.1.120`，
@@ -555,8 +555,8 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
    `use_px4_limits = true` 时分别使用 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 缓存值，
    缓存未就绪时任务失败，断连时缓存失效，重连后重新获取。
    `seeker_type` 不得从 INI 配置；机载必须将 `jielian_a2416a` 映射为 `Strapdown`，将
-   `aisheng-D75` 和 `zhongke_d80` 映射为 `TwoAxisGimbal`，未知型号不得启动中制导。
-   `config/gimbal.ini` 的 `[aisheng-D75]` 章节采用 D75 静态安装角/限位/角速度的 deg／deg/s 数值，
+   `aisheng-d75` 和 `zhongke_d80` 映射为 `TwoAxisGimbal`，未知型号不得启动中制导。
+   `config/gimbal.ini` 的 `[aisheng-d75]` 章节采用 D75 静态安装角/限位/角速度的 deg／deg/s 数值，
    `[zhongke_d80]` 章节采用中科模型的 deg／deg/s 数值；缺项或非法值时配置加载失败。捷联不读取云台章节。
    中制导初始化日志中的对应算法参数须为换算后的 rad／rad/s 数值。
    `enable_internal_terminal_confirmation=false`；

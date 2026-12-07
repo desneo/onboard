@@ -1096,7 +1096,7 @@ std::unique_ptr<PodDriver> make_pod_driver(std::string_view model, std::unique_p
         error = "吊舱驱动缺少有效传输";
         return nullptr;
     }
-    if (model == "aisheng-D75") {
+    if (model == "aisheng-d75") {
         return std::make_unique<AishengD75Driver>(std::move(transport), std::nullopt, std::move(forwarder));
     }
     if (model == "jielian_a2416a") {

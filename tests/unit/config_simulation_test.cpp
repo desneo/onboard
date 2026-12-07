@@ -64,12 +64,13 @@ int main() {
     };
     const plane::core::AppConfig defaults;
     const auto strapdown = plane::core::midcourse_seeker_type_for_pod_model("jielian_a2416a");
-    const auto aisheng = plane::core::midcourse_seeker_type_for_pod_model("aisheng-D75");
+    const auto aisheng = plane::core::midcourse_seeker_type_for_pod_model("aisheng-d75");
     const auto zhongke = plane::core::midcourse_seeker_type_for_pod_model("zhongke_d80");
     if (strapdown != plane::algorithm::MidcourseSeekerType::Strapdown ||
         aisheng != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
         zhongke != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
         plane::core::midcourse_seeker_type_for_pod_model("aisheng_asd2") ||
+        plane::core::midcourse_seeker_type_for_pod_model("aisheng-D75") ||
         plane::core::midcourse_seeker_type_for_pod_model("two_axis") ||
         plane::core::midcourse_seeker_type_for_pod_model("")) {
         return 62;
@@ -142,8 +143,8 @@ int main() {
     custom_options.target_history_size = "30";
     custom_options.target_timeout_ms = "6500";
     if (!write_profile("[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
-                       "pod_model = aisheng-D75\n") ||
-        !write_gimbal("[aisheng-D75]\nmount_yaw_deg = 10\nmount_pitch_deg = 75\n"
+                       "pod_model = aisheng-d75\n") ||
+        !write_gimbal("[aisheng-d75]\nmount_yaw_deg = 10\nmount_pitch_deg = 75\n"
                       "az_min_deg = -50\naz_max_deg = 45\nel_min_deg = -40\nel_max_deg = 30\n"
                       "az_rate_max_deg_s = 30\nel_rate_max_deg_s = 25\nstate_timeout_s = 0.3\n")) {
         return 63;
@@ -213,19 +214,19 @@ int main() {
         !config.gimbal_degrees || config.gimbal_degrees->mount_pitch_deg != valid_aisheng_config.mount_pitch_deg) {
         return 64;
     }
-    if (!write_gimbal("[aisheng-D75]\nmount_yaw_deg = 0\n") ||
+    if (!write_gimbal("[aisheng-d75]\nmount_yaw_deg = 0\n") ||
         plane::core::load_config(path, config, &first) ||
         !config.gimbal_degrees || config.gimbal_degrees->mount_pitch_deg != valid_aisheng_config.mount_pitch_deg) {
         return 65;
     }
-    if (!write_gimbal("[aisheng-D75]\nmount_yaw_rad = 0\nmount_pitch_rad = 1.57\n"
+    if (!write_gimbal("[aisheng-d75]\nmount_yaw_rad = 0\nmount_pitch_rad = 1.57\n"
                       "az_min_rad = -1\naz_max_rad = 1\nel_min_rad = -1\nel_max_rad = 0.5\n"
                       "az_rate_max_rad_s = 1\nel_rate_max_rad_s = 1\nstate_timeout_s = 0.3\n") ||
         plane::core::load_config(path, config, &first) ||
         !config.gimbal_degrees || config.gimbal_degrees->mount_pitch_deg != valid_aisheng_config.mount_pitch_deg) {
         return 67;
     }
-    if (!write_gimbal("[aisheng-D75]\nmount_yaw_deg = 10\nmount_pitch_deg = 75\n"
+    if (!write_gimbal("[aisheng-d75]\nmount_yaw_deg = 10\nmount_pitch_deg = 75\n"
                       "az_min_deg = -50\naz_max_deg = 45\nel_min_deg = -40\nel_max_deg = 30\n"
                       "az_rate_max_deg_s = 30\nel_rate_max_deg_s = 25\nstate_timeout_s = 0.3\n") ||
         !write_main("[midcourse_algorithm]\ngimbal.mount_pitch_rad = 1.2\n") ||
@@ -360,10 +361,10 @@ int main() {
     }
     const std::string tcp_aisheng_profile =
         "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
-        "pod_local_ip = 192.168.1.120\npod_model = aisheng-D75\n"
+        "pod_local_ip = 192.168.1.120\npod_model = aisheng-d75\n"
         "pod_control_url = tcp://192.168.1.56:8001\n";
     if (!write_profile(tcp_aisheng_profile) || !plane::core::load_config(path, config, &first) ||
-        config.pod_model != "aisheng-D75" || config.pod_local_ip != "192.168.1.120" ||
+        config.pod_model != "aisheng-d75" || config.pod_local_ip != "192.168.1.120" ||
         config.pod_control_url != "tcp://192.168.1.56:8001") {
         return 48;
     }

@@ -86,13 +86,13 @@ class FleetCtlTest(unittest.TestCase):
         main = configparser.ConfigParser(interpolation=None)
         main.read(ROOT / fleetctl.PLANE_CONFIG, encoding="utf-8")
         profile_path = main["deployment"]["profile"]
-        self.assertEqual(profile_path, "config/profiles/sitl_aisheng-D75.ini")
+        self.assertEqual(profile_path, "config/profiles/sitl_aisheng-d75.ini")
 
         profile = configparser.ConfigParser(interpolation=None)
         profile.read(ROOT / profile_path, encoding="utf-8")
         for index in range(1, 5):
             entry = profile[f"uav{index}"]
-            self.assertEqual(entry["pod_model"], "aisheng-D75")
+            self.assertEqual(entry["pod_model"], "aisheng-d75")
             self.assertEqual(entry["fc_url"], f"udpout://192.168.1.56:{14579 + index}")
             self.assertEqual(entry["pod_control_url"], f"tcp://192.168.1.56:{8000 + index}")
             self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.1.56:{8553 + index}/aisheng_d75")
@@ -104,7 +104,7 @@ class FleetCtlTest(unittest.TestCase):
 
     def test_repository_profiles_select_pod_status_forwarding_by_environment(self):
         for filename in (
-            "sitl_aisheng-D75.ini",
+            "sitl_aisheng-d75.ini",
             "sitl_jielian_a2416a.ini",
             "sitl_zhongke_d80.ini",
         ):
@@ -414,18 +414,18 @@ class FleetCtlTest(unittest.TestCase):
     def test_aisheng_gimbal_section_must_be_in_package(self):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
         profile = f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = udpout://192.168.1.56:14580\n"
-        profile += "pod_model = aisheng-D75\n"
+        profile += "pod_model = aisheng-d75\n"
         with tempfile.TemporaryDirectory(prefix="fleet gimbal ") as directory:
             bundle = self.write_bundle(directory, plane, profile=profile)
             remote = self.local_remote({plane.host})
-            valid = "[aisheng-D75]\nmount_yaw_deg = 0\nmount_pitch_deg = 90\n"
+            valid = "[aisheng-d75]\nmount_yaw_deg = 0\nmount_pitch_deg = 90\n"
             valid += ("az_min_deg = -60\naz_max_deg = 60\nel_min_deg = -80\nel_max_deg = 30\n"
                       "az_rate_max_deg_s = 60\nel_rate_max_deg_s = 60\nstate_timeout_s = 0.1\n")
             (bundle / "config/gimbal.ini").write_text(valid, encoding="utf-8")
             self.assertEqual(fleetctl.read_bundle_config(plane, remote, bundle).get("camera", "pod_model"),
-                             "aisheng-D75")
+                             "aisheng-d75")
             (bundle / "config/gimbal.ini").write_text("[zhongke_d80]\n", encoding="utf-8")
-            with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[aisheng-D75\\] 章节"):
+            with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[aisheng-d75\\] 章节"):
                 fleetctl.read_bundle_config(plane, remote, bundle)
             invalid = valid.replace("state_timeout_s = 0.1", "state_timeout_s = 0")
             (bundle / "config/gimbal.ini").write_text(invalid, encoding="utf-8")
@@ -742,9 +742,9 @@ class FleetCtlTest(unittest.TestCase):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
         profile = (
             "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.40:14580\n"
-            "pod_model = aisheng-D75\npod_control_url = udp://192.168.1.40:8001\n"
+            "pod_model = aisheng-d75\npod_control_url = udp://192.168.1.40:8001\n"
             "[uav2]\nboard_ip = 192.168.1.101\nfc_url = udpout://192.168.1.40:14581\n"
-            "pod_model = aisheng-D75\npod_control_url = udp://192.168.1.40:8002\n"
+            "pod_model = aisheng-d75\npod_control_url = udp://192.168.1.40:8002\n"
         )
         for command, count in (("test", 1), ("test-midcourse", 1), ("test-agent-info", 1), ("test-presence", 2)):
             with self.subTest(command=command), tempfile.TemporaryDirectory(prefix="fleet path ") as directory:
@@ -1299,15 +1299,15 @@ class FleetCtlTest(unittest.TestCase):
                 f"中制导已具备交接: handover_signal={signal}",
                 "中制导已请求导引头自动锁定",
                 "导引头自动锁定触发拍中制导设定值已下发",
-                "任务请求吊舱自动锁定状态: pod_model=aisheng-D75 enabled=true",
+                "任务请求吊舱自动锁定状态: pod_model=aisheng-d75 enabled=true",
                 f"中末制导交班条件满足: {signal}=true ready=true state=NotStarted",
                 "中制导设定值重发已停止，保持飞控当前 Offboard 模式等待末制导接管",
                 "末制导 Start 已首次下发",
-                "任务吊舱自动锁定状态已确认: pod_model=aisheng-D75 enabled=true",
+                "任务吊舱自动锁定状态已确认: pod_model=aisheng-d75 enabled=true",
                 "末制导已进入打击状态: state=Striking",
                 "末制导 Stop 已下发，开始清理自动控制",
-                "任务请求吊舱自动锁定状态: pod_model=aisheng-D75 enabled=false",
-                "任务吊舱自动锁定状态已确认: pod_model=aisheng-D75 enabled=false",
+                "任务请求吊舱自动锁定状态: pod_model=aisheng-d75 enabled=false",
+                "任务吊舱自动锁定状态已确认: pod_model=aisheng-d75 enabled=false",
             ))
 
         plane_text = build_log("handover_ready")
@@ -1333,10 +1333,10 @@ class FleetCtlTest(unittest.TestCase):
         self.assertIsNone(fleetctl.midcourse_handover_evidence(
             plane_text.replace("中制导已具备交接: handover_signal=handover_ready", "其他日志"), gcs_text))
         late_dispatch_text = plane_text.replace(
-            "任务请求吊舱自动锁定状态: pod_model=aisheng-D75 enabled=true\n",
+            "任务请求吊舱自动锁定状态: pod_model=aisheng-d75 enabled=true\n",
             "").replace(
                 "末制导 Start 已首次下发",
-                "末制导 Start 已首次下发\n任务请求吊舱自动锁定状态: pod_model=aisheng-D75 enabled=true")
+                "末制导 Start 已首次下发\n任务请求吊舱自动锁定状态: pod_model=aisheng-d75 enabled=true")
         self.assertIsNotNone(fleetctl.midcourse_handover_evidence(late_dispatch_text, gcs_text))
         self.assertIsNone(fleetctl.midcourse_handover_evidence(
             plane_text.replace(

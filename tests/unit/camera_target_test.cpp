@@ -149,7 +149,7 @@ int main() {
 
     plane::camera::CameraControlModule disabled(config);
     if (!disabled.init() || !disabled.start() || disabled.pod_state()) return 11;
-    config.pod_model = "aisheng-D75";
+    config.pod_model = "aisheng-d75";
     auto fake = std::make_unique<FakePod>();
     auto* pod = fake.get();
     plane::camera::CameraControlModule camera(config, std::move(fake));
@@ -613,10 +613,10 @@ int main() {
     std::string real_driver_error;
     auto raw_transport_owned = std::make_unique<RawFrameTransport>();
     auto* raw_transport = raw_transport_owned.get();
-    auto real_driver = plane::camera::make_pod_driver("aisheng-D75", std::move(raw_transport_owned), real_driver_error);
+    auto real_driver = plane::camera::make_pod_driver("aisheng-d75", std::move(raw_transport_owned), real_driver_error);
     if (!real_driver) return 75;
     auto lazy_config = config;
-    lazy_config.pod_model = "aisheng-D75";
+    lazy_config.pod_model = "aisheng-d75";
     plane::camera::CameraControlModule lazy_camera(lazy_config, std::move(real_driver));
     if (!lazy_camera.init() || !lazy_camera.start()) return 76;
 

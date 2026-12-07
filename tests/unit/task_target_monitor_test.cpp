@@ -294,7 +294,7 @@ struct Fixture {
         : flight(armed, in_air), targets(events, config), camera(&flight),
           engine(events, config, flight, states, params, targets, camera) {
         config.bt_update_rate_hz = 100;
-        config.pod_model = "aisheng-D75";
+        config.pod_model = "aisheng-d75";
         config.gimbal_degrees = plane::core::TwoAxisGimbalDegreesConfig{0.0, 90.0, -60.0, 60.0, -80.0, 30.0,
                                                                         60.0, 60.0, 0.1};
         config.midcourse_target_history_size = 20;

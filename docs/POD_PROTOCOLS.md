@@ -10,7 +10,7 @@
 
 | `pod_model` | 厂商接口文档 |
 | --- | --- |
-| `aisheng-D75` | `aisheng-D75/aisheng-导引头标准通信协议-20260717.pdf`，V3.0 |
+| `aisheng-d75` | `aisheng-d75/aisheng-导引头标准通信协议-20260717.pdf`，V3.0 |
 | `jielian_a2416a` | `jielian-A2416A/捷联导引头标准通信协议-20260813.docx` |
 | `zhongke_d80` | `zhongke-d80/中科友成-DYT控制协议.docx` |
 
@@ -26,7 +26,7 @@
 `AntiUav` 任务在中制导有效输出首次满足 `midcourse.handover_signal`（默认 `handover_ready`，可选 `following`）为 `true` 时，通过 Camera Control 使用同一组
 `AutoLockTarget`／`UnlockTarget` 能力；这属于机内任务编排，不新增北向报文字段。
 
-`aisheng-D75` 和 `zhongke_d80` 进入中制导后还接受任务内部的 `SetAngles`：在尚未交班进入末制导、会话结束或
+`aisheng-d75` 和 `zhongke_d80` 进入中制导后还接受任务内部的 `SetAngles`：在尚未交班进入末制导、会话结束或
 人工机械接管前，只要导引头未处于有效跟踪状态（当前无有效遥测或 `跟踪有效=false`），每个留在中制导的成功
 `MidcourseAlgorithm::update` 后，机载将驱动解析的实际偏航／俯仰角和角速度从 deg／deg/s 转为
 `TwoAxisGimbalState` 的 rad／rad/s，并以本机 body→NED 四元数调用 `updateGimbal()`。
@@ -58,7 +58,7 @@ little-endian `int16` 二进制补码编码。边界对应关系为：
 
 | `pod_model` | 点选／取消 | 自动锁定／退出并取消 | 检测开／关 | 电锁开／关 | 发送规则 |
 | --- | --- | --- | --- | --- | --- |
-| `aisheng-D75` | `0xB7` / `0x8E` | `0x3F` → `0x5F` / `0xF5` → `0x8E` | `0x3F` / `0xF3` | `0xE9` / `0x9E` | TCP 链路（`TCP_NODELAY`），每个离散控制帧发送 1 次，相邻离散帧及离散帧后首帧 `0xB1` 间隔 ≥50 ms |
+| `aisheng-d75` | `0xB7` / `0x8E` | `0x3F` → `0x5F` / `0xF5` → `0x8E` | `0x3F` / `0xF3` | `0xE9` / `0x9E` | TCP 链路（`TCP_NODELAY`），每个离散控制帧发送 1 次，相邻离散帧及离散帧后首帧 `0xB1` 间隔 ≥50 ms |
 | `jielian_a2416a` | `0xB7` / `0x8E` | `0x3F` → `0x5F` / `0xF5` → `0x8E` | `0x3F` / `0xF3` | 不支持 | UDP 链路，单次动作中的每个控制帧连续发送 3 次 |
 | `zhongke_d80` | `0x0D` / `0x0E` | `0x07` → `0x0F` / `0x0E` | `0x07` / `0x08` | `0x30` / `0x31` | UDP 链路，每个触发式控制帧发送 1 次 |
 

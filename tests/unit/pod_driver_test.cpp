@@ -246,7 +246,7 @@ void require_zhongke_command(const MemoryTransport& transport, std::size_t begin
 }
 
 void test_aisheng() {
-    DriverFixture fixture("aisheng-D75");
+    DriverFixture fixture("aisheng-d75");
     auto& driver = *fixture.driver;
     auto& transport = *fixture.transport;
     auto now = fixture.now;
@@ -354,7 +354,7 @@ void test_aisheng() {
 }
 
 void test_aisheng_discrete_commands() {
-    DriverFixture fixture("aisheng-D75");
+    DriverFixture fixture("aisheng-d75");
     auto& driver = *fixture.driver;
     auto& transport = *fixture.transport;
     auto now = fixture.now;
@@ -463,7 +463,7 @@ void test_aisheng_discrete_commands() {
 }
 
 void test_aisheng_auto_lock() {
-    DriverFixture fixture("aisheng-D75");
+    DriverFixture fixture("aisheng-d75");
     auto& driver = *fixture.driver;
     auto& transport = *fixture.transport;
     auto now = fixture.now;
@@ -663,7 +663,7 @@ void test_repeat_send_failure() {
     }
 
     {
-        DriverFixture fixture("aisheng-D75");
+        DriverFixture fixture("aisheng-d75");
         auto& transport = *fixture.transport;
         transport.incoming.push_back(aisheng_telemetry(false));
         fixture.driver->tick(fixture.now);
@@ -681,7 +681,7 @@ void test_repeat_send_failure() {
     }
 
     {
-        DriverFixture fixture("aisheng-D75");
+        DriverFixture fixture("aisheng-d75");
         auto& transport = *fixture.transport;
         transport.incoming.push_back(aisheng_telemetry(true));
         fixture.driver->tick(fixture.now);
@@ -698,7 +698,7 @@ void test_repeat_send_failure() {
     }
 
     {
-        DriverFixture fixture("aisheng-D75");
+        DriverFixture fixture("aisheng-d75");
         auto& transport = *fixture.transport;
         transport.incoming.push_back(aisheng_telemetry(true));
         fixture.driver->tick(fixture.now);
@@ -964,7 +964,7 @@ void require_valid_frames_are_forwarded(const char* model, PodFrame first, PodFr
 }
 
 void test_valid_frames_are_forwarded() {
-    require_valid_frames_are_forwarded("aisheng-D75", aisheng_telemetry(true), aisheng_telemetry(false));
+    require_valid_frames_are_forwarded("aisheng-d75", aisheng_telemetry(true), aisheng_telemetry(false));
     require_valid_frames_are_forwarded("jielian_a2416a", aisheng_telemetry(true), aisheng_telemetry(false));
     auto zhongke_first = zhongke_telemetry();
     auto zhongke_second = zhongke_first;
@@ -1069,7 +1069,7 @@ void test_udp() {
 }
 
 void test_aisheng_stream_framing() {
-    DriverFixture fixture("aisheng-D75", true);
+    DriverFixture fixture("aisheng-d75", true);
     fixture.transport->stream = true;
     auto first = aisheng_telemetry(true, 2, 1, 1);
     auto second = aisheng_telemetry(false, 3, 2, 2);
@@ -1156,7 +1156,7 @@ void test_tcp() {
 
     auto forwarder_owned = std::make_unique<MemoryForwarder>();
     auto* forwarder = forwarder_owned.get();
-    auto driver = make_pod_driver("aisheng-D75", std::move(transport), error, std::move(forwarder_owned));
+    auto driver = make_pod_driver("aisheng-d75", std::move(transport), error, std::move(forwarder_owned));
     require(driver && driver->start(error), "启动艾晟 TCP 驱动失败");
 
     sockaddr_in peer{};
@@ -1273,7 +1273,7 @@ void test_serial() {
         require(transport && transport->is_stream(), "串口传输未支持空 pod_local_ip 或未声明流式模式");
         auto forwarder_owned = std::make_unique<MemoryForwarder>();
         auto* forwarder = forwarder_owned.get();
-        auto driver = make_pod_driver("aisheng-D75", std::move(transport), error, std::move(forwarder_owned));
+        auto driver = make_pod_driver("aisheng-d75", std::move(transport), error, std::move(forwarder_owned));
         require(driver && driver->start(error), "启动艾晟串口驱动失败");
 
         const int slave = ::open(device, O_RDWR | O_NOCTTY | O_CLOEXEC);
@@ -1389,7 +1389,7 @@ void test_rx_notify_immediate_wakeup() {
     std::string error;
     auto transport = make_pod_transport("serial://" + std::string(device) + ":230400", "", error);
     require(transport != nullptr, "创建异步通知测试串口传输失败");
-    auto driver = make_pod_driver("aisheng-D75", std::move(transport), error);
+    auto driver = make_pod_driver("aisheng-d75", std::move(transport), error);
     require(driver != nullptr, "创建异步通知测试驱动失败");
 
     std::mutex notify_mutex;
@@ -1467,7 +1467,7 @@ void test_lazy_fields_decoding() {
                 "按需调用 fields_decoder 生成的字典与完整解码结果不一致");
     };
 
-    verify_model("aisheng-D75", aisheng_telemetry(true));
+    verify_model("aisheng-d75", aisheng_telemetry(true));
     verify_model("jielian_a2416a", aisheng_telemetry(true));
     verify_model("zhongke_d80", zhongke_telemetry());
 }
