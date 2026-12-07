@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,15 +26,13 @@
 #include "flight_control/flight_control_diagnostics.h"
 #include "flight_control/flight_control_events.h"
 #include "flight_control/manual_takeover.h"
-#include "state/state_store_api.h"
 
 namespace plane::flight_control {
 
 /// 飞控接入：MAVSDK 连接管理、遥测聚合与能力分发（ARCHITECTURE §13）。
 class FlightControlModule final : public plane::core::IModule, public FlightControlApi {
    public:
-    FlightControlModule(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
-                        plane::state::StateStoreApi& state_store);
+    FlightControlModule(plane::core::EventBus& event_bus, const plane::core::AppConfig& config);
     ~FlightControlModule() override;
 
     std::string name() const override;
@@ -71,6 +70,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
 
     std::string link_state() const override;
     plane::flight_control::FlightStatus flight_status() const override;
+    plane::model::VehicleState own_state() const override;
 
    private:
     struct TelemetryCache {
@@ -118,14 +118,15 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
 
     std::string connection_url() const;
     void monitor_loop();
-    void state_loop();
     void offboard_loop();
     void manual_takeover_loop();
     void attach_system(const std::shared_ptr<mavsdk::System>& system);
     void detach_system();
     void request_landed_state_stream_if_needed();
+    void request_motion_telemetry_rates_if_needed();
     void refresh_flight_control_params_cache_if_needed();
     void invalidate_flight_control_params_cache(const std::string& reason);
+    plane::model::VehicleState build_own_state_locked() const;
     bool ensure_connected(std::string& error, const std::string& operation);
     FlightStatus flight_status_locked() const;
     std::optional<plane::model::Alert> update_link_state_locked(bool connected);
@@ -155,7 +156,6 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
 
     plane::core::EventBus& event_bus_;
     const plane::core::AppConfig& config_;
-    plane::state::StateStoreApi& state_store_;
     FlightControlDiagnostics diagnostics_;
 
     std::unique_ptr<mavsdk::Mavsdk> mavsdk_;
@@ -166,7 +166,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::unique_ptr<mavsdk::Offboard> offboard_;
     std::unique_ptr<mavsdk::Param> param_;
 
-    mutable std::mutex cache_mutex_;
+    mutable std::shared_mutex cache_mutex_;
     TelemetryCache cache_;
     std::shared_ptr<mavsdk::MavlinkPassthrough> self_check_link_;
     mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_message_handle_;
@@ -174,6 +174,11 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::chrono::steady_clock::time_point last_terminal_guidance_invalid_log_{};
     std::uint64_t link_generation_ = 0;
     ManualTakeover::Clock::time_point last_landed_state_stream_request_{};
+    ManualTakeover::Clock::time_point last_motion_rate_request_{};
+    bool position_rate_configured_ = false;
+    bool velocity_rate_configured_ = false;
+    bool attitude_rate_configured_ = false;
+    bool motion_rates_logged_ = false;
     std::optional<SelfCheckAction> self_check_action_;
     std::atomic<bool> connected_{false};
     std::atomic<std::uint64_t> connection_generation_{0};
@@ -205,7 +210,6 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::int64_t last_offboard_start_ms_ = 0;
 
     std::thread monitor_thread_;
-    std::thread state_thread_;
     std::thread offboard_thread_;
     std::thread manual_takeover_thread_;
     std::atomic<bool> running_{false};

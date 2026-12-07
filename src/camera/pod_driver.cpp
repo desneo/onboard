@@ -317,6 +317,8 @@ class FramePodDriver : public PodDriver {
         return latest;
     }
 
+    void set_rx_notify(std::function<void()> callback) override { transport_->set_rx_notify(std::move(callback)); }
+
     void stop() override {
         if (forwarder_) {
             forwarder_->stop();

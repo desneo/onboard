@@ -1,18 +1,27 @@
 #include "camera/pod_transport.h"
 
+#include <asio/executor_work_guard.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
+#include <asio/post.hpp>
 #include <asio/serial_port.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/write.hpp>
 #include <spdlog/spdlog.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include "camera/asio_io_utils.h"
@@ -35,9 +44,123 @@ constexpr auto kSerialReconnectDelay = 1s;
 constexpr auto kSerialSendTimeout = 100ms;
 constexpr auto kSerialWarnLogPeriod = 5s;
 
-constexpr std::size_t kMaxStreamRxChunks = 64;
+constexpr std::size_t kMaxRxChunks = 64;
 
-class UdpPodTransport final : public PodTransport {
+struct SendOutcome {
+    bool ok = false;
+    std::string error;
+};
+
+/// 在 I/O 线程内执行带超时的异步全量写，避免在 io_.run() 回调链内递归调用 run_one()。
+template <typename AsyncWriteStream, typename Callback>
+void async_write_with_timeout(AsyncWriteStream& stream, asio::steady_timer& timer, const PodFrame& frame,
+                              std::chrono::milliseconds timeout, Callback&& done) {
+    if (frame.empty()) {
+        done(true, false, asio::error_code{});
+        return;
+    }
+    auto state = std::make_shared<std::pair<bool, std::decay_t<Callback>>>(false, std::forward<Callback>(done));
+    timer.expires_after(timeout);
+    timer.async_wait([&stream, state](const asio::error_code& ec) {
+        if (ec == asio::error::operation_aborted || state->first) {
+            return;
+        }
+        state->first = true;
+        asio::error_code ignored;
+        stream.cancel(ignored);
+        state->second(false, true, asio::error_code{});
+    });
+    asio::async_write(stream, asio::buffer(frame), [&timer, state](const asio::error_code& ec, std::size_t) {
+        if (state->first) {
+            return;
+        }
+        state->first = true;
+        timer.cancel();
+        state->second(!ec, false, ec);
+    });
+}
+
+/// 吊舱传输公共基类：每个传输实例内部维护 1 条专用 Asio I/O 线程，串行处理收发、重连与异步唤醒通知。
+class AsyncPodTransportBase : public PodTransport {
+   public:
+    void set_rx_notify(std::function<void()> callback) override {
+        std::lock_guard<std::mutex> lock(rx_mutex_);
+        rx_notify_ = std::move(callback);
+    }
+
+    bool receive(PodFrame& frame) override {
+        std::lock_guard<std::mutex> lock(rx_mutex_);
+        if (rx_queue_.empty()) {
+            return false;
+        }
+        frame = std::move(rx_queue_.front());
+        rx_queue_.pop_front();
+        return true;
+    }
+
+   protected:
+    void start_io_thread() {
+        if (io_thread_.joinable()) {
+            return;
+        }
+        if (io_.stopped()) {
+            io_.restart();
+        }
+        work_guard_.emplace(asio::make_work_guard(io_));
+        io_thread_ = std::thread([this]() { io_.run(); });
+    }
+
+    template <typename Fn>
+    void stop_io_thread(Fn&& close_on_io) {
+        if (io_thread_.joinable()) {
+            std::promise<void> closed;
+            auto future = closed.get_future();
+            asio::post(io_, [&]() {
+                close_on_io();
+                work_guard_.reset();
+                closed.set_value();
+            });
+            future.wait();
+            io_thread_.join();
+        } else {
+            close_on_io();
+            work_guard_.reset();
+        }
+        clear_rx();
+    }
+
+    void push_rx(PodFrame frame) {
+        std::function<void()> notify;
+        {
+            std::lock_guard<std::mutex> lock(rx_mutex_);
+            if (rx_queue_.size() >= kMaxRxChunks) {
+                rx_queue_.pop_front();
+            }
+            rx_queue_.push_back(std::move(frame));
+            notify = rx_notify_;
+        }
+        if (notify) {
+            notify();
+        }
+    }
+
+    void clear_rx() {
+        std::lock_guard<std::mutex> lock(rx_mutex_);
+        rx_queue_.clear();
+    }
+
+    bool io_running() const { return io_thread_.joinable(); }
+
+    // io_ 必须位于所有绑定它的子成员之前析构（由基类最后析构保证）。
+    asio::io_context io_;
+    std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work_guard_;
+    std::thread io_thread_;
+    std::mutex rx_mutex_;
+    std::deque<PodFrame> rx_queue_;
+    std::function<void()> rx_notify_;
+};
+
+class UdpPodTransport final : public AsyncPodTransportBase {
    public:
     UdpPodTransport(std::string host, std::string port, std::string local_ip, asio::ip::address_v4 local_address)
         : host_(std::move(host)),
@@ -47,59 +170,83 @@ class UdpPodTransport final : public PodTransport {
     ~UdpPodTransport() override { stop(); }
 
     bool start(std::string& error) override {
-        return detail::open_connected_udp(io_, socket_, host_, port_, local_address_, local_ip_,
-                                          /*numeric_host_only=*/false, "吊舱 UDP ", error);
-    }
-
-    bool send(const PodFrame& frame, std::string& error) override {
-        if (!socket_.is_open()) {
-            error = "吊舱 UDP 链路未打开";
+        if (io_running()) {
+            return true;
+        }
+        if (!detail::open_connected_udp(io_, socket_, host_, port_, local_address_, local_ip_,
+                                        /*numeric_host_only=*/false, "吊舱 UDP ", error)) {
             return false;
         }
-        asio::error_code ec;
-        const std::size_t sent = socket_.send(asio::buffer(frame), 0, ec);
-        if (ec) {
-            error = "发送吊舱 UDP 帧失败：" + ec.message();
-            return false;
-        }
-        if (sent != frame.size()) {
-            error = "吊舱 UDP 帧未完整发送";
-            return false;
-        }
+        start_async_receive();
+        start_io_thread();
         return true;
     }
 
-    bool receive(PodFrame& frame) override {
-        if (!socket_.is_open()) {
+    bool send(const PodFrame& frame, std::string& error) override {
+        if (!io_running()) {
+            error = "吊舱 UDP 链路未打开";
             return false;
         }
-        asio::error_code ec;
-        const std::size_t size = socket_.receive(asio::buffer(rx_buffer_), 0, ec);
-        if (ec) {
+        auto promise = std::make_shared<std::promise<SendOutcome>>();
+        auto future = promise->get_future();
+        asio::post(io_, [this, frame, promise]() {
+            SendOutcome outcome;
+            if (!socket_.is_open()) {
+                outcome.error = "吊舱 UDP 链路未打开";
+            } else {
+                asio::error_code ec;
+                const std::size_t sent = socket_.send(asio::buffer(frame), 0, ec);
+                if (ec) {
+                    outcome.error = "发送吊舱 UDP 帧失败：" + ec.message();
+                } else if (sent != frame.size()) {
+                    outcome.error = "吊舱 UDP 帧未完整发送";
+                } else {
+                    outcome.ok = true;
+                }
+            }
+            promise->set_value(std::move(outcome));
+        });
+        auto outcome = future.get();
+        if (!outcome.ok) {
+            error = std::move(outcome.error);
             return false;
         }
-        frame.assign(rx_buffer_.begin(), rx_buffer_.begin() + static_cast<std::ptrdiff_t>(size));
         return true;
     }
 
     void stop() override {
-        if (socket_.is_open()) {
-            asio::error_code ignored;
-            socket_.close(ignored);
-        }
+        stop_io_thread([this]() {
+            if (socket_.is_open()) {
+                asio::error_code ignored;
+                socket_.close(ignored);
+            }
+        });
     }
 
    private:
+    void start_async_receive() {
+        socket_.async_receive(asio::buffer(rx_buffer_), [this](const asio::error_code& ec, std::size_t size) {
+            if (ec == asio::error::operation_aborted) {
+                return;
+            }
+            if (!ec && size > 0) {
+                push_rx(PodFrame(rx_buffer_.begin(), rx_buffer_.begin() + static_cast<std::ptrdiff_t>(size)));
+            }
+            if (socket_.is_open()) {
+                start_async_receive();
+            }
+        });
+    }
+
     std::string host_;
     std::string port_;
     std::string local_ip_;
     asio::ip::address_v4 local_address_;
-    asio::io_context io_;
     asio::ip::udp::socket socket_{io_};
     std::array<std::uint8_t, 65536> rx_buffer_{};
 };
 
-class TcpPodTransport final : public PodTransport {
+class TcpPodTransport final : public AsyncPodTransportBase {
    public:
     TcpPodTransport(std::string host, std::string port, std::string local_ip, asio::ip::address_v4 local_address)
         : host_(std::move(host)),
@@ -111,107 +258,83 @@ class TcpPodTransport final : public PodTransport {
     bool is_stream() const override { return true; }
 
     bool start(std::string& error) override {
-        if (state_ == State::Connected || state_ == State::Connecting) {
+        if (io_running()) {
             return true;
         }
-        const auto now = Clock::now();
-        poll_now_ = now;
-        if (!connect_once(now, error)) {
+        if (!connect_once(Clock::now(), error)) {
             return false;
         }
         started_ = true;
+        start_io_thread();
         return true;
     }
 
-    void poll(Clock::time_point now) override {
-        if (!started_) {
+    bool consume_stream_reset() override { return stream_reset_.exchange(false, std::memory_order_acq_rel); }
+
+    void on_telemetry_timeout(Clock::time_point /*now*/) override {
+        if (!io_running()) {
             return;
         }
-        poll_now_ = now;
-        detail::poll_io(io_);
-
-        if (state_ == State::Connecting) {
-            if (now - connect_started_ >= kTcpConnectTimeout) {
-                drop_connection("连接吊舱 TCP 服务端超时", now, kTcpConnectRetryDelay);
+        asio::post(io_, [this]() {
+            const auto now = Clock::now();
+            if (state_ == State::Connected && now - connected_at_ >= kTcpTelemetryTimeoutGrace) {
+                drop_connection("吊舱 TCP 遥测超时，断开重连", now, kTcpReconnectDelay);
             }
-            return;
-        }
-        if (state_ == State::Disconnected) {
-            if (now >= next_reconnect_) {
-                std::string error;
-                if (!connect_once(now, error)) {
-                    log_warn_throttled(error, now);
-                }
-            }
-            return;
-        }
-        if (state_ == State::Connected && !received_any_data_ && now - connected_at_ >= kTcpFirstDataTimeout) {
-            drop_connection("吊舱 TCP 建连后未收到遥测，断开重连", now, kTcpReconnectDelay);
-        }
-    }
-
-    bool consume_stream_reset() override {
-        const bool reset = stream_reset_;
-        stream_reset_ = false;
-        return reset;
-    }
-
-    void on_telemetry_timeout(Clock::time_point now) override {
-        if (state_ == State::Connected && now - connected_at_ >= kTcpTelemetryTimeoutGrace) {
-            drop_connection("吊舱 TCP 遥测超时，断开重连", now, kTcpReconnectDelay);
-        }
+        });
     }
 
     bool send(const PodFrame& frame, std::string& error) override {
-        if (state_ == State::Connecting) {
-            poll(Clock::now());
-        }
-        if (state_ != State::Connected || !socket_.is_open()) {
+        if (!io_running()) {
             error = "吊舱 TCP 链路未连接";
             return false;
         }
-        bool timed_out = false;
-        asio::error_code write_ec;
-        if (detail::write_all_with_timeout(io_, socket_, send_timer_, frame, kTcpSendTimeout, timed_out, write_ec)) {
-            return true;
-        }
-        error = timed_out ? std::string("发送吊舱 TCP 帧超时") : ("发送吊舱 TCP 帧失败：" + write_ec.message());
-        if (state_ == State::Connected) {
-            drop_connection(error, Clock::now(), kTcpReconnectDelay);
-        }
-        return false;
-    }
-
-    bool receive(PodFrame& frame) override {
-        if (state_ != State::Connected || !socket_.is_open()) {
+        auto promise = std::make_shared<std::promise<SendOutcome>>();
+        auto future = promise->get_future();
+        auto payload = std::make_shared<PodFrame>(frame);
+        asio::post(io_, [this, payload, promise]() {
+            if (state_ != State::Connected || !socket_.is_open()) {
+                promise->set_value({false, "吊舱 TCP 链路未连接"});
+                return;
+            }
+            const std::uint64_t gen = connection_gen_;
+            async_write_with_timeout(
+                socket_, send_timer_, *payload, kTcpSendTimeout,
+                [this, gen, payload, promise](bool ok, bool timed_out, const asio::error_code& write_ec) {
+                    if (ok) {
+                        promise->set_value({true, {}});
+                        return;
+                    }
+                    std::string err = timed_out ? std::string("发送吊舱 TCP 帧超时")
+                                                : ("发送吊舱 TCP 帧失败：" + write_ec.message());
+                    if (gen == connection_gen_ && state_ == State::Connected) {
+                        drop_connection(err, Clock::now(), kTcpReconnectDelay);
+                    }
+                    promise->set_value({false, std::move(err)});
+                });
+        });
+        auto outcome = future.get();
+        if (!outcome.ok) {
+            error = std::move(outcome.error);
             return false;
         }
-        if (rx_queue_.empty()) {
-            poll_now_ = Clock::now();
-            detail::poll_io(io_);
-        }
-        if (rx_queue_.empty()) {
-            return false;
-        }
-        frame = std::move(rx_queue_.front());
-        rx_queue_.pop_front();
         return true;
     }
 
     void stop() override {
-        started_ = false;
-        ++connection_gen_;
-        send_timer_.cancel();
-        if (socket_.is_open()) {
-            asio::error_code ignored;
-            socket_.close(ignored);
-        }
-        detail::poll_io(io_);
-        rx_queue_.clear();
-        state_ = State::Disconnected;
-        received_any_data_ = false;
-        stream_reset_ = true;
-        last_warn_error_.clear();
+        stop_io_thread([this]() {
+            started_ = false;
+            ++connection_gen_;
+            send_timer_.cancel();
+            state_timer_.cancel();
+            if (socket_.is_open()) {
+                asio::error_code ignored;
+                socket_.close(ignored);
+            }
+            state_ = State::Disconnected;
+            received_any_data_ = false;
+            stream_reset_.store(true, std::memory_order_release);
+            last_warn_error_.clear();
+        });
     }
 
    private:
@@ -223,7 +346,6 @@ class TcpPodTransport final : public PodTransport {
         const auto endpoints = resolver.resolve(asio::ip::tcp::v4(), host_, port_, ec);
         if (ec) {
             error = "解析吊舱 TCP 地址失败：" + ec.message();
-            next_reconnect_ = now + kTcpConnectRetryDelay;
             return false;
         }
 
@@ -254,18 +376,22 @@ class TcpPodTransport final : public PodTransport {
 
             ++connection_gen_;
             const std::uint64_t gen = connection_gen_;
-            rx_queue_.clear();
+            clear_rx();
             state_ = State::Connecting;
-            connect_started_ = now;
             received_any_data_ = false;
+            arm_state_timer(gen, kTcpConnectTimeout, [this, gen]() {
+                if (gen == connection_gen_ && state_ == State::Connecting) {
+                    drop_connection("连接吊舱 TCP 服务端超时", Clock::now(), kTcpConnectRetryDelay);
+                }
+            });
             socket_.async_connect(entry.endpoint(), [this, gen](const asio::error_code& connect_ec) {
                 on_connect(gen, connect_ec);
             });
+            static_cast<void>(now);
             return true;
         }
         error = std::string(bind_failed ? "绑定吊舱 TCP 本地地址失败：" : "连接吊舱 TCP 服务端失败：") +
                 "pod_local_ip=" + local_ip_ + " " + last_ec.message();
-        next_reconnect_ = now + kTcpConnectRetryDelay;
         return false;
     }
 
@@ -273,17 +399,23 @@ class TcpPodTransport final : public PodTransport {
         if (gen != connection_gen_ || ec == asio::error::operation_aborted) {
             return;
         }
+        state_timer_.cancel();
         if (!ec) {
             state_ = State::Connected;
-            connected_at_ = poll_now_;
+            connected_at_ = Clock::now();
             received_any_data_ = false;
-            stream_reset_ = true;
+            stream_reset_.store(true, std::memory_order_release);
             last_warn_error_.clear();
             SPDLOG_INFO("吊舱 TCP 已连接: pod_control_url=tcp://{}:{} pod_local_ip={}", host_, port_, local_ip_);
+            arm_state_timer(gen, kTcpFirstDataTimeout, [this, gen]() {
+                if (gen == connection_gen_ && state_ == State::Connected && !received_any_data_) {
+                    drop_connection("吊舱 TCP 建连后未收到遥测，断开重连", Clock::now(), kTcpReconnectDelay);
+                }
+            });
             start_async_read(gen);
             return;
         }
-        drop_connection("连接吊舱 TCP 服务端失败：" + ec.message(), poll_now_, kTcpConnectRetryDelay);
+        drop_connection("连接吊舱 TCP 服务端失败：" + ec.message(), Clock::now(), kTcpConnectRetryDelay);
     }
 
     void start_async_read(std::uint64_t gen) {
@@ -297,33 +429,62 @@ class TcpPodTransport final : public PodTransport {
             return;
         }
         if (!ec && size > 0) {
-            received_any_data_ = true;
-            if (rx_queue_.size() >= kMaxStreamRxChunks) {
-                rx_queue_.pop_front();
+            if (!received_any_data_) {
+                received_any_data_ = true;
+                state_timer_.cancel();
             }
-            rx_queue_.emplace_back(rx_buffer_.begin(), rx_buffer_.begin() + static_cast<std::ptrdiff_t>(size));
+            push_rx(PodFrame(rx_buffer_.begin(), rx_buffer_.begin() + static_cast<std::ptrdiff_t>(size)));
             start_async_read(gen);
             return;
         }
         const std::string reason = (ec == asio::error::eof || size == 0)
                                        ? std::string("吊舱 TCP 对端已断开，准备重连")
                                        : ("接收吊舱 TCP 数据失败：" + ec.message());
-        drop_connection(reason, poll_now_, kTcpReconnectDelay);
+        drop_connection(reason, Clock::now(), kTcpReconnectDelay);
     }
 
     void drop_connection(const std::string& reason, Clock::time_point now, Clock::duration retry_delay) {
         ++connection_gen_;
+        const std::uint64_t gen = connection_gen_;
         send_timer_.cancel();
+        state_timer_.cancel();
         if (socket_.is_open()) {
             asio::error_code ignored;
             socket_.close(ignored);
         }
-        rx_queue_.clear();
+        clear_rx();
         state_ = State::Disconnected;
         received_any_data_ = false;
-        stream_reset_ = true;
-        next_reconnect_ = now + retry_delay;
+        stream_reset_.store(true, std::memory_order_release);
         log_warn_throttled(reason, now);
+        if (started_) {
+            schedule_reconnect(gen, retry_delay);
+        }
+    }
+
+    void schedule_reconnect(std::uint64_t gen, Clock::duration delay) {
+        arm_state_timer(gen, delay, [this, gen]() {
+            if (!started_ || gen != connection_gen_ || state_ != State::Disconnected) {
+                return;
+            }
+            std::string error;
+            if (!connect_once(Clock::now(), error)) {
+                log_warn_throttled(error, Clock::now());
+                schedule_reconnect(gen, kTcpConnectRetryDelay);
+            }
+        });
+    }
+
+    template <typename Fn>
+    void arm_state_timer(std::uint64_t gen, Clock::duration delay, Fn&& handler) {
+        state_timer_.expires_after(delay);
+        state_timer_.async_wait(
+            [this, gen, fn = std::forward<Fn>(handler)](const asio::error_code& ec) {
+                if (ec == asio::error::operation_aborted || gen != connection_gen_) {
+                    return;
+                }
+                fn();
+            });
     }
 
     void log_warn_throttled(const std::string& message, Clock::time_point now) {
@@ -338,26 +499,21 @@ class TcpPodTransport final : public PodTransport {
     std::string port_;
     std::string local_ip_;
     asio::ip::address_v4 local_address_;
-    // io_ 必须先于依赖它的 socket_ 与 send_timer_ 声明，保证析构顺序安全。
-    asio::io_context io_;
     asio::ip::tcp::socket socket_{io_};
     asio::steady_timer send_timer_{io_};
+    asio::steady_timer state_timer_{io_};
     std::array<std::uint8_t, 4096> rx_buffer_{};
-    std::deque<PodFrame> rx_queue_;
     std::uint64_t connection_gen_ = 0;
     bool started_ = false;
     bool received_any_data_ = false;
-    bool stream_reset_ = false;
+    std::atomic<bool> stream_reset_{false};
     State state_ = State::Disconnected;
-    Clock::time_point poll_now_{};
-    Clock::time_point connect_started_{};
     Clock::time_point connected_at_{};
-    Clock::time_point next_reconnect_ = Clock::time_point::min();
     std::string last_warn_error_;
     Clock::time_point next_warn_log_ = Clock::time_point::min();
 };
 
-class SerialPodTransport final : public PodTransport {
+class SerialPodTransport final : public AsyncPodTransportBase {
    public:
     SerialPodTransport(std::string device, unsigned baud) : device_(std::move(device)), baud_(baud) {}
     ~SerialPodTransport() override { stop(); }
@@ -365,95 +521,80 @@ class SerialPodTransport final : public PodTransport {
     bool is_stream() const override { return true; }
 
     bool start(std::string& error) override {
-        if (port_.is_open()) {
+        if (io_running()) {
             return true;
         }
-        const auto now = Clock::now();
-        poll_now_ = now;
-        if (!open_port(now, error)) {
+        if (!open_port(Clock::now(), error)) {
             return false;
         }
         started_ = true;
+        start_io_thread();
         return true;
     }
 
-    void poll(Clock::time_point now) override {
-        if (!started_) {
-            return;
-        }
-        poll_now_ = now;
-        detail::poll_io(io_);
-        if (!port_.is_open() && now >= next_reconnect_) {
-            std::string error;
-            if (!open_port(now, error)) {
-                log_warn_throttled(error, now);
-            }
-        }
-    }
-
-    bool consume_stream_reset() override {
-        const bool reset = stream_reset_;
-        stream_reset_ = false;
-        return reset;
-    }
+    bool consume_stream_reset() override { return stream_reset_.exchange(false, std::memory_order_acq_rel); }
 
     bool send(const PodFrame& frame, std::string& error) override {
-        if (!port_.is_open()) {
+        if (!io_running()) {
             error = "吊舱串口链路未打开";
             return false;
         }
-        bool timed_out = false;
-        asio::error_code write_ec;
-        if (detail::write_all_with_timeout(io_, port_, send_timer_, frame, kSerialSendTimeout, timed_out, write_ec)) {
-            return true;
-        }
-        error = timed_out ? std::string("发送吊舱串口帧超时") : ("发送吊舱串口帧失败：" + write_ec.message());
-        if (port_.is_open()) {
-            drop_port(error, Clock::now());
-        }
-        return false;
-    }
-
-    bool receive(PodFrame& frame) override {
-        if (!port_.is_open()) {
+        auto promise = std::make_shared<std::promise<SendOutcome>>();
+        auto future = promise->get_future();
+        auto payload = std::make_shared<PodFrame>(frame);
+        asio::post(io_, [this, payload, promise]() {
+            if (!port_.is_open()) {
+                promise->set_value({false, "吊舱串口链路未打开"});
+                return;
+            }
+            const std::uint64_t gen = connection_gen_;
+            async_write_with_timeout(
+                port_, send_timer_, *payload, kSerialSendTimeout,
+                [this, gen, payload, promise](bool ok, bool timed_out, const asio::error_code& write_ec) {
+                    if (ok) {
+                        promise->set_value({true, {}});
+                        return;
+                    }
+                    std::string err = timed_out ? std::string("发送吊舱串口帧超时")
+                                                : ("发送吊舱串口帧失败：" + write_ec.message());
+                    if (gen == connection_gen_ && port_.is_open()) {
+                        drop_port(err, Clock::now());
+                    }
+                    promise->set_value({false, std::move(err)});
+                });
+        });
+        auto outcome = future.get();
+        if (!outcome.ok) {
+            error = std::move(outcome.error);
             return false;
         }
-        if (rx_queue_.empty()) {
-            poll_now_ = Clock::now();
-            detail::poll_io(io_);
-        }
-        if (rx_queue_.empty()) {
-            return false;
-        }
-        frame = std::move(rx_queue_.front());
-        rx_queue_.pop_front();
         return true;
     }
 
     void stop() override {
-        started_ = false;
-        ++connection_gen_;
-        send_timer_.cancel();
-        if (port_.is_open()) {
-            asio::error_code ignored;
-            port_.close(ignored);
-        }
-        detail::poll_io(io_);
-        rx_queue_.clear();
-        stream_reset_ = true;
-        last_warn_error_.clear();
+        stop_io_thread([this]() {
+            started_ = false;
+            ++connection_gen_;
+            send_timer_.cancel();
+            reconnect_timer_.cancel();
+            if (port_.is_open()) {
+                asio::error_code ignored;
+                port_.close(ignored);
+            }
+            stream_reset_.store(true, std::memory_order_release);
+            last_warn_error_.clear();
+        });
     }
 
    private:
-    bool open_port(Clock::time_point now, std::string& error) {
+    bool open_port(Clock::time_point /*now*/, std::string& error) {
         if (!detail::open_serial_raw_8n1(port_, device_, baud_, "吊舱串口", error)) {
-            next_reconnect_ = now + kSerialReconnectDelay;
             return false;
         }
         ++connection_gen_;
         const std::uint64_t gen = connection_gen_;
-        rx_queue_.clear();
-        stream_reset_ = true;
+        clear_rx();
+        stream_reset_.store(true, std::memory_order_release);
         last_warn_error_.clear();
         start_async_read(gen);
         SPDLOG_INFO("吊舱串口已打开: pod_control_url=serial://{}:{}", device_, baud_);
@@ -471,30 +612,45 @@ class SerialPodTransport final : public PodTransport {
             return;
         }
         if (!ec && size > 0) {
-            if (rx_queue_.size() >= kMaxStreamRxChunks) {
-                rx_queue_.pop_front();
-            }
-            rx_queue_.emplace_back(rx_buffer_.begin(), rx_buffer_.begin() + static_cast<std::ptrdiff_t>(size));
+            push_rx(PodFrame(rx_buffer_.begin(), rx_buffer_.begin() + static_cast<std::ptrdiff_t>(size)));
             start_async_read(gen);
             return;
         }
         const std::string reason = (ec == asio::error::eof || size == 0)
                                        ? std::string("吊舱串口已断开，准备重连")
                                        : ("接收吊舱串口数据失败：" + ec.message());
-        drop_port(reason, poll_now_);
+        drop_port(reason, Clock::now());
     }
 
     void drop_port(const std::string& reason, Clock::time_point now) {
         ++connection_gen_;
+        const std::uint64_t gen = connection_gen_;
         send_timer_.cancel();
+        reconnect_timer_.cancel();
         if (port_.is_open()) {
             asio::error_code ignored;
             port_.close(ignored);
         }
-        rx_queue_.clear();
-        stream_reset_ = true;
-        next_reconnect_ = now + kSerialReconnectDelay;
+        clear_rx();
+        stream_reset_.store(true, std::memory_order_release);
         log_warn_throttled(reason, now);
+        if (started_) {
+            schedule_reconnect(gen);
+        }
+    }
+
+    void schedule_reconnect(std::uint64_t gen) {
+        reconnect_timer_.expires_after(kSerialReconnectDelay);
+        reconnect_timer_.async_wait([this, gen](const asio::error_code& ec) {
+            if (ec == asio::error::operation_aborted || !started_ || gen != connection_gen_ || port_.is_open()) {
+                return;
+            }
+            std::string error;
+            if (!open_port(Clock::now(), error)) {
+                log_warn_throttled(error, Clock::now());
+                schedule_reconnect(gen);
+            }
+        });
     }
 
     void log_warn_throttled(const std::string& message, Clock::time_point now) {
@@ -507,17 +663,13 @@ class SerialPodTransport final : public PodTransport {
 
     std::string device_;
     unsigned baud_ = 0;
-    // io_ 必须先于依赖它的 port_ 与 send_timer_ 声明，保证析构顺序安全。
-    asio::io_context io_;
     asio::serial_port port_{io_};
     asio::steady_timer send_timer_{io_};
+    asio::steady_timer reconnect_timer_{io_};
     std::array<std::uint8_t, 4096> rx_buffer_{};
-    std::deque<PodFrame> rx_queue_;
     std::uint64_t connection_gen_ = 0;
     bool started_ = false;
-    bool stream_reset_ = false;
-    Clock::time_point poll_now_{};
-    Clock::time_point next_reconnect_ = Clock::time_point::min();
+    std::atomic<bool> stream_reset_{false};
     std::string last_warn_error_;
     Clock::time_point next_warn_log_ = Clock::time_point::min();
 };

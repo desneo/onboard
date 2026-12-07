@@ -12,11 +12,13 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -1378,6 +1380,59 @@ void test_serial() {
     }
 }
 
+void test_rx_notify_immediate_wakeup() {
+    const int master = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    require(master >= 0 && ::grantpt(master) == 0 && ::unlockpt(master) == 0, "创建异步通知测试伪终端失败");
+    const char* device = ::ptsname(master);
+    require(device != nullptr, "读取异步通知测试伪终端路径失败");
+
+    std::string error;
+    auto transport = make_pod_transport("serial://" + std::string(device) + ":230400", "", error);
+    require(transport != nullptr, "创建异步通知测试串口传输失败");
+    auto driver = make_pod_driver("aisheng-D75", std::move(transport), error);
+    require(driver != nullptr, "创建异步通知测试驱动失败");
+
+    std::mutex notify_mutex;
+    std::condition_variable notify_cv;
+    bool notified = false;
+    driver->set_rx_notify([&]() {
+        {
+            std::lock_guard<std::mutex> lock(notify_mutex);
+            notified = true;
+        }
+        notify_cv.notify_one();
+    });
+    require(driver->start(error), "启动异步通知测试驱动失败");
+
+    // 验证吊舱字节到达时独立 I/O 线程在远低于 200 ms 的延迟内触发 set_rx_notify 回调并立即解码最新帧
+    auto frame = aisheng_telemetry(true);
+    const auto start_at = Clock::now();
+    write_all_fd(master, frame.data(), frame.size(), "异步通知测试写入遥测帧失败");
+    {
+        std::unique_lock<std::mutex> lock(notify_mutex);
+        require(notify_cv.wait_for(lock, 200ms, [&]() { return notified; }),
+                "吊舱遥测到达未触发 set_rx_notify 回调");
+    }
+    const auto elapsed = Clock::now() - start_at;
+    require(elapsed < 100ms, "吊舱 set_rx_notify 唤醒延迟过高");
+
+    std::optional<plane::camera::PodTelemetry> telemetry;
+    const auto deadline = Clock::now() + 200ms;
+    while (!telemetry && Clock::now() < deadline) {
+        telemetry = driver->tick(Clock::now());
+        if (!telemetry) {
+            std::this_thread::sleep_for(2ms);
+        }
+    }
+    require(telemetry && telemetry->gimbal && telemetry->gimbal->yaw_deg == 7.0 &&
+                telemetry->gimbal->pitch_deg == -12.0,
+            "异步通知唤醒后未能立即解码最新吊舱遥测");
+
+    driver->stop();
+    driver->set_rx_notify({});
+    ::close(master);
+}
+
 }  // namespace
 
 int main() {
@@ -1392,5 +1447,6 @@ int main() {
     test_udp();
     test_tcp();
     test_serial();
+    test_rx_notify_immediate_wakeup();
     return 0;
 }

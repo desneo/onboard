@@ -50,5 +50,37 @@ int main() {
         logs.find("地面站链路状态: 已断开") == std::string::npos) {
         return 5;
     }
+
+    int own_events = 0;
+    event_bus.subscribe<plane::model::VehicleState>(
+        plane::state::events::kOwnStateChanged, [&](const plane::model::VehicleState&) { ++own_events; });
+
+    // 绑定直读 provider 后，own_state() 零中间拷贝直接返回最新源状态，且读取/源更新不产生多余日志或事件。
+    plane::model::VehicleState live_source;
+    live_source.planeId = "uav-self";
+    live_source.fcLinkState = "connected";
+    live_source.voltage_v = 24.5F;
+    store.set_own_state_provider([&]() { return live_source; });
+
+    for (int index = 1; index <= 50; ++index) {
+        live_source.vn_m_s = static_cast<float>(index);
+        live_source.yaw_deg = static_cast<float>(index) * 0.5F;
+    }
+    const auto snapshot = store.own_state();
+    if (own_events != 0 || snapshot.fcLinkState != "connected" || snapshot.vn_m_s != 50.0F ||
+        snapshot.yaw_deg != 25.0F || snapshot.voltage_v != 24.5F) {
+        return 6;
+    }
+
+    // 停止后自动解绑 provider，回退读取本地缓存。
+    store.stop();
+    plane::model::VehicleState fallback;
+    fallback.planeId = "uav-fallback";
+    fallback.fcLinkState = "disconnected";
+    fallback.voltage_v = 20.5F;
+    store.update_own_state(fallback);
+    if (own_events != 1 || store.own_state().planeId != "uav-fallback" || store.own_state().voltage_v != 20.5F) {
+        return 7;
+    }
     return 0;
 }

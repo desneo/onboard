@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 
@@ -54,6 +55,8 @@ class CameraControlModule final : public plane::core::IModule, public CameraCont
     std::unique_ptr<PodDriver> driver_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
+    bool rx_ready_ = false;
+    mutable std::shared_mutex state_mutex_;
     std::optional<model::PodState> state_;
     std::optional<PodGimbalState> gimbal_state_;
     bool tracking_valid_ = false;

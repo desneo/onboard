@@ -463,6 +463,7 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"communication.ack_max_retries", "comm_ack_max_retries"},
         {"communication.rx_queue_max", "comm_rx_queue_max"},
         {"flight_control.heartbeat_timeout_ms", "fc_heartbeat_timeout_ms"},
+        {"flight_control.telemetry_rate_hz", "fc_telemetry_rate_hz"},
         {"flight_control.route_speed_m_s", "fc_route_speed_m_s"},
         {"behavior_tree.tree_update_rate_hz", "bt_update_rate_hz"},
         {"behavior_tree.node_timeout_ms", "bt_node_timeout_ms"},
@@ -592,6 +593,12 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             out.comm_rx_queue_max = std::stoi(value);
         } else if (key == "fc_heartbeat_timeout_ms") {
             out.fc_heartbeat_timeout_ms = std::stoi(value);
+        } else if (key == "fc_telemetry_rate_hz") {
+            const int rate_hz = parse_positive_int(value);
+            if (rate_hz == 0) {
+                throw std::invalid_argument("flight_control.telemetry_rate_hz 必须为正整数");
+            }
+            out.fc_telemetry_rate_hz = rate_hz;
         } else if (key == "fc_route_speed_m_s") {
             out.fc_route_speed_m_s = std::stod(value);
         } else if (key == "bt_update_rate_hz") {
@@ -706,6 +713,7 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
     loaded.gimbal_degrees.reset();
     loaded.bt_update_rate_hz = 0;
     loaded.bt_mission_start_timeout_ms = 3000;
+    loaded.fc_telemetry_rate_hz = 30;
     loaded.midcourse_target_history_size = 0;
     loaded.midcourse_target_timeout_ms = 0;
     loaded.midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;

@@ -571,8 +571,24 @@ int main() {
         }
     }
     if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
-        config.bt_mission_start_timeout_ms != 3000) {
+        config.bt_mission_start_timeout_ms != 3000 || config.fc_telemetry_rate_hz != 30) {
         return 74;
+    }
+    if (!write_main("[flight_control]\ntelemetry_rate_hz = 50\n", tree_options) ||
+        !plane::core::load_config(path, config, &first) || config.fc_telemetry_rate_hz != 50) {
+        return 75;
+    }
+    for (const auto* invalid : {"0", "-10", "30.5", "30Hz", "", "9999999999999999999"}) {
+        if (!write_main(std::string("[flight_control]\ntelemetry_rate_hz = ") + invalid + '\n', tree_options)) {
+            return 76;
+        }
+        if (plane::core::load_config(path, config, &first) || config.fc_telemetry_rate_hz != 50) {
+            return 77;
+        }
+    }
+    if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
+        config.fc_telemetry_rate_hz != 30) {
+        return 78;
     }
     for (const auto member : {&RequiredOptions::pod_state_report_hz, &RequiredOptions::tree_update_rate_hz,
                               &RequiredOptions::target_history_size, &RequiredOptions::target_timeout_ms}) {

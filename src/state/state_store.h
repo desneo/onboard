@@ -1,6 +1,8 @@
 #pragma once
 
+#include <functional>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,11 +15,16 @@
 
 namespace plane::state {
 
-/// UAV 状态管理：本机、其他无人机与地面站链路的统一存储与查询（ARCHITECTURE §11）。
+/// UAV 状态管理：本机状态直读代理，以及友机与地面站链路的统一存储与查询（ARCHITECTURE §11）。
 class StateStore final : public plane::core::IModule, public StateStoreApi {
    public:
+    using OwnStateProvider = std::function<plane::model::VehicleState()>;
+
     StateStore(plane::core::EventBus& event_bus, const plane::core::AppConfig& config);
     ~StateStore() override;
+
+    /// 绑定本机最新状态源（通常为 FlightControlModule），使 own_state() 零中间拷贝直读。
+    void set_own_state_provider(OwnStateProvider provider);
 
     std::string name() const override;
     bool init() override;
@@ -37,7 +44,8 @@ class StateStore final : public plane::core::IModule, public StateStoreApi {
    private:
     plane::core::EventBus& event_bus_;
     std::mutex gcs_transition_mutex_;
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
+    OwnStateProvider own_state_provider_;
     plane::model::VehicleState own_;
     std::unordered_map<std::string, plane::model::VehicleState> peers_;
     bool gcs_connected_ = false;

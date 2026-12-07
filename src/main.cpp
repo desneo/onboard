@@ -70,9 +70,11 @@ int main(int argc, char** argv) {
     const plane::core::BuildInfo build_info = plane::core::current_build_info();
     SPDLOG_INFO("plane 程序启动: version={} git_hash={} build_type={}", build_info.version, build_info.git_hash,
                 build_info.build_type);
-    SPDLOG_INFO("运行配置: safeHeight_m={:.1f} state_report_period_ms={} is_sim={} flush_interval_ms={} log_level={}",
-                config.system_param.safeHeight_m, config.state_report_period_ms, config.is_sim ? "true" : "false",
-                config.log_flush_interval_ms, plane::core::log_level_name(config.log_level));
+    SPDLOG_INFO(
+        "运行配置: safeHeight_m={:.1f} state_report_period_ms={} fc_telemetry_rate_hz={} is_sim={} "
+        "flush_interval_ms={} log_level={}",
+        config.system_param.safeHeight_m, config.state_report_period_ms, config.fc_telemetry_rate_hz,
+        config.is_sim ? "true" : "false", config.log_flush_interval_ms, plane::core::log_level_name(config.log_level));
 
     plane::core::LogLevelWatcher log_level_watcher(config_path);
     log_level_watcher.start();
@@ -81,8 +83,9 @@ int main(int argc, char** argv) {
     event_bus.subscribe<plane::communication::CommunicationError>(
         plane::communication::events::kError,
         [](const plane::communication::CommunicationError& error) { SPDLOG_ERROR("通信错误事件: {}", error.detail); });
+    auto flight_control = std::make_unique<plane::flight_control::FlightControlModule>(event_bus, config);
     auto state_store = std::make_unique<plane::state::StateStore>(event_bus, config);
-    auto flight_control = std::make_unique<plane::flight_control::FlightControlModule>(event_bus, config, *state_store);
+    state_store->set_own_state_provider([fc = flight_control.get()]() { return fc->own_state(); });
     auto system_param_store = std::make_unique<plane::core::SystemParamStore>(event_bus, config);
     auto plugin_management = std::make_unique<plane::plugin::PluginManagement>();
     auto camera_control = std::make_unique<plane::camera::CameraControlModule>(config);
@@ -96,8 +99,8 @@ int main(int argc, char** argv) {
     auto state_monitor = std::make_unique<plane::state::StateMonitor>(event_bus, config, *communication);
 
     plane::core::Runtime runtime;
-    runtime.add_module(std::move(state_store));
     runtime.add_module(std::move(flight_control));
+    runtime.add_module(std::move(state_store));
     runtime.add_module(std::move(system_param_store));
     runtime.add_module(std::move(plugin_management));
     runtime.add_module(std::move(camera_control));

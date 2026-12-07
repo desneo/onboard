@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -51,6 +52,8 @@ class PodDriver {
     }
     /// 是否仍有待按节拍发送的离散控制帧（用于正常退出前短暂排空）。
     virtual bool has_pending_commands() const { return false; }
+    /// 注册收到新遥测数据时的异步唤醒回调（转发至底层传输层）。
+    virtual void set_rx_notify(std::function<void()> /*callback*/) {}
     virtual void stop() = 0;
 };
 

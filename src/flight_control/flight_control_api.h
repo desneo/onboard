@@ -142,6 +142,8 @@ class FlightControlApi {
 
     virtual std::string link_state() const = 0;
     virtual plane::flight_control::FlightStatus flight_status() const = 0;
+    /// 直接读取飞控模块维护的最新本机状态快照（零中间层拷贝）。
+    virtual plane::model::VehicleState own_state() const { return {}; }
 };
 
 }  // namespace plane::flight_control

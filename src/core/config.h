@@ -70,6 +70,7 @@ struct AppConfig {
     std::string fc_serial_device;
     int fc_serial_baud = 0;
     int fc_heartbeat_timeout_ms = 5000;
+    int fc_telemetry_rate_hz = 30;  ///< 飞控核心运动遥测（位置、NED 速度、欧拉角姿态）请求频率（Hz）。
     double fc_route_speed_m_s = 5.0;
 
     /// 是否仿真飞机：udp 链路且 fc_udp_url 端口处于当前 SITL 的 14580-14589，

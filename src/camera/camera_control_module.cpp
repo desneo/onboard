@@ -139,10 +139,22 @@ bool CameraControlModule::init() {
             driver_ = make_pod_driver(config_.pod_model, std::move(transport), error, std::move(forwarder));
         }
     }
-    state_.emplace();
-    state_->planeId = config_.plane_id;
-    state_->model = config_.pod_model;
-    state_->canMove = driver_ && driver_->can_move();
+    if (driver_) {
+        driver_->set_rx_notify([this]() {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                rx_ready_ = true;
+            }
+            wake_.notify_one();
+        });
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(state_mutex_);
+        state_.emplace();
+        state_->planeId = config_.plane_id;
+        state_->model = config_.pod_model;
+        state_->canMove = driver_ && driver_->can_move();
+    }
     if (!driver_) {
         set_control_error("吊舱控制无法使用：" + (error.empty() ? std::string("初始化失败") : std::move(error)));
     }
@@ -152,6 +164,7 @@ bool CameraControlModule::init() {
 bool CameraControlModule::start() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (driver_ && !running_) {
+        rx_ready_ = false;
         running_ = true;
         worker_ = std::thread(&CameraControlModule::worker_loop, this);
     }
@@ -162,6 +175,7 @@ void CameraControlModule::stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
+        rx_ready_ = false;
         commands_.clear();
         task_gimbal_active_ = false;
         task_gimbal_manual_override_ = false;
@@ -171,9 +185,15 @@ void CameraControlModule::stop() {
     if (worker_.joinable()) {
         worker_.join();
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    task_auto_lock_desired_.reset();
-    ++task_auto_lock_generation_;
+    if (driver_) {
+        driver_->set_rx_notify({});
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        task_auto_lock_desired_.reset();
+        ++task_auto_lock_generation_;
+    }
+    std::unique_lock<std::shared_mutex> state_lock(state_mutex_);
     gimbal_state_.reset();
     tracking_valid_ = false;
     if (state_) {
@@ -244,8 +264,11 @@ bool CameraControlModule::set_task_gimbal_angles(std::optional<TaskGimbalAngles>
         commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
                                        [](const auto& value) { return value.task_gimbal; }),
                         commands_.end());
-        if (tracking_valid_) {
-            return true;
+        {
+            std::shared_lock<std::shared_mutex> state_lock(state_mutex_);
+            if (tracking_valid_) {
+                return true;
+            }
         }
         if (angles) {
             if (!std::isfinite(angles->yaw_deg) || !std::isfinite(angles->pitch_deg)) {
@@ -296,7 +319,7 @@ void CameraControlModule::set_task_auto_lock_enabled(bool enabled) {
 }
 
 std::optional<model::PodState> CameraControlModule::pod_state() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(state_mutex_);
     auto result = state_;
     if (result && !control_error_.empty()) {
         result->fields["控制提示"] = control_error_;
@@ -305,17 +328,17 @@ std::optional<model::PodState> CameraControlModule::pod_state() const {
 }
 
 std::optional<PodGimbalState> CameraControlModule::gimbal_state() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(state_mutex_);
     return gimbal_state_;
 }
 
 bool CameraControlModule::tracking_valid() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(state_mutex_);
     return tracking_valid_;
 }
 
 void CameraControlModule::set_control_error(std::string error) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(state_mutex_);
     if (!error.empty() && error != control_error_) {
         SPDLOG_WARN("吊舱控制: pod_model={} {}", config_.pod_model, error);
     }
@@ -350,12 +373,13 @@ void CameraControlModule::worker_loop() {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             wake_.wait_for(lock, kWorkerPeriod, [this, &observed_task_auto_lock_generation]() {
-                return !running_ || !commands_.empty() ||
+                return !running_ || !commands_.empty() || rx_ready_ ||
                        task_auto_lock_generation_ != observed_task_auto_lock_generation;
             });
             if (!running_) {
                 break;
             }
+            rx_ready_ = false;
             commands.swap(commands_);
         }
         const auto now = Clock::now();
@@ -375,7 +399,7 @@ void CameraControlModule::worker_loop() {
             last_telemetry.reset();
             task_auto_lock_feedback_valid = false;
             {
-                std::lock_guard<std::mutex> lock(mutex_);
+                std::unique_lock<std::shared_mutex> state_lock(state_mutex_);
                 state_->connected = false;
                 state_->fields.clear();
                 gimbal_state_.reset();
@@ -389,6 +413,7 @@ void CameraControlModule::worker_loop() {
         for (const auto& input : commands) {
             if (input.task_gimbal) {
                 std::lock_guard<std::mutex> lock(mutex_);
+                std::shared_lock<std::shared_mutex> state_lock(state_mutex_);
                 if (!task_gimbal_active_ || task_gimbal_manual_override_ || tracking_valid_ ||
                     input.task_gimbal_generation != task_gimbal_generation_) {
                     continue;
@@ -464,25 +489,29 @@ void CameraControlModule::worker_loop() {
                                                            telemetry->tracking_valid};
                 task_auto_lock_feedback_valid = true;
                 ++task_auto_lock_feedback_sequence;
-                std::lock_guard<std::mutex> lock(mutex_);
-                state_->connected = true;
-                state_->timestamp_ms = core::now_ms();
-                tracking_valid_ = telemetry->tracking_valid;
-                if (tracking_valid_) {
+                const bool tracking_valid = telemetry->tracking_valid;
+                {
+                    std::unique_lock<std::shared_mutex> state_lock(state_mutex_);
+                    state_->connected = true;
+                    state_->timestamp_ms = core::now_ms();
+                    tracking_valid_ = tracking_valid;
+                    if (telemetry->gimbal) {
+                        gimbal_state_ = PodGimbalState{telemetry->gimbal->yaw_deg,
+                                                       telemetry->gimbal->pitch_deg,
+                                                       telemetry->gimbal->yaw_rate_deg_s,
+                                                       telemetry->gimbal->pitch_rate_deg_s,
+                                                       state_->timestamp_ms};
+                    } else {
+                        gimbal_state_.reset();
+                    }
+                    state_->fields = std::move(telemetry->fields);
+                }
+                if (tracking_valid) {
+                    std::lock_guard<std::mutex> lock(mutex_);
                     commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
                                                    [](const auto& value) { return value.task_gimbal; }),
                                     commands_.end());
                 }
-                if (telemetry->gimbal) {
-                    gimbal_state_ = PodGimbalState{telemetry->gimbal->yaw_deg,
-                                                   telemetry->gimbal->pitch_deg,
-                                                   telemetry->gimbal->yaw_rate_deg_s,
-                                                   telemetry->gimbal->pitch_rate_deg_s,
-                                                   state_->timestamp_ms};
-                } else {
-                    gimbal_state_.reset();
-                }
-                state_->fields = std::move(telemetry->fields);
             }
         }
 

@@ -19,6 +19,7 @@
 #include "flight_control/flight_control_events.h"
 #include "flight_control/terminal_guidance_diagnostics.h"
 #include "flight_control/terminal_guidance_protocol.h"
+#include "state/state_events.h"
 
 namespace plane::flight_control {
 
@@ -28,7 +29,6 @@ using plane::core::normalize_log_zero;
 namespace {
 
 constexpr int kMonitorIntervalMs = 200;
-constexpr int kStateIntervalMs = 100;
 constexpr int kOffboardIntervalMs = 50;
 constexpr int kOffboardRestartIntervalMs = 1000;
 constexpr int kWaitLogIntervalMs = 5000;
@@ -37,6 +37,7 @@ constexpr double kLandedStateRateHz = 2.0;
 // 场景 02 的机载 MAVLink 链路会按带宽压低遥测速率。
 constexpr double kSimLandedStateRateHz = 10.0;
 constexpr auto kLandedStateStreamRetryInterval = std::chrono::seconds(5);
+constexpr auto kMotionRateRetryInterval = std::chrono::seconds(5);
 constexpr double kPi = 3.14159265358979323846;
 
 template <typename Result>
@@ -112,11 +113,19 @@ bool is_alert_status_text_type(mavsdk::Telemetry::StatusTextType type) {
            type == Type::Emergency;
 }
 
+bool float_changed(float previous, float current) {
+    const bool prev_nan = std::isnan(previous);
+    const bool curr_nan = std::isnan(current);
+    if (prev_nan || curr_nan) {
+        return prev_nan != curr_nan;
+    }
+    return previous != current;
+}
+
 }  // namespace
 
-FlightControlModule::FlightControlModule(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
-                                         plane::state::StateStoreApi& state_store)
-    : event_bus_(event_bus), config_(config), state_store_(state_store) {}
+FlightControlModule::FlightControlModule(plane::core::EventBus& event_bus, const plane::core::AppConfig& config)
+    : event_bus_(event_bus), config_(config) {}
 
 FlightControlModule::~FlightControlModule() { stop(); }
 
@@ -153,12 +162,12 @@ bool FlightControlModule::start() {
         report_command_failed("飞控连接初始化失败: " + url + " (" + result_text(result) + ")");
         return false;
     }
-    SPDLOG_INFO("飞控连接参数: url={} fc_heartbeat_timeout_ms={}", url, config_.fc_heartbeat_timeout_ms);
+    SPDLOG_INFO("飞控连接参数: url={} fc_heartbeat_timeout_ms={} telemetry_rate_hz={}", url,
+                config_.fc_heartbeat_timeout_ms, config_.fc_telemetry_rate_hz);
 
     running_ = true;
     manual_takeover_thread_ = std::thread([this]() { manual_takeover_loop(); });
     monitor_thread_ = std::thread([this]() { monitor_loop(); });
-    state_thread_ = std::thread([this]() { state_loop(); });
     offboard_thread_ = std::thread([this]() { offboard_loop(); });
     SPDLOG_INFO("模块启动完成: {}", name());
     return true;
@@ -178,9 +187,6 @@ void FlightControlModule::stop() {
     clear_offboard();
     if (offboard_thread_.joinable()) {
         offboard_thread_.join();
-    }
-    if (state_thread_.joinable()) {
-        state_thread_.join();
     }
     if (monitor_thread_.joinable()) {
         monitor_thread_.join();
@@ -258,7 +264,7 @@ void FlightControlModule::action_failed(ManualTakeover::Action action) {
 }
 
 ManualTakeover::Evidence FlightControlModule::takeover_evidence_locked() const {
-    std::lock_guard<std::mutex> lock(cache_mutex_);
+    std::shared_lock<std::shared_mutex> lock(cache_mutex_);
     return {control_mission_total_ > 0 && cache_.mission_progress_updated >= mission_requested_at_ &&
             cache_.mission_total == control_mission_total_ && cache_.mission_current >= cache_.mission_total};
 }
@@ -338,6 +344,7 @@ void FlightControlModule::monitor_loop() {
             continue;
         }
         request_landed_state_stream_if_needed();
+        request_motion_telemetry_rates_if_needed();
         refresh_flight_control_params_cache_if_needed();
     }
 }
@@ -346,7 +353,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     system_ = system;
     const auto generation = ++connection_generation_;
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         cache_.position_updated = {};
     }
     // subscribe_is_connected 只保证通知后续变化；接入时系统可能已经连接，
@@ -377,7 +384,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
 
             std::uint64_t observed_link_generation = 0;
             {
-                std::lock_guard<std::mutex> lock(cache_mutex_);
+                std::unique_lock<std::shared_mutex> lock(cache_mutex_);
                 if (!connected_ || connection_generation_ != generation) return;
                 observed_link_generation = link_generation_;
             }
@@ -387,7 +394,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
                 const auto now = std::chrono::steady_clock::now();
                 bool should_log = false;
                 {
-                    std::lock_guard<std::mutex> lock(cache_mutex_);
+                    std::unique_lock<std::shared_mutex> lock(cache_mutex_);
                     if (connected_ && connection_generation_ == generation &&
                         link_generation_ == observed_link_generation &&
                         (last_terminal_guidance_invalid_log_ == std::chrono::steady_clock::time_point{} ||
@@ -409,7 +416,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
             bool changed = false;
             std::optional<float> relative_altitude_m;
             {
-                std::lock_guard<std::mutex> lock(cache_mutex_);
+                std::unique_lock<std::shared_mutex> lock(cache_mutex_);
                 if (!connected_ || connection_generation_ != generation ||
                     link_generation_ != observed_link_generation) {
                     return;
@@ -444,20 +451,23 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         });
     const bool connected = system_->is_connected();
     std::optional<plane::model::Alert> link_alert;
+    plane::model::VehicleState monitor_snapshot;
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         self_check_link_ = std::move(self_check_link);
         terminal_guidance_message_handle_ = terminal_guidance_handle;
         terminal_guidance_status_.reset();
         link_alert = update_link_state_locked(connected);
+        monitor_snapshot = build_own_state_locked();
     }
+    event_bus_.publish(plane::state::events::kOwnStateChanged, monitor_snapshot);
     publish_diagnostic(link_alert);
 
     telemetry_->subscribe_status_text([this, generation](mavsdk::Telemetry::StatusText value) {
         const std::string type_name(magic_enum::enum_name(value.type));
         std::optional<plane::model::Alert> diagnostic;
         {
-            std::lock_guard<std::mutex> lock(cache_mutex_);
+            std::unique_lock<std::shared_mutex> lock(cache_mutex_);
             if (!connected_ || connection_generation_ != generation) return;
             if (is_alert_status_text_type(value.type) && !value.text.empty()) {
                 cache_.last_alert_status_text_type = type_name;
@@ -474,7 +484,10 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
             return;
         }
         {
-            std::lock_guard<std::mutex> lock(cache_mutex_);
+            std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+            if (connection_generation_ != generation) {
+                return;
+            }
             cache_.latitude_deg = value.latitude_deg;
             cache_.longitude_deg = value.longitude_deg;
             cache_.relative_altitude_m = value.relative_altitude_m;
@@ -483,32 +496,72 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         }
         update_takeover_evidence();
     });
-    telemetry_->subscribe_home([this](mavsdk::Telemetry::Position value) {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+    telemetry_->subscribe_home([this, generation](mavsdk::Telemetry::Position value) {
+        if (connection_generation_ != generation) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (connection_generation_ != generation) {
+            return;
+        }
         cache_.home_latitude_deg = value.latitude_deg;
         cache_.home_longitude_deg = value.longitude_deg;
         cache_.home_relative_altitude_m = value.relative_altitude_m;
         cache_.home_absolute_altitude_m = value.absolute_altitude_m;
     });
-    telemetry_->subscribe_attitude_euler([this](mavsdk::Telemetry::EulerAngle value) {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+    telemetry_->subscribe_attitude_euler([this, generation](mavsdk::Telemetry::EulerAngle value) {
+        if (connection_generation_ != generation) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (connection_generation_ != generation) {
+            return;
+        }
         cache_.roll_deg = value.roll_deg;
         cache_.pitch_deg = value.pitch_deg;
         cache_.yaw_deg = value.yaw_deg;
     });
-    telemetry_->subscribe_velocity_ned([this](mavsdk::Telemetry::VelocityNed value) {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+    telemetry_->subscribe_velocity_ned([this, generation](mavsdk::Telemetry::VelocityNed value) {
+        if (connection_generation_ != generation) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (connection_generation_ != generation) {
+            return;
+        }
         cache_.vn_m_s = value.north_m_s;
         cache_.ve_m_s = value.east_m_s;
         cache_.vd_m_s = value.down_m_s;
     });
-    telemetry_->subscribe_fixedwing_metrics([this](mavsdk::Telemetry::FixedwingMetrics value) {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+    telemetry_->subscribe_fixedwing_metrics([this, generation](mavsdk::Telemetry::FixedwingMetrics value) {
+        if (connection_generation_ != generation) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (connection_generation_ != generation) {
+            return;
+        }
         cache_.airspeed_m_s = value.airspeed_m_s;
     });
-    telemetry_->subscribe_battery([this](mavsdk::Telemetry::Battery value) {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
-        cache_.voltage_v = value.voltage_v;
+    telemetry_->subscribe_battery([this, generation](mavsdk::Telemetry::Battery value) {
+        if (connection_generation_ != generation) {
+            return;
+        }
+        std::optional<plane::model::VehicleState> monitor_snapshot;
+        {
+            std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+            if (connection_generation_ != generation) {
+                return;
+            }
+            const bool changed = float_changed(cache_.voltage_v, value.voltage_v);
+            cache_.voltage_v = value.voltage_v;
+            if (changed) {
+                monitor_snapshot = build_own_state_locked();
+            }
+        }
+        if (monitor_snapshot) {
+            event_bus_.publish(plane::state::events::kOwnStateChanged, *monitor_snapshot);
+        }
     });
     telemetry_->subscribe_flight_mode([this, generation](mavsdk::Telemetry::FlightMode value) {
         mavsdk::Telemetry::FlightMode previous;
@@ -520,7 +573,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
             }
             const auto now = ManualTakeover::Clock::now();
             {
-                std::lock_guard<std::mutex> cache_lock(cache_mutex_);
+                std::unique_lock<std::shared_mutex> cache_lock(cache_mutex_);
                 previous = cache_.flight_mode;
                 cache_.flight_mode = value;
                 cache_.mode_updated = now;
@@ -537,7 +590,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     telemetry_->subscribe_armed([this, generation](bool value) {
         std::optional<plane::model::Alert> diagnostic;
         {
-            std::lock_guard<std::mutex> lock(cache_mutex_);
+            std::unique_lock<std::shared_mutex> lock(cache_mutex_);
             if (!connected_ || connection_generation_ != generation) {
                 return;
             }
@@ -550,7 +603,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     telemetry_->subscribe_landed_state([this, generation](mavsdk::Telemetry::LandedState value) {
         mavsdk::Telemetry::LandedState previous;
         {
-            std::lock_guard<std::mutex> lock(cache_mutex_);
+            std::unique_lock<std::shared_mutex> lock(cache_mutex_);
             if (!connected_ || connection_generation_ != generation) {
                 return;
             }
@@ -569,7 +622,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         }
         std::optional<plane::model::Alert> diagnostic;
         {
-            std::lock_guard<std::mutex> lock(cache_mutex_);
+            std::unique_lock<std::shared_mutex> lock(cache_mutex_);
             if (!connected_ || connection_generation_ != generation) {
                 return;
             }
@@ -584,7 +637,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
             return;
         }
         {
-            std::lock_guard<std::mutex> lock(cache_mutex_);
+            std::unique_lock<std::shared_mutex> lock(cache_mutex_);
             cache_.mission_current = value.current;
             cache_.mission_total = value.total;
             cache_.mission_progress_updated = ManualTakeover::Clock::now();
@@ -594,26 +647,30 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     });
     system_->subscribe_is_connected([this, generation](bool connected) {
         std::optional<plane::model::Alert> link_alert;
+        plane::model::VehicleState monitor_snapshot;
         {
             std::lock_guard<std::mutex> lock(control_mutex_);
             if (connection_generation_ != generation) {
                 return;
             }
             {
-                std::lock_guard<std::mutex> cache_lock(cache_mutex_);
+                std::unique_lock<std::shared_mutex> cache_lock(cache_mutex_);
                 link_alert = update_link_state_locked(connected);
+                if (!connected) {
+                    cache_.position_updated = {};
+                    cache_.mission_progress_updated = {};
+                }
+                monitor_snapshot = build_own_state_locked();
             }
             if (!connected) {
                 if (const auto deadline = manual_takeover_.deadline()) {
                     apply_takeover_result_locked(manual_takeover_.update({}, *deadline));
                 }
-                std::lock_guard<std::mutex> cache_lock(cache_mutex_);
-                cache_.position_updated = {};
-                cache_.mission_progress_updated = {};
             }
             manual_takeover_.reset_link();
             apply_takeover_result_locked({});
         }
+        event_bus_.publish(plane::state::events::kOwnStateChanged, monitor_snapshot);
         publish_diagnostic(link_alert);
         if (!connected) {
             invalidate_flight_control_params_cache("飞控连接中断");
@@ -627,6 +684,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     SPDLOG_INFO("飞控系统已接入: system_id={} connected={}", system_->get_system_id(), connected_ ? "true" : "false");
     SPDLOG_INFO("末制导状态订阅已建立: payload_type={}", terminal_protocol::kStatusPayloadType);
     request_landed_state_stream_if_needed();
+    request_motion_telemetry_rates_if_needed();
     refresh_flight_control_params_cache_if_needed();
 }
 
@@ -638,7 +696,7 @@ void FlightControlModule::detach_system() {
         std::lock_guard<std::mutex> lock(control_mutex_);
         ++connection_generation_;
         {
-            std::lock_guard<std::mutex> cache_lock(cache_mutex_);
+            std::unique_lock<std::shared_mutex> cache_lock(cache_mutex_);
             link_alert = update_link_state_locked(false);
             self_check_link = std::move(self_check_link_);
             terminal_guidance_handle = terminal_guidance_message_handle_;
@@ -665,8 +723,9 @@ void FlightControlModule::detach_system() {
         offboard_.reset();
     }
     invalidate_flight_control_params_cache("飞控系统已移除");
+    plane::model::VehicleState monitor_snapshot;
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         cache_.armed = false;
         cache_.in_air = false;
         cache_.mission_current = 0;
@@ -676,7 +735,9 @@ void FlightControlModule::detach_system() {
         cache_.last_alert_status_text_type.clear();
         cache_.last_alert_status_text.clear();
         cache_.last_alert_status_text_ms = 0;
+        monitor_snapshot = build_own_state_locked();
     }
+    event_bus_.publish(plane::state::events::kOwnStateChanged, monitor_snapshot);
     mission_.reset();
     param_.reset();
     telemetry_.reset();
@@ -705,13 +766,18 @@ std::optional<plane::model::Alert> FlightControlModule::update_link_state_locked
     cache_.last_alert_status_text.clear();
     cache_.last_alert_status_text_ms = 0;
     last_landed_state_stream_request_ = {};
+    last_motion_rate_request_ = {};
+    position_rate_configured_ = false;
+    velocity_rate_configured_ = false;
+    attitude_rate_configured_ = false;
+    motion_rates_logged_ = false;
     return diagnostic;
 }
 
 void FlightControlModule::request_landed_state_stream_if_needed() {
     const auto now = ManualTakeover::Clock::now();
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         if (!connected_ || self_check_action_) {
             return;
         }
@@ -728,6 +794,82 @@ void FlightControlModule::request_landed_state_stream_if_needed() {
             SPDLOG_WARN("请求飞控着地遥测失败（{}）", result_text(result));
         }
     });
+}
+
+void FlightControlModule::request_motion_telemetry_rates_if_needed() {
+    if (!telemetry_) {
+        return;
+    }
+    const auto now = ManualTakeover::Clock::now();
+    std::uint64_t generation = 0;
+    std::uint64_t link_gen = 0;
+    bool need_position = false;
+    bool need_velocity = false;
+    bool need_attitude = false;
+    {
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (!connected_ || self_check_action_) {
+            return;
+        }
+        need_position = !position_rate_configured_;
+        need_velocity = !velocity_rate_configured_;
+        need_attitude = !attitude_rate_configured_;
+        if (!need_position && !need_velocity && !need_attitude) {
+            return;
+        }
+        if (last_motion_rate_request_ != ManualTakeover::Clock::time_point{} &&
+            now - last_motion_rate_request_ < kMotionRateRetryInterval) {
+            return;
+        }
+        last_motion_rate_request_ = now;
+        generation = connection_generation_.load();
+        link_gen = link_generation_;
+    }
+
+    const int configured_rate_hz = config_.fc_telemetry_rate_hz > 0 ? config_.fc_telemetry_rate_hz : 30;
+    const double rate_hz = static_cast<double>(configured_rate_hz);
+    auto make_callback = [this, generation, link_gen, configured_rate_hz](const char* stream_name,
+                                                                          bool FlightControlModule::*flag) {
+        return [this, generation, link_gen, configured_rate_hz, stream_name, flag](mavsdk::Telemetry::Result result) {
+            if (!running_) {
+                return;
+            }
+            if (result != mavsdk::Telemetry::Result::Success) {
+                SPDLOG_WARN("请求飞控 {} 遥测速率失败: telemetry_rate_hz={} ({})", stream_name, configured_rate_hz,
+                            result_text(result));
+                return;
+            }
+            bool all_configured = false;
+            {
+                std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+                if (!connected_ || connection_generation_ != generation || link_generation_ != link_gen) {
+                    return;
+                }
+                this->*flag = true;
+                if (position_rate_configured_ && velocity_rate_configured_ && attitude_rate_configured_ &&
+                    !motion_rates_logged_) {
+                    motion_rates_logged_ = true;
+                    all_configured = true;
+                }
+            }
+            if (all_configured) {
+                SPDLOG_INFO("飞控运动遥测速率已设置: telemetry_rate_hz={} (position, velocity_ned, attitude_euler)",
+                            configured_rate_hz);
+            }
+        };
+    };
+
+    if (need_position) {
+        telemetry_->set_rate_position_async(rate_hz, make_callback("position", &FlightControlModule::position_rate_configured_));
+    }
+    if (need_velocity) {
+        telemetry_->set_rate_velocity_ned_async(
+            rate_hz, make_callback("velocity_ned", &FlightControlModule::velocity_rate_configured_));
+    }
+    if (need_attitude) {
+        telemetry_->set_rate_attitude_euler_async(
+            rate_hz, make_callback("attitude_euler", &FlightControlModule::attitude_rate_configured_));
+    }
 }
 
 void FlightControlModule::invalidate_flight_control_params_cache(const std::string& reason) {
@@ -797,35 +939,34 @@ void FlightControlModule::refresh_flight_control_params_cache_if_needed() {
         value.mpc_xy_vel_max, value.mpc_z_vel_max_up, value.mpc_z_vel_max_dn, value.mpc_acc_hor_max);
 }
 
-void FlightControlModule::state_loop() {
-    while (running_) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(kStateIntervalMs));
-        plane::model::VehicleState state;
-        state.planeId = config_.plane_id;
-        {
-            std::lock_guard<std::mutex> lock(cache_mutex_);
-            state.geoPos.latitude = cache_.latitude_deg;
-            state.geoPos.longitude = cache_.longitude_deg;
-            state.geoPos.height = cache_.relative_altitude_m;
-            state.geoPos.altitude = cache_.absolute_altitude_m;
-            state.startPos.latitude = cache_.home_latitude_deg;
-            state.startPos.longitude = cache_.home_longitude_deg;
-            state.startPos.height = cache_.home_relative_altitude_m;
-            state.startPos.altitude = cache_.home_absolute_altitude_m;
-            state.roll_deg = cache_.roll_deg;
-            state.pitch_deg = cache_.pitch_deg;
-            state.yaw_deg = cache_.yaw_deg;
-            state.vn_m_s = cache_.vn_m_s;
-            state.ve_m_s = cache_.ve_m_s;
-            state.vd_m_s = cache_.vd_m_s;
-            state.airspeed_m_s = cache_.airspeed_m_s;
-            state.voltage_v = cache_.voltage_v;
-            state.flightMode = std::string(magic_enum::enum_name(cache_.flight_mode));
-            state.fcLinkState = connected_ ? "connected" : "disconnected";
-            state.inair = cache_.in_air;
-        }
-        state_store_.update_own_state(state);
-    }
+plane::model::VehicleState FlightControlModule::build_own_state_locked() const {
+    plane::model::VehicleState state;
+    state.planeId = config_.plane_id;
+    state.geoPos.latitude = cache_.latitude_deg;
+    state.geoPos.longitude = cache_.longitude_deg;
+    state.geoPos.height = cache_.relative_altitude_m;
+    state.geoPos.altitude = cache_.absolute_altitude_m;
+    state.startPos.latitude = cache_.home_latitude_deg;
+    state.startPos.longitude = cache_.home_longitude_deg;
+    state.startPos.height = cache_.home_relative_altitude_m;
+    state.startPos.altitude = cache_.home_absolute_altitude_m;
+    state.roll_deg = cache_.roll_deg;
+    state.pitch_deg = cache_.pitch_deg;
+    state.yaw_deg = cache_.yaw_deg;
+    state.vn_m_s = cache_.vn_m_s;
+    state.ve_m_s = cache_.ve_m_s;
+    state.vd_m_s = cache_.vd_m_s;
+    state.airspeed_m_s = cache_.airspeed_m_s;
+    state.voltage_v = cache_.voltage_v;
+    state.flightMode = std::string(magic_enum::enum_name(cache_.flight_mode));
+    state.fcLinkState = connected_ ? "connected" : "disconnected";
+    state.inair = cache_.in_air;
+    return state;
+}
+
+plane::model::VehicleState FlightControlModule::own_state() const {
+    std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+    return build_own_state_locked();
 }
 
 void FlightControlModule::offboard_loop() {
@@ -909,7 +1050,7 @@ SelfCheckArmResult FlightControlModule::run_self_check_action(const FlightStatus
                                                              const std::atomic<bool>* active, std::string& error) {
     std::shared_ptr<mavsdk::MavlinkPassthrough> link;
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         if (self_check_action_) {
             error = "自检飞控指令仍在下发";
             report_command_failed(error);
@@ -939,7 +1080,7 @@ SelfCheckArmResult FlightControlModule::run_self_check_action(const FlightStatus
     const auto result = link->send_command_long(command);
 
     SelfCheckAction action = [&]() {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         SelfCheckAction completed = std::move(*self_check_action_);
         self_check_action_.reset();
         return completed;
@@ -1006,7 +1147,7 @@ bool FlightControlModule::allow_outgoing_message(const mavlink_message_t& messag
         return control_can_advance() || !is_flight_output(message);
     }
 
-    std::lock_guard<std::mutex> lock(cache_mutex_);
+    std::unique_lock<std::shared_mutex> lock(cache_mutex_);
     if (!self_check_action_) {
         return control_can_advance();
     }
@@ -1049,7 +1190,7 @@ bool FlightControlModule::takeoff(float height_m, std::string& error) {
         return false;
     }
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         cache_.takeoff_altitude_m = height_m;
     }
     SPDLOG_INFO("下发飞控指令成功: 起飞（Takeoff） height_m={:.1f}", height_m);
@@ -1139,7 +1280,7 @@ bool FlightControlModule::upload_and_start_mission(const std::vector<plane::mode
     // MAVSDK 在新任务上传/启动完成前仍可能保留上一条任务的完成进度。
     // 先清空缓存，避免 MissionNode 将旧的 current == total 误判为本次任务已完成。
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         cache_.mission_current = 0;
         cache_.mission_total = 0;
         cache_.mission_progress_updated = {};
@@ -1168,7 +1309,7 @@ bool FlightControlModule::upload_and_start_mission(const std::vector<plane::mode
                 points.size(), normalize_log_zero(config_.fc_route_speed_m_s, 2),
                 fly_through ? "true" : "false");
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         cache_.mission_current = 0;
         cache_.mission_total = 0;
         cache_.mission_progress_updated = {};
@@ -1189,7 +1330,7 @@ bool FlightControlModule::upload_and_start_mission(const std::vector<plane::mode
     // start_mission_async 返回前可能还没有收到新任务的首个进度回调。此处再次
     // 建立本次任务的初始进度，确保紧随其后的行为树 tick 必须等待新任务推进。
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         if (cache_.mission_progress_updated == ManualTakeover::Clock::time_point{}) {
             cache_.mission_current = 0;
             cache_.mission_total = static_cast<int>(points.size());
@@ -1316,7 +1457,7 @@ bool FlightControlModule::set_attitude(const AttitudeSetpoint& command, std::str
 
     bool telemetry_offboard = false;
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
+        std::shared_lock<std::shared_mutex> lock(cache_mutex_);
         telemetry_offboard = cache_.flight_mode == mavsdk::Telemetry::FlightMode::Offboard;
     }
 
@@ -1373,7 +1514,7 @@ bool FlightControlModule::get_cached_flight_control_params(FlightControlParams& 
 }
 
 std::optional<TerminalGuidanceStatus> FlightControlModule::terminal_guidance_status() const {
-    std::lock_guard<std::mutex> lock(cache_mutex_);
+    std::shared_lock<std::shared_mutex> lock(cache_mutex_);
     if (!connected_ || !terminal_guidance_status_ ||
         !terminal_guidance_status_belongs_to_link(*terminal_guidance_status_, link_generation_)) {
         return std::nullopt;
@@ -1383,7 +1524,7 @@ std::optional<TerminalGuidanceStatus> FlightControlModule::terminal_guidance_sta
 
 bool FlightControlModule::send_terminal_guidance_command(
     std::uint8_t desired_state, std::optional<std::uint64_t> expected_link_generation, std::string& error) {
-    std::lock_guard<std::mutex> lock(cache_mutex_);
+    std::unique_lock<std::shared_mutex> lock(cache_mutex_);
     if (!connected_ || !self_check_link_) {
         error = "飞控未连接";
         return false;
@@ -1479,7 +1620,7 @@ void FlightControlModule::clear_offboard() {
 std::string FlightControlModule::link_state() const { return connected_ ? "connected" : "disconnected"; }
 
 plane::flight_control::FlightStatus FlightControlModule::flight_status() const {
-    std::lock_guard<std::mutex> lock(cache_mutex_);
+    std::shared_lock<std::shared_mutex> lock(cache_mutex_);
     return flight_status_locked();
 }
 

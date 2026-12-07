@@ -408,6 +408,7 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | 配置 | 说明 |
 | --- | --- |
 | `flight_control.heartbeat_timeout_ms` | MAVSDK 心跳超时 |
+| `flight_control.telemetry_rate_hz` | 飞控核心运动遥测（`position`、`velocity_ned`、`attitude_euler`）请求频率，正整数，默认 30 Hz |
 | `flight_control.route_speed_m_s` | 航点、航线以及航线开始前临时高度航点的速度 |
 | `behavior_tree.tree_update_rate_hz` | 行为树刷新频率，必填正整数，随包配置为 20 Hz |
 | `behavior_tree.node_timeout_ms` | 普通行为树节点的统一超时（默认 600000 ms），包括起飞和航线前高度调整。Route 正式航线阶段持续等待飞控任务进度完成 |

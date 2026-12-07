@@ -101,6 +101,8 @@ Midcourse Controller 通过 Camera Control 声明任务自动锁定期望：按 
   执行引擎通过自检节点确认两次飞控状态，调度器按飞行指令 ID 上报 `SelfCheckResult`。
   Flight Control 请求 PX4 发送 `EXTENDED_SYS_STATE`，用于确认当前连接中的着地状态。
   实机请求 2 Hz，SITL 请求 10 Hz 以适应仿真 MAVLink 链路的限速。
+  同时，Flight Control 在连接后按 `[flight_control].telemetry_rate_hz`（默认 30 Hz）异步请求 `position`、`velocity_ned` 与 `attitude_euler` 核心运动遥测流，并在连接重建或设置失败时按周期重试。
+  Flight Control 直接作为本机状态的唯一真源（`std::shared_mutex` 读共享／写独占），遥测回调原地更新缓存字段；`StateStore` 通过直读回调代理返回最新本机快照，无双份拷贝或周期同步线程。仅在电压或飞控连接状态变化时发布 `kOwnStateChanged` 通知 `StateMonitor`，对外状态上报由 Communication 按 `[system].state_report_period_ms` 独立拉取。
 - Task Scheduler 不创建 BehaviorTree，也不直接控制 PX4。
 - Task Execution Engine 可同步调用 Flight Control、State 和 Camera Control 能力。
 - Task 不包含 Command 序列，GCS 不定义机载 BehaviorTree。
@@ -150,7 +152,7 @@ Camera Control 同时保存艾晟和中科最新有效偏航／俯仰角、角�
 恢复时记录一次结果，不向 `PodState` 添加转发状态。
 
 吊舱传输层和状态帧转发器底层统一基于 Standalone Asio（纯头文件依赖 `plane::asio`，封装在 `src/camera` 内）。
-吊舱传输工厂识别 `udp://<主机>:<端口>`、`tcp://<主机>:<端口>` 与 `serial:///绝对设备路径:<波特率>`。UDP 型号注入周期会话保活；
+吊舱传输工厂识别 `udp://<主机>:<端口>`、`tcp://<主机>:<端口>` 与 `serial:///绝对设备路径:<波特率>`；每条传输链路内部由 1 条专用 Asio I/O 线程串行驱动异步接收、超时发送与断线重连，收到新字节后通过 `set_rx_notify` 立即唤醒 `CameraControlModule` 工作线程解码更新快照（独立 `std::shared_mutex` 保护），对外仍由 Communication 按 `camera.pod_state_report_hz` 低频拉取上报。UDP 型号注入周期会话保活；
 艾晟 TCP 客户端启用 `TCP_NODELAY` 与 `SO_KEEPALIVE`，主动建连即接收 104 字节遥测流，不发送 `0x00` 心跳，并在对端断开、
 建连失败或遥测超时时自动重连并清空流缓存。TCP 与 UDP transport 在连接远端前均绑定预置的 IPv4 `pod_local_ip`
 和系统分配的临时端口，系统网络负责在 RK3588 网口上持久化该地址；地址缺失、非法或绑定失败只使 Camera Control
