@@ -593,8 +593,11 @@ int main() {
         require(controller.begin("log-target", store.gcs_target_revision(), error), "缺省航向日志会话启动失败");
         publish_session_history();
         tick(1003);
-        require_fields(sink->matching("::update 输出:").back().text,
-                       {"mode=VelocityAcceleration", "an_m_s2=0.01", "ae_m_s2=0.49", "yaw_rad=nullopt", "返回值=true"});
+        const auto velocity_accel_output = sink->matching("::update 输出:").back().text;
+        require_fields(velocity_accel_output,
+                       {"mode=Velocity", "VelocityCommand{", "accel_feedforward_m_s2=[0.01, 0.49, 0.00]",
+                        "yaw={mode=None}", "返回值=true"});
+        require(velocity_accel_output.find("-0.00") == std::string::npos, "前馈加速度两位小数日志不应保留负零");
         require(flight.last_velocity && std::abs(flight.last_velocity->yaw_deg - 42.0) < 1e-6,
                 "VelocityAcceleration 模式缺省航向未回退本机当前航向并下发纯速度");
         require_update_pairs(*sink, {1'000'000, 1'001'000, 1'001'001, 1'001'002, 1'001'003});

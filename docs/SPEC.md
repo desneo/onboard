@@ -1,460 +1,326 @@
 # 产品规格
 
-> 本文定义系统必须满足的业务能力、行为和边界，不描述具体代码结构。当前实现与使用方法见
-> [`../README.md`](../README.md)，实现约束见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，验收场景见
-> [`TESTING.md`](TESTING.md)。
+> 本文定义机载系统必须满足的业务能力、行为规则与职责边界。构建打包、服务运维与配置速查见 [`../README.md`](../README.md)，
+> 架构与实现约束见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，测试与验收场景见 [`TESTING.md`](TESTING.md)。
 
-## 1. 系统定位
+## 1. 系统定位与边界
 
-本系统是运行在无人机机载计算平台上的自主任务控制中心，负责：
+本系统是运行在无人机机载计算平台上的自主任务控制中心，核心职责包括：
 
-- 连接 PX4 飞控并执行飞行动作；
-- 管理本机、友机、地面站链路、任务和目标状态；
-- 接收并执行地面站指令和任务；
-- 编排反无人机任务；
-- 与地面站及其他无人机通信；
-- 上报运行状态和安全告警。
+- 连接 PX4 飞控并执行解锁、起降、航点航线及 Offboard 飞行控制；
+- 维护本机、友机、地面站链路、任务及外部目标航迹状态；
+- 接收并执行地面站下发的飞行指令、吊舱控制指令与自主任务；
+- 编排反无人机任务（目标门控、中制导解算、两轴云台引导及与飞控末制导交班）；
+- 接入导引头控制与遥测，并按配置转发导引头原始状态帧；
+- 与地面站及其他无人机通信，上报运行遥测、任务状态与诊断安全告警。
 
-系统不实现飞控固件、地面站、摄像头驱动或中制导算法本身；中制导算法作为可信预编译库集成。
+系统职责边界约定如下：
 
-吊舱视频流中的检测和跟踪由导引头实现。机载程序完全移除 Perception 及图像相关能力，
-不承担取图、图像预处理、视觉检测跟踪、图像推理或视频推流职责。
+- 本系统不实现飞控固件、地面站软件、摄像头底层驱动、飞控内部末制导算法或中制导核心算法本身；中制导算法以可信预编译库形式集成。
+- 吊舱视频流中的目标检测与跟踪由导引头硬件独立完成；机载系统不承担图像采集、图像预处理、目标检测跟踪、图像推理、画面叠加或视频编码推流职责，启动与部署也不依赖视觉模型或媒体运行库。
 
 ## 2. 运行环境
 
-- 操作系统：Ubuntu 22.04；
-- CPU 架构：x86_64、ARM64；
-- 首要硬件平台：RK3588；
-- 第一版本飞控：PX4；
-- 飞控 UDP 连接默认使用场景 02 的 API/Offboard 端口 `14580`～`14589`；兼容旧 onboard payload
-  配置的 `14280`～`14289`。连接端口位于上述任一范围时判定为仿真飞机，
-  判定结果通过 `AgentInfo.isSim` 上报。
+- **操作系统与硬件平台**：Ubuntu 22.04，支持 `x86_64` 与 `ARM64` 架构，首要目标硬件平台为 RK3588，第一版本配套飞控为 PX4。
+- **仿真身份判定**：飞控 UDP 连接端口位于 `14580`～`14589` 或兼容端口 `14280`～`14289` 时判定为仿真飞机（`AgentInfo.isSim = true`），自动禁用低电压告警，并持续向飞控发送地面站心跳以满足 PX4 GCS 预检；其余连接保持机载伴随计算机心跳身份。
+- **运行日志与轮转**：主日志直接写入 `logs/plane.log`（不按日期建子目录，重启后追加）；单文件达到 `50 MB` 后按序号轮转为 `plane.1.log`～`plane.5.log`，最多保留 `5` 个历史文件，超出时淘汰最旧文件。
+- **日志级别热加载**：全局日志级别由 `[logging].level` 配置，默认 `info`，支持 `trace`、`debug`、`info`、`warn`、`error`、`critical`、`off`；运行期修改保存 `config/plane.ini` 后自动热加载生效，文件不可读或取值非法时保留当前有效级别（恢复合法后继续热加载），其余配置项修改均须重启生效。
+- **日志落盘策略**：常规日志按 `[logging].flush_interval_ms`（默认 `1000` ms，必填正整数，非法值拒绝加载并保留原有效配置）周期落盘，无后续新日志写入时也按周期落盘已有内容；告警（`[warn]`、`[error]`）、任务/指令/自检终态（完成、失败、中止）摘要及正常退出前均立即落盘。
+  日志编码与小数位格式见 [`ARCHITECTURE.md#71-基本规范`](ARCHITECTURE.md#71-基本规范)。
+- **行为树调度频率**：`[behavior_tree].tree_update_rate_hz` 指定行为树刷新频率，必填正整数（单位 Hz，随包 `20` Hz）。
 
-运行主日志默认直接写入 `logs/plane.log`，不按日期创建子目录；重启后追加。
-单文件达到 50 MB 后按序号轮转，历史文件为 `plane.1.log` 至 `plane.5.log`，超过保留数量淘汰最旧文件。
-全局日志级别由 `[logging].level` 配置，默认 `info`，支持 `trace`、`debug`、`info`、`warn`、
-`error`、`critical` 和 `off`。程序运行中保存 `config/plane.ini` 后，文件日志和前台控制台须自动应用
-新级别；配置文件不可读或级别非法时保留当前有效级别，恢复合法后继续热加载。其他配置修改后须重启生效。
-普通 `[info]` 日志按 `[logging].flush_interval_ms` 周期批量刷新，默认 1000 ms，须为正整数；
-非法值导致配置加载失败并保留原有效配置。没有后续日志时也须按周期刷新已有内容。
-`[warn]`、`[error]` 和任务、指令、自检的成功、失败、中止结束摘要立即刷新。
-前台与 `--no-console` 模式使用相同策略；正常退出前刷新剩余日志。
-这里的刷新指 `fflush`，使内容进入系统文件缓存并可被 `tail` 读取，不提供 `fsync` 的断电持久化保证。
+### 2.1 机群部署与配置校验
 
-本项目人工编写的机载和 `gcs_sim` 日志摘要中，经纬度固定显示 6 位小数，高度固定显示 1 位小数，电压、速度、
-加速度、角度、角速度和 `eta_seconds` 固定显示 2 位小数；四元数固定显示 4 位小数，
-`thrust_body` 固定显示 3 位小数。显示时舍入；速度、加速度、角度、角速度、`eta_seconds`、四元数和
-`thrust_body` 舍入为零时不保留负号。
-协议 JSON、遥测报文、告警详情和业务计算沿用原始数据及其格式。
-
-`[behavior_tree].tree_update_rate_hz` 指定行为树刷新频率，必填正整数，单位为 Hz。
-起飞、降落、返航、高度调整、航点和航线节点按 `5 × tree_update_rate_hz` 次 tick 记录一次运行进度。
-各节点分别从本次进入时开始计数，进入节点的 tick 计为第 1 次。
-起飞运行和完成时记录本机状态缓存中的相对高度 `geoPos.height` 和海拔 `geoPos.altitude`。
-飞控未连接或高度数值无效时显示「位置遥测不可用」。已连接且首个位置样本尚未写入时，显示缓存中的高度。
-航点进度以 `10/100` 形式显示当前正在飞向的航点序号和总数，序号从 1 开始。尚未观测到飞控进入 `Mission` 模式前提示等待进入 `Mission` 模式及当前 `flight_mode`；进入 `Mission` 模式后收到飞控进度前提示等待遥测。
-飞控每次收到 `MissionProgress` 回调时，记录 MAVSDK 原始字段 `current` 和 `total`。
-飞控动作节点的结果日志记录执行结果，运行和结果日志均省略计时和 tick 次数。发生超时仍记录触发阈值。
-
-### 2.1 机群部署
-
-- 同一机群的板卡须能共用一份运行包和主配置。主配置的 `[deployment].profile` 必填且非空，
-  随包默认选择场景 02 的 D75 平台式导引头（艾晟 `aisheng-d75`，安装直径 75 mm）仿真预置。只运行一架飞机时，也使用包含该飞机的预置。
-- 每次部署以完整运行包为唯一来源，部署配置从包内生成，预置须以包内相对路径引用实际随包文件。
-  部署不读取或继承板端已有配置；程序、`lib/`（核心动态库与 `lib/midcourse_algorithm.ini`）、脚本、主配置、`config/seekers/*.ini`、Zenoh 原生配置和全部预置全量同步，
-  包外遗留部署文件删除，只保留运行目录的 `logs/` 及其中的 core。回退备份不作为配置来源。
-- 完整运行包和配置引用必须在停止现有板端程序前校验，包无效时不得继续部署。
-- 预置以飞机 ID 为节名，每架飞机配置唯一的板卡 IPv4 地址和飞控 URL，可配置吊舱型号、视频流地址、
-  控制地址、吊舱通信本地源 IPv4，以及导引头状态原始帧转发开关和目的端点。启动时根据本机启用的
-  非回环网卡 IPv4 地址与 `board_ip` 唯一确定本机配置，
-  `pod_local_ip` 不参与飞机身份匹配。
-- 预置可用 `[groundstation]` 的 `ip` 配置一个地面站单播 IPv4，地址须与所有板卡地址不同。机载监听本机 `board_ip` 的 TCP `7447` 端口，主动连接配置的地面站和所有其他飞机。连接列表先列地面站，再按 IPv4 数值升序列出友机，跳过本机。
-- 飞机身份、飞控和吊舱连接只从预置读取，Zenoh TCP 连接和监听端点由预置统一生成。
-  仅有本机且地面站地址缺省时，连接列表由 Zenoh 原生配置处理。
-- 主配置或预置无法读取、`profile` 缺失或为空、预置的飞机 ID 或板卡 IP 重复、必填项无效、
-  无法匹配或匹配多架飞机时，程序记录原因并在启动飞控和 Zenoh 前退出。
-- 吊舱控制链路支持 `tcp://<主机>:<端口>`、`udp://<主机>:<端口>` 与 `serial:///绝对设备路径:<波特率>`。
-  TCP 与 UDP 吊舱均必须配置 `pod_local_ip` 作为本地源 IPv4，并绑定系统分配的临时源端口；串口吊舱不要求 `pod_local_ip`。
-  `pod_local_ip` 由 RK3588 的 Ubuntu 网络配置预先添加到对应网口；缺失、格式非法或绑定失败时只禁用吊舱控制，
-  记录中文提示并在 `PodState` 中保持断开，不影响飞控、Zenoh 和其他模块启动。
-- `pod_status_forward_enabled` 缺省为 `false`。启用时 `pod_status_forward_url` 必填，且必须为
-  `udp://<单播 IPv4>:<端口>` 或 `serial:///绝对设备路径:<波特率>`。非法值导致配置加载失败；
-  运行时目的地址不可用只使转发降级并重试，不影响其他模块。
+- **运行包唯一来源与前置校验**：同一机群共用一份完整运行包与主配置 `config/plane.ini`，`[deployment].profile`
+  必填且非空（随包默认艾晟 D75 仿真预置，单机运行同样使用预置）。停止现网板端程序前必须先校验完整运行包及包内
+  相对路径引用的有效性，校验未通过时禁止继续部署。
+- **全量覆盖同步**：每次部署以本次运行包为唯一来源，全量覆盖程序、`lib/`（核心动态库与 `lib/midcourse_algorithm.ini`）、
+  运维脚本、主配置、`config/seekers/*.ini`、Zenoh 原生配置与全部预置并清理包外遗留文件，仅保留运行目录下的 `logs/`
+  （含 `logs/core/`），不读取或继承板端旧配置。部署交付规范见 [`ARCHITECTURE.md#8-验证与交付`](ARCHITECTURE.md#8-验证与交付)。
+- **身份匹配与致命校验**：预置以飞机 ID 为节名，每架飞机配置唯一 `board_ip` 与 `fc_url`，可选配置 `pod_model`、
+  视频流地址、吊舱控制地址、`pod_local_ip` 及导引头状态转发项。启动时按本机已启用非回环网卡 IPv4 与 `board_ip`
+  唯一匹配飞机身份（`pod_local_ip` 不参与飞机身份匹配）。主配置或预置不可读、`profile` 缺失/为空、飞机 ID 或
+  `board_ip` 重复、必填项非法、未匹配到飞机或匹配多架飞机时，记录原因并在启动飞控与通信前致命退出。
+- **通信拓扑生成**：预置 `[groundstation].ip` 可配置一个与所有 `board_ip` 不同的地面站单播 IPv4。机载监听本机
+  `board_ip:7447`（TCP），按“地面站优先、其余友机按 IPv4 数值升序（跳过本机）”自动生成主动连接列表；仅单机且未配
+  地面站 IP 时交由 Zenoh 原生配置处理。
+- **吊舱源地址绑定与局部降级**：吊舱控制地址支持 `tcp://<主机>:<端口>`、`udp://<主机>:<端口>` 与
+  `serial:///绝对设备路径:<波特率>`。TCP 与 UDP 吊舱必须配置预先绑在网口上的 `pod_local_ip` 作为本地源 IPv4
+  （系统分配临时源端口），串口吊舱不要求；`pod_local_ip` 缺失、格式非法或绑定失败时仅禁用吊舱控制，保持
+  `PodState.connected = false` 并在 `PodState.fields["控制提示"]` 写入原因，不影响飞控与通信启动。
+- **导引头原始帧转发配置**：`pod_status_forward_enabled` 默认 `false`；设为 `true` 时 `pod_status_forward_url`
+  必填且须为 `udp://<单播 IPv4>:<端口>` 或 `serial:///绝对设备路径:<波特率>`。配置非法拒绝启动；运行期目的端不可达
+  时仅使转发降级并每 `1` 秒重试恢复，不影响其他模块。
 
 ### 2.2 开机自启和故障恢复
 
-- 运行包支持在板端安装和卸载自启服务。安装时将板端时区设为 `Asia/Shanghai`（UTC+8 北京时间），设置失败时警告并继续安装；随后启动服务并登记开机自启，服务最早在系统开机满 10 秒时运行。卸载服务不恢复安装前的时区。
-- 随包脚本支持后台服务和前台运行。主动停止服务取消待执行的重启，保留下一次开机自启。服务停止后可直接前台运行，应用日志同时输出到终端和日志文件。后台服务的应用日志只写日志文件。
-- 启动脚本在前台、后台服务和 systemd 启动时检查时区名称。时区不是 `Asia/Shanghai` 或无法读取时，提示修复命令并继续启动。
-- 服务模式下，崩溃或其他异常退出后等待 5 秒重启。60 秒内最多启动 5 次，超过限额进入失败状态，支持修复后重新启动服务。
-- 安装时配置板端全局 core 路由，内核直接将 core 写入运行目录的 `logs/core/`，保留全部 core。卸载时移除服务管理的规则，在该规则仍生效时恢复安装前的路由，保留配置、日志和历史 core。
+- **服务安装与时区要求**：运行包支持安装和卸载板端自启服务。安装时自动将板端时区设为 `Asia/Shanghai`（UTC+8，设置
+  失败仅警告并继续），登记系统开机满 `10` 秒后自启并立即启动服务；卸载服务不恢复安装前时区。启动脚本在前台与服务启动
+  时均检查时区，非 `Asia/Shanghai` 或不可读时提示修复命令并继续启动。
+- **前后台运行切换**：主动停止服务将取消待执行的重启，但保留下一次开机自启；服务停止后可直接前台运行（日志同时输出终端与文件），后台服务模式应用日志仅写入日志文件。
+- **异常重启限流**：服务模式下崩溃或异常退出后等待 `5` 秒自动重启，`60` 秒窗口内最多启动 `5` 次；超过限额进入失败状态，支持人工排查修复后重新启动服务。
+- **崩溃转储保留**：安装服务时配置全局 core 转储路由，由内核将 core 直接写入运行目录 `logs/core/` 并全部保留；卸载时移除受管规则（规则仍生效时恢复安装前路由），并保留配置、运行日志与历史 core。
 
 ## 3. 飞控与状态
 
 ### 3.1 飞控连接
 
-- 必须支持通过 UDP 或串口连接 PX4。
-- 必须监测飞控连接建立、异常和恢复，并向业务模块提供当前链路状态。
-- 飞控连接建立后，必须按 `[flight_control].telemetry_rate_hz`（正整数，默认 30 Hz）向 PX4 请求核心运动遥测（`position`、`velocity_ned`、`attitude_euler`）的发送频率，并在重连或设置失败时自动重试；着地状态与固定翼空速等慢变遥测保持独立低频请求，同时对当前机载链路未使用的默认高频 MAVLink 遥测流下发停发请求，避免无效解码开销。
-- 飞控连接建立后，后台读取并缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 四项 PX4 系统参数并输出中文诊断日志（键名保持 PX4 原名）；断连时缓存失效，重连后重新读取。
-- 飞控异常不得导致业务模块直接依赖 MAVSDK 或 PX4 细节。
-- 必须将 MAVSDK 接收的 `STATUSTEXT` 以 `[info]` 写入运行日志，保留原始 `type` 和 `text`，不翻译飞控文本。
-- 连接场景 02 的 SITL 端口并判定为仿真时，必须持续提供 MAVSDK `GroundStation` 心跳，以满足 PX4 的 GCS 预检；其他连接保持 `CompanionComputer` 身份。
+- 支持通过 UDP 或串口连接 PX4（心跳超时由 `[flight_control].heartbeat_timeout_ms` 配置，随包 `5000` ms），持续监测连接
+  建立、异常断开与重连恢复，并向业务模块屏蔽底层飞控通信细节。
+- 飞控建连后，按 `[flight_control].telemetry_rate_hz`（正整数，默认 `30` Hz）向 PX4 请求核心运动遥测（`position`、
+  `velocity_ned`、`attitude_euler`）发送频率，重连或设置失败时自动重试；着地状态与固定翼空速等慢变遥测保持独立低频请求，
+  同时对当前机载未使用的默认高频 MAVLink 遥测流下发停发请求以抑制无效负载。
+- 飞控建连后，读取并缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 四项 PX4 系统参数
+  并输出诊断日志（键名保持 PX4 原名）；断连时缓存失效，重连后重新读取，该缓存不覆盖中制导算法限值。
+- 持续采集飞控上报的 `STATUSTEXT`，保留原始级别与原文写入运行日志，不翻译飞控原始文本。
 
 ### 3.2 飞机状态
 
-系统必须维护本机和通过机间通信获得的友机最新状态，包括：
+系统维护本机及机间通信接收的友机最新状态（新样本到达后立即覆盖旧状态，被替代的旧状态不再作为当前状态使用）：
 
-- WGS84 经纬度、椭球高和相对起飞点高度；
-- Roll、Pitch、Yaw；
-- NED 速度和空速；
-- 电压、飞行模式和飞控连接状态。
+- WGS84 经度、纬度、海拔高度（`altitude`）与相对起飞点高度（`height`）；
+- 姿态角（Roll、Pitch、Yaw）、NED 三维速度与空速；
+- 电池电压、当前飞行模式、离地状态（`inair`）及飞控连接状态（`fcLinkState`）。
 
-旧状态被新状态替代后不得继续作为当前状态使用。
-
-飞控模块直接维护本机最新状态真源，遥测回调原地更新对应字段，中制导与行为树经状态接口直读最新快照（无周期拷贝或双份状态缓存）。仅在飞控连接状态或电压变化时向状态监控发布事件，对外网络上报由通信模块按 `[system].state_report_period_ms` 独立低频周期拉取发送。
-
-友机上下线使用 Zenoh liveliness 存活标记感知，只在上线、下线及恢复上线时打印日志。
-位置、速度等状态报文更新缓存并发布内部事件，不逐条打印；不增加基于状态报文的业务离线计时。
+友机在线状态仅以 Zenoh liveliness 存活标记（`plane/liveliness/*`）为准，只在上线、下线与恢复上线时打印日志；状态报文仅更新缓存，不增加基于状态报文的业务离线超时计时。
 
 ### 3.3 状态上报
 
-- 必须按可配置周期向地面站和其他无人机发送本机状态。
-- 必须向地面站上报当前任务状态、行为树和执行节点。
-- 无任务时上报无任务；独立 Command 不产生 Task 状态。
-- 必须以 `station/liveliness/{stationId}` 存活标记作为地面站链路状态的唯一依据：任一地面站上线时连接，最后一个地面站下线时断开；业务报文不续期。
+- 按 `[system].state_report_period_ms`（随包 `100` ms）周期向地面站与其他无人机发送本机 `VehicleState`（含离地布尔字段 `inair`）。
+- 向地面站周期上报当前任务状态 `TaskState`（含 `taskId`、`status`、`currentBehaviorTree` 与 `currentNode`）；当前无任务时上报 `status = "None"`，独立 `Command` 不产生 `TaskState`。
+- 以 `station/liveliness/{stationId}` 存活标记作为地面站链路连接状态的唯一依据：任一地面站上线时判定连接，最后一个地面站下线时判定断开，业务报文不续期。
 
 ## 4. Command 与 Task
 
 ### 4.1 控制模型
 
-- 任意时刻最多执行一个 Task 或一个独立 Command。
-- 不维护任务队列或指令队列。
-- 新控制内容到达时，立即终止当前内容并执行最新内容。人工接管时优先终止当前执行，清理完成后允许新下发的内容启动。
-- 起飞前自检仅在空闲时执行。自检期间拒绝新的普通飞行指令和任务，人工接管、`Disarm` 和 `StopMotor` 优先。
-- 同一通信会话内，已处理的 `TaskInfo` 和 `Command` 按 `senderId`、`messageId` 去重，重传仍返回 `Ack`。
+- **单一活动控制项、最新优先**：任意时刻最多执行一个 `Task` 或一个独立飞行 `Command`，不维护等待队列；新控制请求到达时
+  立即终止当前内容并切换执行最新内容。人工接管优先终止当前执行，清理完成后允许新下发请求启动。
+- **起飞前自检互斥**：`SelfCheck` 仅在空闲时执行；自检期间拒绝新的普通飞行指令与任务，仅人工接管、`Disarm` 和 `StopMotor` 优先抢占。
+- **会话级去重**：同一通信会话内，已处理的 `TaskInfo` 与 `Command` 按 `(senderId, messageId)` 去重，重传报文仅补发 `Ack`。
 
 ### 4.2 基础指令
 
-必须支持：
+支持的基础飞行指令集包括：`Arm`、`Disarm`、`Takeoff`、`Land`、`RTL`、`Waypoint`、`Route`、`Hover`、`StopMotor`、`SelfCheck`。
 
-- Arm、Disarm、Takeoff、Land、RTL；
-- Waypoint、Route、Hover；
-- StopMotor、SelfCheck。
-
-补充规则：
-
-- 未指定起飞高度时使用当前默认安全高度。
-- NED 速度是机载内部控制能力，不允许地面站直接下发。
-- 中制导支持 NED 纯速度以及 Attitude Offboard。设定值必须校验、缓存，并以 50 ms 周期重发。
-- StopMotor 只能由地面站人工触发，任务和其他机载模块不得自主触发。
-- 指令完成必须依据实际状态判断，不能只依据指令下发成功。其中 `Takeoff` 须观测到飞控进入过 `Takeoff` 模式、确认在空中（`InAir`）并切换回 `Hold` 状态后才判定完成，使用普通行为树节点的默认超时 600 秒。
-- Route 航线飞行不设置整体执行超时，持续等待飞控任务进度完成；新的 Task 或 Command 仍可中止并替换当前航线。
-- `Waypoint`、`Route` 的 `Mission` 节点和 `Route` 前置的 `AdjustHeight` 节点均依据飞控实际状态监测异常：下发前须确认飞控已连接、已解锁且处于空中；下发 `StartMission` 后须在 `[behavior_tree].mission_start_timeout_ms`（默认 `3000` 毫秒，正整数）内进入 `Mission` 模式（任务已直接完成时除外）；运行期间若发生飞控断连或连接重建、意外上锁、离地状态丢失、航点总数异常变化，或在任务未完成时异常退出 `Mission` 模式（`Posctl`/`Stabilized`/`Hold` 仍由人工接管机制优先处理，并对 `Hold` 保留 `500` 毫秒兜底），均立即判定节点失败。失败详情包含实际 `flight_mode`、`armed`、`in_air`、航点进度及本次下发后飞控最近一条 `Warning` 及以上 `STATUSTEXT` 原文，并通过既有 `command_finished`（`status=Failed`）与 `command_dispatch_failed` 告警及时反馈地面站。
-- Route 开始前必须通过当前位置的临时非穿越航点调整到首航点的相对起飞点高度；未起飞时先自动解锁并起飞到默认安全高度。
-  高度调整使用普通行为树节点的统一超时配置 `behavior_tree.node_timeout_ms`；因未进入 `Mission` 或已切入非 `Mission` 模式而失败时不额外下发 `Hold`。
-- `SelfCheck` 由地面端向指定飞机单播。飞机须连接 PX4，在有效遥测中处于地面、已上锁且飞行模式为
-  `Posctl`、`Altctl`、`Stabilized` 或 `Manual`。自检下发普通解锁，确认实际解锁后立即执行普通上锁。
-  每个动作返回后最多等待 3 秒确认实际解锁状态。两次确认均完成时自检通过，起飞由后续指令触发。
-- 解锁可能已生效但确认失败时，只有在同一飞控连接上确认飞机仍在地面且保有控制权时才尝试普通上锁。
-  人工接管后停止自动动作。正常停机时满足同样条件则尽力恢复上锁。
-- 每架飞机通过 `SelfCheckResult` 返回本次 `commandId`、是否通过和结果详情。无法确认恢复上锁时须明确说明。
-  `Ack` 只确认接收。重传使用同一报文 ID 时只补发接收确认。
+- **内部控制边界**：NED 速度控制与姿态/推力 Offboard 仅作为机载内部控制能力，不允许地面站直接下发；Offboard 设定值经校验缓存后
+  以 `50` ms 周期重发。`StopMotor` 仅允许地面站人工触发，机载任务与其他模块不得自主触发。
+- **实际状态判成与超时**：指令完成均依据飞控实际遥测判断。`Takeoff` 未指定起飞高度时使用当前默认安全高度，须观测到飞控进入过
+  `Takeoff` 模式、确认在空中（`in_air`）并自动切回 `Hold` 后才判定完成。普通动作统一受 `[behavior_tree].node_timeout_ms`
+  （默认 `600000` ms 即 `600` 秒）超时约束；`Route` 航线巡航阶段与末制导阶段不受此上限限制。
+- **`Route` 前置高度调整**：执行 `Route` 前若未在空中，先自动解锁并起飞至默认安全高度；随后校验首航点相对起飞点高度必须 `> 0`
+  （`<= 0` 直接失败），并在当前水平位置通过临时非穿越航点调整至首航点相对高度（受 `node_timeout_ms` 约束，航线速度由
+  `[flight_control].route_speed_m_s` 配置）。临时航点结束切回 `Hold` 后，若超过 `2000` 毫秒实际相对高度仍未进入
+  `[behavior_tree].height_adjust_tolerance_m`（随包 `1.0` m）容差则直接判败；因未进入 `Mission` 或已切出 `Mission` 失败时不额外下发 `Hold`。
+- **航点与航线异常监测**：`Waypoint`、`Route` 及其前置调高下发前须确认飞控已连接、已解锁且在空中；启动航线后须在
+  `[behavior_tree].mission_start_timeout_ms`（默认 `3000` ms，正整数）内进入 `Mission` 模式（已直接完成除外）。运行中发生飞控断连或重连、
+  意外上锁、离地状态丢失、航点总数异常变化，或未完成即异常退出 `Mission` 模式（切入 `Posctl`/`Stabilized`/`Hold` 由人工接管优先处理，
+  并对异常切入 `Hold` 保留 `500` ms 兜底判败；航点正常完成切入 `Hold` 设 `300` ms 遥测核对窗口）时立即判败。失败详情包含实际
+  `flight_mode`、`armed`、`in_air`、航点进度及下发后最近一条 `Warning` 及以上 `STATUSTEXT` 原文，并通过 `command_finished`
+  （`status = "Failed"`）与 `command_dispatch_failed` 告警上报地面站。
+- **`SelfCheck` 起飞前自检**：地面端单播触发，要求飞控已连接且有效遥测确认处于地面、已上锁，飞行模式为 `Posctl`、`Altctl`、`Stabilized`
+  或 `Manual`。依次执行普通解锁与普通上锁，每步最多等待 `3` 秒确认实际状态，两次确认均完成方为通过。解锁可能已生效但确认失败或正常停机时，
+  仅在同一飞控连接确认飞机仍在地面且保有控制权（未发生人工接管）时尝试恢复上锁，并通过 `SelfCheckResult` 返回 `commandId`、`success`
+  与 `detail`（无法确认恢复上锁时明确标注）。跨端回执约定见 [地面站与机载交互流程：起飞前自检](../../common/docs/groundstation-onboard-flow.md#起飞前自检)。
 
 ### 4.3 任务
 
-- Task 表达任务意图，不包含 Command 序列或 BehaviorTree 结构。
-- Task 只能由地面站下发，其他无人机不得向本机下发。
-- 收到 Task 后必须返回接收确认；确认只表示已经收到。
-- 必须支持使用匹配的任务 ID 中止当前任务。
-- 任务步骤顺序执行；任一步骤失败后不得继续后续步骤。
-- 任务状态包括待执行、执行中、完成、中止和失败。任务执行失败时须立即向 `sendToStation` 上报一次
-  `TaskState`，包含本次 `taskId`、`status = "Failed"` 及已知的行为树和节点；随后周期上报无任务状态。
+- `Task` 仅表达任务意图，不包含指令序列或行为树结构；只能由地面站下发（拒绝友机下发），收到后返回 `Ack`（仅表示接收确认），
+  支持使用匹配的 `taskId` 中止当前任务。
+- 系统当前仅支持 `taskCode = "AntiUav"`；收到其他不支持的任务类型时在启动阶段立即返回不可用并结束，不运行残缺流程，也不误报完成。
+- 任务步骤按序执行，任一步骤失败后不得继续后续步骤，须立即向 `sendToStation` 上报一次 `TaskState`（含 `taskId`、`status = "Failed"`
+  及已知的 `currentBehaviorTree` 与 `currentNode`），随后恢复周期上报无任务状态（`status = "None"`）。任务状态涵盖待执行（`"Pending"`）、执行中（`"InProgress"`）、
+  完成（`"Completed"`）、中止（`"Aborted"`）与失败（`"Failed"`）。
 
 ### 4.4 人工接管
 
-- 人工接管始终优先于自动任务和指令。机载依据当前 PX4 连接上报的实际模式切换判定接管。每次飞控连接的首个有效模式建立基线，飞前处于 `Position` 可以正常启动任务。
-- 执行中切入 `Position`（`Posctl`）或 `Stabilized` 时立即中止。执行中非预期进入 `Loiter`（`Hold`）时中止。机载下发 `Hold` 属于正常流程；起飞动作中飞控完成起飞后自动切回 `Hold` 也属于正常交接，不参与接管判定，起飞完成由 `Takeoff` 节点按实际模式与离地状态判定。航点执行完成后的 `Hold` 需在 300 ms 内核对本次航点完成遥测。核对期间暂停后续自动控制下发，此间切入 `Position` 或 `Stabilized` 时仍立即中止。QGroundControl 切入这些模式按相同规则判定。
-- 同一次执行只中止一次。停止旧执行的飞控指令、重试和 Offboard 设定值下发，清理时保留飞控实际模式。随后拨动遥控器或收到旧控制报文均不恢复旧执行。
-- 机载停止当前自动控制后记录一次接管操作日志，包含触发判定的前后模式 `previous`、`value`、停止自动控制操作，
-  以及中止的 `taskId` 或 `commandId`。`Hold` 核对失败或超时时保留首次进入 `Hold` 的前序模式，不被核对期间的后续模式覆盖。
-  机载向地面站发送 `Alert`，其中 `type = "manual_takeover"`，`detail` 与接管操作日志一致。任务同时上报
-  `TaskState::Aborted`。同一次执行只记录一次接管操作日志和发送一次告警，地面站对同一告警只提示一次。
+- **基线建立与触发判定**：人工接管始终优先于自动任务与指令。每次飞控连接以首个有效模式建立基线（飞前处于 `Position` 可正常启动任务）。
+  自动执行中（含遥控器或 QGroundControl 操作）切入 `Position`（`Posctl`）、`Stabilized` 或非预期进入 `Loiter`（`Hold`）时立即中止。
+- **正常 `Hold` 豁免与核对窗口**：机载主动下发 `Hold` 及起飞完成后飞控自动切回 `Hold` 均属正常流程，不触发接管判定；航点执行完成后的
+  `Hold` 在 `300` ms 窗口内核对完成遥测并暂停后续自动控制下发（窗口内切入 `Position` 或 `Stabilized` 仍立即中止；核对失败或超时则保留
+  首次进入 `Hold` 前的模式判定接管）。
+- **单次中止与状态上报**：同一次执行只中止一次，立即停止飞控指令、重试与 Offboard 设定值下发，清理时保留飞控实际模式；后续拨杆或重传旧报文
+  均不恢复旧执行。机载向地面站上报一次 `Alert(type = "manual_takeover")`（`detail` 含前后模式与中止的 `taskId` 或 `commandId`），
+  任务同时上报 `TaskState(status = "Aborted")`。跨端交互见 [地面站与机载交互流程：人工接管](../../common/docs/groundstation-onboard-flow.md#人工接管)。
 
 ## 5. 反无人机任务
 
-`AntiUav` 编排中制导，并按配置决定满足交班条件后持续中制导或与飞控末制导交班，不恢复本地视觉处理。
-末制导开始条件和控制算法由飞控负责，机载负责交班条件组合、命令下发和打击状态跟踪：
+`"AntiUav"` 任务按本机状态顺序编排：未在空中时先按解锁状态执行自动解锁与起飞，已在空中则直接进入 `"WaitTarget"`；满足首帧目标门控后进入
+`"Midcourse"`；满足完整交班条件后按 `terminal_guidance.enter_on_handover` 决定保持中制导或交班进入 `"TerminalGuidance"`。
+飞控负责末制导开始条件判定与打击控制算法，机载负责目标门控、中制导解算、云台引导、交班条件组合与打击状态跟踪。
 
-- 已在空中时先执行 `WaitTarget`，未在空中则按解锁状态执行 Arm／Takeoff 后执行 `WaitTarget`；
-  只有收到任务启动 revision 之后且未超时的有效首帧，才进入 Midcourse；完整交班条件满足后是否进入
-  `TerminalGuidance` 由 `terminal_guidance.enter_on_handover` 决定；
-- 指定 `targetTrackId` 时锁定该航迹；未指定时只允许自动锁定唯一候选，多个候选必须失败；
-- `[midcourse].target_history_size` 配置每航迹目标历史缓存帧数，同时作为中制导初始化所需的本次任务有效帧数 N。
-  必须填写 5～30 的整数。执行引擎在反无任务启动时记录目标版本，任务启动前缓存不参与中制导算法初始化；
-  从任务启动起收到的锁定航迹有效数据在 Arm／Takeoff 期间继续累计。进入 Midcourse 时已收到 N 帧时间戳严格递增且
-  最新帧未超时的数据，就立即初始化算法并使用 Offboard；若起飞阶段已进入 Offboard，则继续使用该模式。
-  历史不足时继续等待，最长等待 30 秒。
-  初始化参考点使用本机起始位置。聚合算法使用 `update_dt_s` 作为固定制导周期，初始化与增量量测保留原始时间戳；
-- `[midcourse].target_timeout_ms` 配置当前目标连续无有效更新的超时阈值，单位为毫秒，必填正整数。
-  `WaitTarget` 在 Midcourse 前等待本次任务首帧，并检查最后接收时间；零帧或仅有已超时帧时不得创建
-  中制导会话。此后每帧被本次任务接受的锁定航迹数据都重新开始计时；恰好等于阈值时仍运行，
-  严格超过阈值后在下一次 BT tick 失败。重复、乱序和其他航迹的数据不计入本次 N 帧，也不刷新计时；
-  失败 tick 不再调用算法或下发控制。
-  目标更新超时不适用于 Arm／Takeoff；
-- 主配置 `config/plane.ini` 不包含 `[midcourse_algorithm]` 节，机载不维护算法与平台参数的字段映射，也不从飞控参数缓存覆盖算法速度或加速度限值。
-  中制导算法与平台共享配置来自随包打包到 `lib/midcourse_algorithm.ini` 的 INI 文件（含 `[midcourse_algorithm]` 节），
-  主配置通过 `[midcourse].algorithm_config_file` 指定其路径（缺省及随包值为 `lib/midcourse_algorithm.ini`），启动加载配置时校验文件可读且包含 `[midcourse_algorithm]` 节；
-- `MidcourseSeekerType` 由机载按部署预置的 `pod_model` 确定：`jielian_a2416a` 为 `Strapdown`，`aisheng-d75` 和 `zhongke_d80` 为
-  `TwoAxisGimbal`；未知或未配置的型号不得启动中制导。两轴导引头静态参数按型号存放在独立 INI 文件
-  `config/seekers/aisheng-d75.ini` 与 `config/seekers/zhongke_d80.ini` 的 `[seeker]` 节中，包含
-  `mount_yaw_deg`、`mount_pitch_deg`、`az_min_deg`、`az_max_deg`、`el_min_deg`、`el_max_deg`、
-  `az_rate_max_deg_s`、`el_rate_max_deg_s`、`state_timeout_s` 九项度数/秒制必填参数。主配置通过
-  `[deployment].seeker_config_dir`（随包值为 `config/seekers`）指定导引头配置目录；两轴型号启动加载时自动解析
-  `<seeker_config_dir>/<pod_model>.ini` 并校验文件可读且含 `[seeker]` 节，捷联 `jielian_a2416a` 不要求也不读取导引头 INI 文件。
-  中制导会话首拍（等待 N 帧雷达历史前），两轴型号调用 `MidcourseAlgorithm::initSeekerFromIni(ini_path, seeker_type, error)`
-  加载 `[seeker]` 配置（由算法库内部解析并换算为弧度与 rad/s），用于约束交班候选和吊舱角度跟踪，并以 `state_timeout_s`
-  判定重复或失效的反馈并输出 `Hold`；捷联型号不调用 `initSeekerFromIni`（算法默认捷联式）。
-  中制导运行期间（尚未进入末制导且未发生人工机械接管），只要导引头未处于有效跟踪状态
-  （当前无有效吊舱遥测或有效遥测中 `跟踪有效=false`），机载在每个留在中制导的成功 `update` tick 使用本机实际姿态生成
-  body→NED 四元数，将艾晟或中科的实际偏航／俯仰角和角速度由 deg／deg/s 转换为 rad／rad/s，调用
-  `updateGimbal()`；`AngleTrack` 的 `az_rad/el_rad` 直接转换为右偏航为正、上俯仰为正的
-  `yaw_deg/pitch_deg`，通过 Camera Control 下发最新任务 `SetAngles`（不交换轴或反号，且不退出已启用的自动锁定）。
-  当导引头处于有效跟踪状态（`跟踪有效=true`）时暂停调用 `updateGimbal()` 并清除待发任务角度；目标丢失
-  （`跟踪有效` 恢复 `false` 或遥测失效）且仍在中制导时立即恢复调用 `updateGimbal()` 重新指向目标。
-  `Hold` 清除待发任务角度，不发送回零或零速；
-- 本次任务收齐 N 帧严格递增雷达历史后，机载以行为树 tick 周期 `update_dt_s = 1.0 / tree_update_rate_hz` 调用
-  `MidcourseAlgorithm::initFromIni(history, ned_ref, ini_path, update_dt_s, error)` 完成初始化（传入的 `update_dt_s` 覆盖算法 INI 中同名周期）。
-  `MidcourseAlgorithm::initSeekerFromIni`（仅两轴型号）、`MidcourseAlgorithm::initFromIni` 与 `MidcourseAlgorithm::updateTarget`
-  的每次调用均以 `[info]` 按调用顺序记录完整输入（其中 `initSeekerFromIni` 记录 `ini_path` 与 `seeker_type`，
-  `initFromIni` 记录逐帧 `history`、`ned_ref`、`ini_path`、`update_dt_s`、`trackId` 与 `seeker_type`）、
-  返回值和原始 `error`；算法库自身同时输出 `[配置]` 指纹与参数摘要。`update` 的完整输入输出按 1 Hz 成对记录，
-  会话首次调用和调用失败时立即记录；有效控制输出包含实际指令类型及全部字段，
-  `yaw_rad` 或 `quat_body_to_ned` 为空时明确记录 `nullopt`，`update` 失败时标记无有效输出，
-  不重复附加会话号、调用号或更新号。输出完整记录 `eta_seconds`、`following`、
-  `terminal_confirmed` 和 `handover_ready`；
-  每个 BT tick 将飞控实际航向由度转换为弧度传给算法并调用 `update`；有效输出首次满足
-  `midcourse.handover_signal` 指定的信号为 `true` 时
-  先请求导引头自动锁定，再下发本 tick 中制导控制，随后调用 `getTelemetry()` 刷新展示遥测快照并检查飞控末制导状态。
-  若本 tick 满足完整交班条件且 `enter_on_handover=true`，则结束任务云台角度控制并交班进入末制导；否则仍留在中制导，
-  两轴模式在注入本 tick 新雷达量测前按上述有效跟踪状态规则调用或暂停 `updateGimbal()`（调用返回 false、姿态缺失或输出非法时
-  清除待发角度、限频记录 `[warn]`，但不中断本 tick 飞行控制），随后按时间顺序用全部新雷达测量调用 `updateTarget`，
-  使新估计在下一 tick 生效；
-  `getTelemetry()` 失败时仅限频记录 `[warn]`，不中断中制导控制；
-  中制导阶段按 `camera.pod_state_report_hz` 周期向 `sendToStation` 上报 `MidcourseState`（飞机 ID 取信封 `senderId`，保留算法原字段名，`phase` 与 `trajectory_kind` 使用枚举名字符串，`trajectory_points` 仅含前 `trajectory_point_count` 个有效采样点）；交班、失败、中止、人工接管或关闭退出中制导后立即清空快照并停止上报；
-- 默认的 `Velocity` 档以及 `VelocityAcceleration` 档均下发纯 NED 速度与航向（不含加速度前馈），算法未提供期望航向时保持当前航向。
-  `Attitude` 档下发由四元数和推力换算得到的姿态及推力设定值；
-- 导引头型号不支持或配置文件缺失、`initSeekerFromIni/initFromIni/update/updateTarget` 调用失败、飞行控制输出校验或飞控下发错误时，
-  整个 `AntiUav` 任务失败，停止 Offboard 并重置中制导会话。机载日志记录失败原因并向地面站上报任务失败状态；
-  `updateGimbal` 调用或云台输出错误按前述规则仅告警并停止本拍吊舱角度下发；
-- 第 N+1 帧到达前允许算法输出悬停。算法 `target_invalid_grace_s` 的预测宽限期默认 3 秒，
-  宽限期结束后、机载目标更新超时前，继续执行算法返回的保持指令；
-- 目标更新超时以明确的中文日志记录 `trackId`、未更新时长和实际配置阈值，
-  本次任务从未收到首帧或后续更新中断时须明确说明。首帧门控超时不创建中制导会话；运行期超时使整个
-  `AntiUav` 任务失败，停止 Offboard、清空设定值、
-  重置中制导会话、取消目标需求并上报 `TaskState::Failed`；恢复收到目标数据不会恢复旧任务。
-  30 秒初始化数据收集上限继续生效，目标更新超时可提前结束等待；
-- `[midcourse].handover_signal` 指定中制导满足判断（自动锁定触发、交接提示及交班条件）使用的算法输出信号，
-  合法值为 `handover_ready` 或 `following`，缺省及随包值为 `handover_ready`，非热加载；非法值导致配置加载失败并保留原配置。
-  算法内部末端确认保持关闭，机载不调用 `notifyHandoverConfirmed()`。有效 `MidcourseAlgorithm::update`
-  输出首次满足当前配置信号为 `true` 时，任务层立即声明自动锁定期望，不以本 tick 后续目标检查或
-  中制导设定值下发成功为前置条件，也不依赖另一未选信号；当前配置信号为 `false` 时不得声明。
-  同一 `AntiUav` 只声明一次，信号持续为 true 或再次进入 true 均不重复声明。
-  Camera Control 立即执行 `AutoLockTarget`，未确认时每 250 ms 重试：艾晟以
-  `自动锁定已启用=true` 确认，捷联和中科以 `跟踪有效=true` 确认；1 秒仍未确认后按 1 Hz 限频告警，
-  不直接使任务失败。中制导会话期间，人工 `SetRate`、单轴归零或 `SetAngles` 锁存为本次中制导会话人工接管，
-  清除待发任务角度并停止后续 `updateGimbal()` 调用（后续导引头丢目标也不再恢复）；若人工接管发生在首次
-  满足配置信号之前，不阻止稍后由配置信号触发的 `AutoLockTarget`，新中制导会话重新允许算法角度控制。
-  自动锁定触发后的人工点选、人工机械控制、关闭检测、打开电锁或人工取消仍会取消任务自动锁定期望，本次任务不再自动恢复；
-  中制导在未处于有效跟踪状态期间下发的任务 `SetAngles` 不退出自动锁定，也不取消任务自动锁定期望；
-- 自动锁定请求后仍须下发本 tick 最后一帧中制导设定值，再读取飞控末制导状态。只有本 tick
-  满足 `midcourse.handover_signal` 指定信号为 `true`，且状态属于当前连接、距最后接收不超过
-  `terminal_guidance.status_validity_ms`（随包 200 ms）、
-  `ready=true/state=NotStarted` 时才构成完整交班条件；Midcourse 启动不以前置末制导状态为门槛，状态缺失、过期或
-  不是 `NotStarted` 时记录 `[warn]` 后继续初始化算法并启动 Offboard；每当实际记录的
-  `MidcourseAlgorithm::update` 输出满足当前配置信号为 `true` 时，紧接着单独记录一行
-  “中制导已具备交接: handover_signal=<handover_ready|following>”；
-- `terminal_guidance.enter_on_handover` 缺省及随包值为 `true`，且不热加载。设为 `false` 时，完整交班条件满足后继续逐 tick
-  调用中制导算法并下发控制，不释放设定值发布权、不发送 `Start`、不进入 `TerminalGuidance`；条件每次由不满足变为
-  满足时记录一次明确的中文提示。设为 `true` 时执行交班：交班 tick 已按“自动锁定请求（若首次）、最后一帧中制导设定值、
-  飞控末制导状态检查”的顺序完成处理，随后结束任务云台角度控制、停止
-  机载设定值定时重发并发送 `Start`，但不主动退出 PX4 Offboard；任务随后进入 `TerminalGuidance`，不得让中制导和
-  末制导持续并发写入控制设定值；
-- 飞控通过标准 MAVLink `TUNNEL` 周期上报 3 字节 `[ready,ready_msg,state]`；机载通过同一通道下发
-  只包含 `desired_state` 的 `Start/Stop`。命令为幂等期望状态，不增加业务序号或独立 ACK。`ready` 是交班判断的
-  唯一依据；`ready_msg` 低四位只用于目标识别、飞机解锁、高度条件和遥控器打击开关诊断，不参与交班判断；
-- 机载在首次收到状态或 `ready/ready_msg/state` 任一字段变化时记录状态。高度条件位无论为 0 或 1，均附带
-  当前飞控连接最新位置遥测的 `geoPos.height`；当前连接无有效位置遥测时记录“不可用”。机载不得按高度值复算
-  飞控算法的判断；`ready_msg` 保留位非零或与 `ready` 不一致时只告警，不拒绝状态；
-- 打击状态包括 `0=NotStarted`、`1=Striking` 和 `2=Failed`。机载每 50 ms 重发 `Start`，超过
-  `terminal_guidance.start_timeout_ms`（随包 200 ms）未进入 `Striking` 则失败；`Striking` 保持任务执行中，
-  直到 Task Stop、任务替换、人工接管、异常或进程退出；`Failed` 或状态超过
-  `terminal_guidance.status_timeout_ms`（随包 1000 ms）未更新使任务失败，`Failed` 保持到收到 `Stop`；
-- 飞控连接代次变化时旧打击状态立即失效。飞控只有收到新的末制导 uORB 状态后才允许按
-  `DYT_TG_STAT_HZ` 限频上报，不得用缓存状态掩盖算法停发；该参数默认 20 Hz，是本功能唯一新增的 PX4 参数；
-- Stop、任务替换及异常退出必须先幂等发送 `Stop`；本任务触发过自动锁定时随后通过 `UnlockTarget`
-  退出自动模式并取消当前跟踪，再执行 Offboard 清理并进入 Hold。人工接管执行同样的末制导 Stop、
-  导引头清理和机载设定值清理，但保留飞控实际模式，不得主动进入 Hold。`Stop` 每 50 ms
-  重发，最长 `terminal_guidance.stop_timeout_ms`（随包 200 ms）或收到首次 `Stop` 之后发布的 `NotStarted`，
-  不得把清理前缓存的 `NotStarted` 当作确认；清理前已经为 `NotStarted` 时仍须在整个清理窗口重发，除非
-  先观察到非 `NotStarted` 再恢复为 `NotStarted`。停止清理不构成下一任务启动中制导的前置门槛；
-  中制导会话和设定值缓存同步清理；
-- 末制导算法未交付时，PX4 SITL 使用 `dyt_tg_sim` 按正式 uORB 契约模拟持续打击、失败、启动超时和状态更新超时。
-  模拟模块不进入实机启动配置，也不作为生产降级能力。
+### 5.1 目标门控与超时
 
-## 6. 图像职责边界与目标管理
+- **候选锁定规则**：指定 `targetTrackId` 时锁定该航迹；未指定时仅允许自动锁定唯一候选航迹，存在多个候选航迹时必须立即失败。
+- **本次任务独立帧累计**：`[midcourse].target_history_size`（必填整数，范围 `5`～`30`，随包 `20`）同时配置单航迹历史缓存帧数与中制导初始化
+  所需的有效帧数 N。任务仅统计本次启动后新到达的锁定航迹时间戳严格递增数据（任务启动前旧缓存不参与初始化；解锁与起飞期间收到的新有效帧正常累计）。
+- **首帧门控与初始化收集上限**：`"WaitTarget"` 要求至少收到 `1` 帧本次任务启动后到达且未超时的有效首帧才允许进入 `"Midcourse"`（零帧或仅有超时帧
+  禁止创建中制导会话）。进入 `"Midcourse"` 时若已收齐 N 帧且最新帧未超时，立即以本机起始位置为参考点初始化并使用 Offboard（起飞已入 Offboard 则沿用）；
+  不足 N 帧时继续等待，最长不超过 `[midcourse].init_timeout_ms`（随包 `30000` ms 即 `30` 秒）。
+- **目标连续无更新超时**：`[midcourse].target_timeout_ms`（必填正整数，单位 ms，随包 `5000` ms）约束当前锁定航迹连续无有效更新的超时阈值（解锁与
+  起飞阶段豁免）。每接受一帧锁定航迹新数据即重新计时；恰好等于阈值时仍运行，严格超过阈值后在下一控制拍立即使整个 `"AntiUav"` 任务失败（不再解算或下发
+  控制，停止 Offboard、清空设定值与会话并上报 `TaskState(status = "Failed")`）。重复、乱序或其他航迹数据不计入 N 帧且不刷新计时；失败后恢复收到目标
+  数据不会重启旧任务。`30` 秒初始化收集上限与 `target_timeout_ms` 同时生效，目标超时可提前结束等待。
 
-### 6.1 图像能力移除范围
+### 5.2 导引头与中制导初始化
 
-- 完全移除 Perception 实现、接口、事件和 DisabledPerception 占位实现。
-- 移除机载图像采集、预处理、检测跟踪、画面叠加、编码及视频推流相关内容。
-- 移除对应视觉插件管理、模型及算法配置、图像配置项、构建依赖和媒体测试要求。
-- 保留通用 PluginManagement 模块，当前可为空实现，用于后续非图像插件扩展。
-- 启动和部署不检查或安装图像模型、RKNN、视觉插件及媒体运行库。
-- 导引头状态和人工机械控制由相机控制模块接入，末制导控制独立于该接口。
+- **导引头型号与静态参数**：按部署预置 `pod_model` 区分导引头类型——`jielian_a2416a` 为固定光轴捷联导引头，不要求也不读取导引头 INI 文件；
+  `aisheng-d75` 与 `zhongke_d80` 为两轴导引头，启动加载及进入 `"Midcourse"` 首拍（等待 N 帧历史前）读取 `[deployment].seeker_config_dir`
+  （两轴必填非空，代码默认空，随包 `config/seekers`）下 `<pod_model>.ini` 的 `[seeker]` 节，须包含 `mount_yaw_deg`、`mount_pitch_deg`、`az_min_deg`、`az_max_deg`、
+  `el_min_deg`、`el_max_deg`、`az_rate_max_deg_s`、`el_rate_max_deg_s`、`state_timeout_s` 共 9 项必填参数。未知、留空或通用 `two_axis` 的 `pod_model` 在进入
+  `"Midcourse"` 首拍立即失败（不等收齐 N 帧），上报 `TaskState(currentBehaviorTree = "AntiUav", currentNode = "Midcourse", status = "Failed")`。
+- **中制导算法配置**：主配置 `config/plane.ini` 不包含 `[midcourse_algorithm]` 节，机载也不以飞控参数缓存覆盖算法速度或加速度限值。算法配置路径由
+  `[midcourse].algorithm_config_file` 指定（缺省及随包值为 `lib/midcourse_algorithm.ini`）：显式配置该键（含随包配置）时在程序启动阶段校验文件可读且含
+  `[midcourse_algorithm]` 节；省略该键取默认路径时在中制导初始化阶段校验。算法内部末端确认开关 `enable_internal_terminal_confirmation` 固定关闭（`false`）。
+- **前置末制导状态非门槛**：中制导启动不以前置飞控末制导状态为门槛；状态缺失、过期或不为 `NotStarted` 时记录告警后继续初始化并启动 Offboard。
 
-### 6.2 相机／吊舱控制
+### 5.3 中制导控制与两轴云台引导
 
-- 艾晟 D75（`aisheng-d75`）使用 TCP 客户端（`TCP_NODELAY`、流式切帧与断线重连），中科 D80 使用 UDP，二者均支持连续双轴速度、单轴归零和指定双轴角度指令。单轴归零保持另一轴的最新实测角，速度断流 500 ms 时停车。捷联 A2416A 为固定光轴，使用 UDP 提供状态上报与目标控制。
-- 三款型号接收左上原点的 `[0, 1]` 归一化图像坐标并执行点选锁定，也支持自动锁定、取消锁定和目标检测开关。
-  `AutoLockTarget` 无附加字段，先开启目标检测，再要求导引头自动选择视频目标进行锁定；`UnlockTarget`
-  退出自动模式并取消当前锁定。自动模式运行时，人工点选锁定、人工机械控制（含地面站 `SetAngles`）、关闭目标检测和打开电锁
-  先退出自动模式再执行，连续速度控制只在首帧执行一次退出动作；单独开启目标检测、关闭电锁，以及中制导任务在导引头未处于有效跟踪
-  状态时下发的任务 `SetAngles` 不退出自动模式。
-  艾晟和中科支持电锁开关；捷联不支持机械转向和电锁，拒绝时通过 `PodState.fields["控制提示"]`
-  反馈原因。`PodState.canMove` 只表示机械转向能力，不表示点选、自动锁定、取消锁定或目标检测能力。
-- 地面站 `PodCommand` 使用指定飞机的 Zenoh 单播主题，与地面站飞行指令独立；`AntiUav` 任务可在
-  满足 `midcourse.handover_signal` 指定信号时通过相同 Camera 能力声明任务自动锁定期望。`PodState` 按
-  `camera.pod_state_report_hz` 指定的频率向地面站上报，该项必填正整数，单位为 Hz。型号特有信息使用中文键值对象，连续 1 秒无有效遥测时标记断开并清除过期测量。
-- `debug` 日志在 `PodState` 成功发布后记录完整 `payload`，用于核对 `fields` 的实际键值；默认 `info` 级别不输出该高频日志。
-- 相机控制接口处理控制帧和遥测帧。吊舱传输层通过专用异步 I/O 线程接收 UDP、TCP 或串口遥测数据，字节到达后立即回调通知相机控制工作线程提取最新控制测量（云台角、角速度、跟踪与自动锁定状态）并缓存最新原始帧；`PodState.fields` 中文键值字典仅在对外读取 `PodState`（由通信模块按 `camera.pod_state_report_hz` 低频拉取）时按需组装。预置记录型号、本地源地址和控制地址，视频流地址通过
-  `AgentInfo` 上报。吊舱 TCP/UDP socket 在连接远端前均绑定 `pod_local_ip:0`；配置或绑定失败时吊舱控制
-  降级为不可用，主程序继续运行。TCP 对端断开或遥测超时后自动重连并清空流拆帧缓存。
-- 启用导引头状态转发时，型号驱动将每个通过帧长、帧头和校验和检查的厂商原始状态帧
-  按接收顺序提交转发，非法候选帧不转发。UDP 一帧对应一个数据报；串口使用 raw 8N1、
-  无流控并按原字节连续写入。转发使用有界队列，拥塞或断开时丢弃旧状态帧，每秒重试恢复，
-  不改变吊舱连接状态、控制调度或 `PodState`。
-- 艾晟和捷联 SITL 将 104 字节原始状态帧转发到 PX4 型号桥接端口；桥接模块校验并解析后发布
-  `dyt_aisheng_telemetry`。联动验收须按设备时间戳关联原始帧与 uORB 样本，并核对除 PX4 本地
-  `timestamp` 外的全部协议字段。
-- 三款导引头的厂商接口来源、控制帧映射、坐标换算和 SITL 验证边界见
-  [`POD_PROTOCOLS.md`](POD_PROTOCOLS.md)。
+- **固定周期解算与设定值下发**：收齐 N 帧严格递增雷达历史后，按固定控制周期 `1.0 / tree_update_rate_hz`（覆盖算法 INI 同名周期参数，量测保留原始时间戳）
+  逐拍运行中制导解算。输出为 `Velocity` 或 `VelocityAcceleration` 档时，均下发纯 NED 速度与航向（无期望航向时保持当前航向，不下发加速度前馈）；
+  输出为 `Attitude` 档时，下发姿态四元数与 `[0, 1]` 归一化推力标量 `thrust_normalized`。第 N+1 帧到达前允许输出悬停；算法预测宽限期（默认 `3` 秒）
+  结束后至机载 `target_timeout_ms` 触发前，继续执行算法返回的保持指令。
+- **故障失败与辅助降级边界**：导引头型号不支持或配置缺失、导引头/算法初始化失败、飞行控制解算失败、新目标量测更新失败、控制输出非法或飞控下发错误时，
+  整个 `"AntiUav"` 任务失败，停止 Offboard、重置中制导会话并上报 `TaskState(status = "Failed")`。两轴云台角度引导解算失败、姿态缺失、云台输出非法或
+  展示遥测快照读取失败时，仅限频记录告警并停止本拍云台角度下发，不中断飞行控制。
+- **两轴云台持续引导与恢复**：中制导运行期间（尚未进末制导且无人工机械接管），只要导引头未处于有效跟踪状态（无有效吊舱遥测或 `跟踪有效 = false`），
+  每拍结合本机实际姿态与吊舱实测偏航/俯仰角及角速度解算指向角，按“右偏航为正、上俯仰为正”下发任务级 `SetAngles`（不交换轴或反号，不退出已启用的自动锁定）。
+  当 `跟踪有效 = true` 时暂停云台引导并清除待发角度；目标丢失（`跟踪有效` 恢复 `false` 或遥测失效）且仍在中制导时立即恢复引导重新指向目标。吊舱反馈超过
+  `state_timeout_s` 失效或保持状态时清除待发角度，不发送回零或零速。
+- **中制导遥测上报**：中制导阶段产生有效解算后，按 `camera.pod_state_report_hz` 频率向 `sendToStation` 上报 `MidcourseState`；交班、失败、中止、
+  人工接管或退出中制导后立即清空快照并停发。字段定义见 [地面站与机载交互流程：状态上报](../../common/docs/groundstation-onboard-flow.md#状态上报)。
 
-### 6.3 目标管理
+### 5.4 中末制导交班与退出清理
 
-- 本地目标管理不再订阅 Perception 检测事件或保存本地图像检测结果。
-- 机载使用公共 `GcsTarget`，包含字符串航迹 ID `trackId`、Unix 毫秒时间戳 `timestamp_ms` 和 WGS84 位置 `geoPos`，其中 `altitude` 为海拔高度。
-- 同一航迹只接受时间戳严格递增的数据，每个目标按 `midcourse.target_history_size` 保留最近 N 条历史。
-- 每个严格递增且被接受的目标都立即记录 `info`，包含 `trackId`、`timestamp_ms`、`history_size`、
-  全局递增 `revision` 和完整 `geoPos`。非法、重复或乱序数据记录忽略原因及原始字段。
-- `AntiUav` 任务创建成功后，从 Arm／Takeoff 阶段起监测所需目标。任务开始至少 2 秒后，
-  连续 2 秒未收到该航迹有效更新时，每 2 秒记录一次 `info` 提示；无任务和独立 Command 不提示。
-  提示包含 `trackId`、本机上次接收的可读时间及其时区偏移、原始 `timestamp_ms` 和实际未更新时长。
-  从未收到时明确显示“从未收到”和 `timestamp_ms=<无>`，未更新时长从任务开始计算。
-- 提示使用本机单调时间判断间隔，显示时间使用墙钟；任务开始前的陈旧缓存保留真实接收时间。
-  其他航迹、非法、重复和乱序数据不刷新所需航迹的接收时间；有效更新恢复后重新计算 2 秒间隔。
-  自动模式在锁定前仅观察唯一候选，多候选不误报缺失；实际锁定后只监测锁定航迹。
-  任务停止、替换、人工接管、失败、完成或退出时停止提示。此提示仅记录本地日志，
-  不改变现有初始化超时、任务控制及地面站告警行为。
-- 雷达入口已提供 WGS84 坐标；本版本不做雷达坐标转换、视觉目标地理定位或轨迹平滑。
+- **交班触发信号与自动锁定**：`[midcourse].handover_signal` 指定自动锁定触发与交班判定使用的算法输出信号，合法值为 `handover_ready` 或 `following`
+  （代码缺省值为 `handover_ready`，随包配置值为 `following`，非热加载，非法值拒绝加载）。同一 `"AntiUav"` 任务中有效解算首次满足配置信号为 `true` 时，
+  立即声明一次自动锁定期望（为 `false` 不声明，持续或再次为 `true` 不重复声明）：吊舱控制立即执行 `AutoLockTarget`，未确认时每 `250` ms 重试
+  （艾晟以 `自动锁定已启用 = true` 确认，捷联与中科以 `跟踪有效 = true` 确认；已确认状态在后续遥测中失效后立即告警并恢复 `250` ms 周期重试；满 `1` 秒未确认后按 `1` Hz 限频告警，不直接判任务失败）。中制导期间收到
+  人工 `SetRate`、单轴归零或地面站 `SetAngles` 时记为本会话人工机械接管，停止本会话后续任务云台角度引导（若发生在首次满足信号前，不阻止稍后触发一次
+  `AutoLockTarget`）；自动锁定触发后的人工点选、人工机械控制、关闭检测、打开电锁或 `UnlockTarget` 撤销本次任务自动锁定期望且不再恢复（中制导未有效跟踪
+  期间的任务 `SetAngles` 不撤销自动锁定期望）。
+- **同拍三步顺序与完整交班条件**：满足配置信号为 `true` 的控制拍严格按“① 请求导引头自动锁定（若首次）→ ② 下发本拍最后一帧中制导设定值 → ③ 检查飞控末制导状态”
+  顺序执行；若仍留在中制导，再按时间顺序注入本拍新到达的雷达量测供下一拍生效。完整交班条件要求：本拍配置信号为 `true`，且飞控末制导状态属于当前飞控连接、
+  距最近接收不超过 `terminal_guidance.status_validity_ms`（随包 `200` ms）、`ready = true`（唯一就绪依据，`ready_msg` 低 4 位仅作目标识别/解锁/高度/
+  打击开关诊断并附带 `geoPos.height`，保留位非零或与 `ready` 不一致仅告警不拒收，机载不复算）且 `state = NotStarted`。
+- **交班开关与末制导运行监控**：`terminal_guidance.enter_on_handover` 默认及随包值为 `true`（非热加载）。设为 `false` 时满足完整交班条件后不发 `Start`、
+  不移交控制权，继续运行中制导；设为 `true` 时在交班同拍结束任务云台角度引导（继续保持任务自动锁定维持期望，直至整个任务退出清理时才执行 `UnlockTarget`）、停止机载 Offboard 设定值定时重发（不主动退出 PX4 Offboard 模式，禁止中末制导
+  并发写设定值），进入 `"TerminalGuidance"` 并以 `50` ms 周期幂等重发 `Start`。超过 `terminal_guidance.start_timeout_ms`（随包 `200` ms）未进入
+  `Striking` 则失败；进入 `Striking` 后，状态间隔超过 `terminal_guidance.status_timeout_ms`（随包 `1000` ms）、进入 `Failed`、从 `Striking` 异常退回
+  `NotStarted` 或飞控连接代次变化均立即判败。PX4 侧末制导集成仅引入参数 `DYT_TG_STAT_HZ`（默认 `20` Hz，范围 `10`～`50` Hz，仅新 uORB 样本限频上报，
+  不得重发旧缓存；SITL 模拟模块不进入实机生产配置）。
+- **退出清理顺序**：任务停止、替换、异常或进程退出时按序清理：① 以 `50` ms 周期重发末制导 `Stop`，最多 `terminal_guidance.stop_timeout_ms`（随包 `200` ms）
+  或首次 `Stop` 后确认收到新发布的 `NotStarted`（清理前已为 `NotStarted` 仍须发满窗口，除非先观测到非 `NotStarted` 再回到 `NotStarted`；停止清理不构成
+  下一任务启动中制导的前置门槛）；② **仅在本次任务曾触发过自动锁定时**下发 `UnlockTarget` 退出自动模式并取消跟踪（独立指令、自检及未触发自动锁定的反无任务不发）；
+  ③ 同步清理中制导会话与设定值缓存，停止 Offboard 并进入 `Hold`（人工接管执行相同清理但保留飞控实际模式，不主动切 `Hold`）。底层 uORB 与 MAVLink `TUNNEL`
+  字节协议及状态机见 [机载与 PX4 末制导交互协议](../../common/docs/onboard-px4-terminal-guidance.md)。
+
+## 6. 吊舱控制与目标管理
+
+### 6.1 相机与吊舱控制
+
+- **型号能力与断流保护**：艾晟 D75（`aisheng-d75`，TCP 客户端，支持流式切帧与断线重连）与中科 D80（`zhongke_d80`，UDP）支持双轴连续速度（`SetRate`，
+  `500` ms 无新输入自动停车）、单轴归零（`ZeroPitch`/`ZeroYaw`，保持另一轴最新实测角）、双轴指定角度（`SetAngles`）及框架电锁开关；捷联 A2416A
+  （`jielian_a2416a`，UDP）为固定光轴，不支持机械转向与电锁（拒绝时通过 `PodState.fields["控制提示"]` 反馈原因）。三款型号均支持左上原点 `[0, 1]`
+  归一化图像坐标点选锁定（`LockClickTarget`）、自动锁定（`AutoLockTarget`，先开启检测再自动锁定）、取消锁定（`UnlockTarget`，退出自动模式并取消锁定）与
+  目标检测开关。`PodState.canMove` 仅表示机械转向能力。
+- **自动锁定退出规则**：自动锁定模式下，人工点选锁定、人工机械控制（含地面站 `SetAngles`，连续速度控制仅首帧执行一次退出动作）、关闭目标检测和打开电锁
+  均先退出自动模式再执行；单独开启目标检测、关闭电锁及中制导未有效跟踪期间下发的任务 `SetAngles` 不退出自动模式。
+- **状态上报与断线重连**：地面站 `PodCommand` 使用单播主题独立于飞行指令处理；`PodState` 按 `[camera].pod_state_report_hz`（必填正整数，单位 Hz，
+  随包 `5` Hz）向地面站上报（型号特有状态使用中文键值对象 `fields`，视频流地址通过 `AgentInfo.videoUrl` 上报）。连续 `1` 秒无有效遥测时置
+  `PodState.connected = false` 并清除过期控制测量；对端断开或遥测超时后自动重连并清空残余流缓冲。
+- **原始状态帧转发**：启用导引头状态转发时，仅将通过帧长、帧头和校验和检查的厂商原始状态帧按接收顺序提交有界队列转发（非法帧不转发）：UDP 单帧对应单个数据报，
+  串口采用 `raw 8N1`、无流控原字节连续写入。拥塞或断开时丢旧保新并每 `1` 秒重试恢复，不影响吊舱控制与 `PodState`（艾晟和捷联 SITL 借此将 `104` 字节原始帧
+  转发至 PX4 桥接端口核对协议全字段）。
+- 北向指令语义见 [地面站与机载交互流程：吊舱控制](../../common/docs/groundstation-onboard-flow.md#吊舱控制)，厂商协议与坐标换算见
+  [`POD_PROTOCOLS.md`](POD_PROTOCOLS.md)（[公共指令和坐标](POD_PROTOCOLS.md#2-公共指令和坐标)、[型号映射](POD_PROTOCOLS.md#3-型号映射)）。
+
+### 6.2 目标管理
+
+- 机载接收公共 `GcsTarget` 报文，包含字符串航迹 ID `trackId`、Unix 毫秒时间戳 `timestamp_ms` 和 WGS84 位置 `geoPos`（`geoPos.altitude` 为海拔高度）；
+  雷达入口已提供 WGS84 坐标，机载不做雷达坐标转换、轨迹平滑或视觉目标地理定位。
+- 同一 `trackId` 仅接受 `timestamp_ms` 严格递增的数据（非法、重复或乱序数据直接忽略并记录原因），每条航迹按 `[midcourse].target_history_size` 保留最近 N 条历史。
+- **目标缺失本地诊断提示**：`"AntiUav"` 任务创建成功后（从解锁/起飞阶段起监测，自动锁定前仅观察唯一候选，实际锁定后只监测锁定航迹；无任务和独立指令不提示），
+  任务启动满 `2` 秒后若连续 `2` 秒未收到所需航迹有效更新，按 `2` 秒周期输出本地诊断提示（记录 `trackId`、上次接收墙钟时间及原始 `timestamp_ms` 或“从未收到”、
+  按单调时间计算的未更新时长）；收到有效更新后重置间隔，任务停止、替换、人工接管、失败或完成时停止。此提示仅写本地日志，不改变任务超时与地面站告警行为。
 
 ## 7. 通信
 
+所有对外协议 JSON、遥测报文、告警载荷与业务计算均保持原始数值精度。Zenoh 原生配置（`config/zenoh.json5`）保留默认 peer 模式、组播发现与 gossip，单次主动建链超时设为 `open_timeout = 2000` ms。
+
 ### 7.1 地面站
 
-地面站至少能够下发指令、任务、任务中止、系统参数和目标信息，并获取：
-
-- 本机状态；
-- 当前任务状态；
-- 中制导阶段算法遥测状态（`MidcourseState`）；
-- 系统告警；
-- 任务接收确认。
-
-视频流不由机载程序采集、处理或转发。
-
-本机和友机的 `VehicleState.inair` 为布尔值，表示飞控报告的是否离地，默认 `false`。
-本机状态直接取已有的飞控 `in_air` 遥测缓存，并随 `VehicleState` 广播。接收时缺少该字段取
-`false`，字段存在但不是布尔值时解码失败；链路是否可用仍由 `fcLinkState` 表示。
-
-机载收到合法 `TaskInfo` 或 `Command` 后交给任务调度，并向 `sendToStation` 返回 `Ack`。
-`senderId` 用于标识发送方，机载按报文类型和内容处理控制消息。
-
-配套 GCS 雷达入口默认监听 UDP `0.0.0.0:7790`，只处理 `radar_tracks`：
-
-- 雷达 UDP 对外只有 `type=radar_tracks`、`schema_version=1` 一种协议报文，每个扫描周期发送一个完整数据报；
-- `tracks` 为空、仅含 `state=coasting` 或同时含 `confirmed`/`coasting` 都是合法扫描；只发布 `state=confirmed` 的航迹；
-- 忽略 schema 版本差异和未知字段，其他 `type` 不参与业务处理；
-- 7790 只承载雷达扫描，不要求包含防守飞机航迹；友机坐标来自 Zenoh `VehicleState`；
-- 友机状态按发送方缓存 3 秒，按 NED 速度外推到扫描时间，使用三维距离做全局一对一匹配；
-- 50 米内实际匹配到的友机航迹被过滤，未匹配的 confirmed 航迹作为靶机发布；
-- 友机没有出现在雷达扫描中不阻塞该帧；尚无友机状态或存在过期状态时整帧暂停转发；
-- 靶机数据按公共 `GcsTarget` 尽力发布，不增加 Ack 或重发。雷达扫描中的径向速度和方位角作为额外字段忽略。
+- 地面站可下发飞行指令、任务、任务中止、系统参数、吊舱控制与目标信息，机载收到合法 `TaskInfo`、`Command` 或除连续 `SetRate` 外的单次 `PodCommand` 后向 `sendToStation` 返回 `Ack`（`senderId`
+  标识发送方，`SystemParam` 不回发 `Ack`），并上报 `VehicleState`、`TaskState`、`PodState`、`MidcourseState`、`SelfCheckResult` 与 `Alert`；视频流不由机载采集、处理或转发。
+- `VehicleState.inair` 为布尔值（默认 `false`），直接取飞控 `in_air` 遥测缓存；接收时缺少该字段按 `false` 处理，字段存在但非布尔值时解码失败，
+  飞控链路可用性仍由 `fcLinkState` 表示。
+- **雷达航迹接入与友机过滤（`gcs_sim`）**：由配套地面站仿真/雷达适配进程 `gcs_sim`（非机载 `plane` 进程）默认监听 UDP `0.0.0.0:7790`，只处理
+  `type = "radar_tracks"`（`schema_version = 1`，忽略版本差异、未知字段及径向速度/方位角等附加字段），仅发布 `state = "confirmed"` 航迹（空列表或仅含
+  `coasting` 均为合法扫描）。`gcs_sim` 基于 `3` 秒有效期内的友机 Zenoh `VehicleState` 按 NED 速度外推至扫描时刻，以三维距离 `50` 米门限做全局一对一匹配
+  剔除友机，未匹配的 `confirmed` 航迹按 `GcsTarget` 尽力发布（无 `Ack` 或重发）；友机未出现在雷达扫描中不阻塞当帧，但尚无友机状态或存在过期友机状态时整帧
+  暂停转发，且每 `5` 秒至多输出一次接收统计。
 
 ### 7.2 节点信息与主动查询
 
-- 飞机和地面站以公共 `AgentInfo` 广播节点信息。机载填写 `agentId = planeId` 和 `agentType = Vehicle`，从配置读取 IP 和视频地址，从仿真判定读取 `isSim`。
-- 机载先订阅 `sendToAll`、`plane/liveliness/*` 和 `station/liveliness/*` 并注册查询接口，再声明 `plane/liveliness/{planeId}`。通信启动和发现其他节点上线或重连时，机载向 `sendToAll` 发布本机 `AgentInfo`，按存活标记去重。
-- 机载接收并校验其他节点的 `AgentInfo`，要求 `agentId` 与信封的 `senderId` 一致。
-- 支持 Zenoh 原生 get/queryable 查询 `queryToAgent/{agentId}/AgentInfo`，返回标准 `Message` 信封。查询失败时返回错误。
-- 查询读取节点元数据，视频地址用于下游播放。
+- 机载按“先订阅 `sendToAll`、`plane/liveliness/*`、`station/liveliness/*` 并注册查询接口，再声明 `plane/liveliness/{planeId}`”顺序上线；通信启动及发现
+  其他节点新上线或重连时向 `sendToAll` 广播本机 `AgentInfo`（`agentId = planeId`、`agentType = "Vehicle"`、配置 IP、`videoUrl` 与 `isSim`），按存活标记去重。
+- 机载接收其他节点 `AgentInfo` 时校验载荷 `agentId` 必须与信封 `senderId` 一致；支持 `queryToAgent/{agentId}/AgentInfo` 主动查询并返回标准 `Message` 信封
+  （失败时返回错误）。跨端握手与状态字段定义见 [状态上报](../../common/docs/groundstation-onboard-flow.md#状态上报) 与
+  [节点上线与查询](../../common/docs/groundstation-onboard-flow.md#节点上线与查询)。
 
 ### 7.3 无人机间
 
-- 第一版本支持最多 8 架无人机参与业务通信。
-- 必须支持状态交换、指定飞机单播和面向其他节点的 `sendToAll`。
-- `sendToAll` 表示投递给除本机外的节点，不要求使用网络层广播；无线通信优先单播。
+- 第一版本支持最多 `8` 架无人机参与机间通信，支持 `VehicleState` 状态交换、指定飞机单播（`sendToPlane/{planeId}`）及面向除本机外节点的 `sendToAll`
+  （无线通信优先单播承载，不要求网络层广播）。
 
 ### 7.4 可靠性
 
-- 任务、指令等控制消息必须具备接收确认和可靠传输机制。
-- 实时状态允许丢失，以最新有效状态为准，不逐条确认。
+- 入站控制消息（`TaskInfo`、`Command` 及除 `SetRate` 外的单次 `PodCommand`）由机载回发 `Ack` 接收确认，并在同一通信会话内按最近 `1024` 条去重（接收队列上限由 `[communication].rx_queue_max` 配置，随包 `1024`；`SystemParam` 无 `Ack` 与会话去重）。机载发往 `sendToStation` 的消息一律采用尽力发送；`[communication].ack_timeout_ms`（随包 `500` ms）与 `ack_max_retries`（随包 `3`）仅约束机载在非 `sendToStation` 主题上的可靠消息重传。
+- 实时状态与目标航迹允许丢失，接收端以最新有效状态为准，不逐条确认。
 
 ### 7.5 诊断信息上报
 
-机载通过 `sendToStation` 发送 `Alert { type, detail }`，便于地面站粗略定位飞控与任务执行问题。
-`detail` 使用中文描述，保留飞控原文、原始级别、API 名、错误枚举和已有字段名。
+机载向 `sendToStation` 发送 `Alert { type, detail }`（`detail` 使用中文描述，保留飞控原文、原始级别、API 名、错误枚举和协议字段名），完整 12 类 `Alert.type` 如下：
 
-| `type` | 上报内容 |
+| `type` | 触发时机与上报内容 |
 | --- | --- |
-| `flight_control_status_text` | 飞控 `Info` 及以上的 `status_text` 原始级别和完整文本，过滤 `Debug`。 |
-| `command_started`、`command_finished` | 独立指令（含 `SelfCheck`）开始、完成、失败或中止，包含指令类型、`commandId` 和结果原因。 |
-| `task_started`、`task_finished` | 任务开始和结束，包含任务类型、`taskId`、最终状态、已知行为树和节点及原因。结束包括完成、失败、显式停止、被新控制内容替换和人工接管。 |
-| `flight_control_command_started` | 实际调用低频飞控操作前的动作名和关键参数，覆盖任务内动作、自检、航线上传和启动，以及 Offboard 启动、重启和停止；不展开完整航线。 |
-| `flight_control_command_failed` | 飞控操作名和失败原因，保留 MAVSDK 原始结果，也包含未连接、参数无效等无法下发的原因。 |
-| `flight_control_state_changed` | 首次连接、断开、恢复，以及实际模式、解锁/上锁、离地/着地变化。每次连接首份有效状态按当前状态上报，不误报为状态切换。 |
-| `offboard_send_recovered` | 周期 Offboard 设定值接口从连续失败恢复成功；只表示接口恢复成功。 |
+| `low_voltage` | 实机飞控连接正常且电池电压低于安全告警阈值。 |
+| `manual_takeover` | 自动执行期间飞控切入人工接管模式导致任务或指令中止（同次执行仅报一次）。 |
+| `command_dispatch_failed` | 任意非 `SelfCheck` 独立飞行指令派发被拒（含自检互斥拒绝）或执行失败（含动作超时及航点/航线/前置调高飞控异常判败）。 |
+| `flight_control_status_text` | 飞控 `Info` 及以上级别 `status_text` 原始级别与全文（过滤 `Debug`；同级别同文本 `5` 秒去重，重连重置去重状态）。 |
+| `command_started` | 独立指令（含 `SelfCheck`）仲裁通过、准备执行时上报，包含指令类型与 `commandId`。 |
+| `command_finished` | 独立指令（含 `SelfCheck`）完成、失败或中止时上报，包含指令类型、`commandId` 及派发错误、超时等明确原因。 |
+| `task_started` | 任务仲裁通过、准备执行时上报，包含任务类型与 `taskId`。 |
+| `task_finished` | 任务完成、失败、显式停止、被新内容替换或人工接管结束时上报，含任务类型、`taskId`、终态、已知行为树/节点及原因。 |
+| `flight_control_command_started` | 调用低频飞控操作（解锁/上锁、起降/返航、自检、航线上传与启动、Offboard 启停/重启）前的动作名与关键参数（不展开完整航线）。 |
+| `flight_control_command_failed` | 低频飞控操作失败，或周期 Offboard 设定值连续发送首次失败及失败原因变化（保留底层原始结果及未连接、参数无效等原因）。 |
+| `flight_control_state_changed` | 飞控首次连接、断开、恢复，以及实际飞行模式、解锁/上锁、离地/着地变化（每次连接首份有效状态按当前状态上报，不误报切换）。 |
+| `offboard_send_recovered` | 周期 Offboard 设定值接口从连续发送失败恢复成功时上报一次（高频正常设定值本身不上报）。 |
 
-- 相同级别和文本的 `status_text` 在 5 秒内只报一次，不同文本或级别立即上报，重连重置去重状态。
-- 周期 Offboard 速度、加速度、姿态和推力设定值不上报；连续发送失败只报首次和原因变化，恢复时报一次。
-- 开始事件在仲裁通过、准备调用执行引擎时上报；同一次执行先报开始，再报至多一次结束。
-  旧报文重传及迟到结果不重复产生生命周期事件；普通节点的派发错误、超时和明确失败原因必须进入结束详情。
-- 保留 `TaskState`、`SelfCheckResult`、低电压、人工接管和指令失败上报。
-  人工接管仍只产生一次 `manual_takeover`，并补齐对应执行的结束事件。
-- Alert 由通信线程从最多 256 条的队列发送，允许缓存通信启动前的诊断。
-  队列满时淘汰最旧消息并记录本地日志，停止后拒绝新入队。
-  发送采用尽力发送，不增加持久化或断网历史补发；进程退出期间的诊断不保证送达。
+- 同一次执行严格遵循“先报一次开始、再报至多一次结束”，旧报文重传及迟到结果不重复产生生命周期事件；人工接管在产生一次 `manual_takeover` 的同时补齐结束事件。
+- 待发 `Alert` 最多缓存 `256` 条（允许缓存通信启动前的诊断），队列满时淘汰最旧项并记录本地日志，停止后拒绝新入队；采用尽力发送，不提供持久化或断网历史补发。
 
 ## 8. 系统参数与安全
 
-- 必须维护默认安全高度，支持启动配置和地面站运行时更新。
-- 实机必须在飞控连接正常时监测低电压，并向地面站发送告警。
-- 第一版本低电压只告警，不自动返航、降落、中止任务或接管友机任务。
-- 仿真飞机不执行低电压告警。
+- 机载维护默认安全高度（`[system].safe_height_m`，随包 `20.0` m），支持启动配置加载和地面站运行时动态更新。
+- 实机在飞控连接正常时持续监测电池电压，低于 `[safety].alert_voltage_threshold_v`（随包 `21.0` V）时向地面站发送 `low_voltage` 告警；第一版本低电压只告警，不自动返航、降落、中止任务或接管友机任务。
+- 仿真飞机（`AgentInfo.isSim = true`）不执行低电压告警。
 
 ## 9. 非目标
 
-第一版本不要求：
+第一版本不要求以下能力：
 
 - APM 飞控；
-- Body 坐标系速度控制；
-- 任务优先级、暂停恢复、队列或并行执行；
+- Body 机体系速度控制；
+- 任务优先级、暂停恢复、等待队列或并行执行；
 - 历史任务查询；
-- 雷达坐标转换、目标轨迹平滑或视觉目标地理定位；
+- 多机编队、机间避碰或其他机间协同决策（友机状态当前仅用于机载状态缓存及 `gcs_sim` 雷达友机航迹过滤）；
+- 机载图像采集、视觉检测跟踪、视频推流、雷达坐标转换、目标轨迹平滑或视觉目标地理定位；
 - 飞控内部的末制导开始条件和控制算法；
 - 盘旋半径、电子围栏和禁飞区；
-- 电量百分比；
-- 固定 CPU、内存、延迟或吞吐量指标。
+- 电池电量百分比；
+- 固定的 CPU、内存、延迟或吞吐量指标。
 
 ## 10. 验收
 
-需求是否满足以 [`TESTING.md`](TESTING.md) 中的对应场景为准。未执行的硬件或联调场景不得仅凭编译成功判定为通过。
+需求是否满足以 [`TESTING.md`](TESTING.md) 定义的测试环境、验收场景与通过标准为准；未执行的硬件、导引头或跨端联调场景不得仅凭编译成功判定为通过。
