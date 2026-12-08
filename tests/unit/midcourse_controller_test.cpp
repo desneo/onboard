@@ -397,6 +397,11 @@ int main() {
     static_assert(static_cast<std::uint8_t>(plane::algorithm::MidcoursePlanFail::TrajectoryEndpointSpeed) >
                       static_cast<std::uint8_t>(plane::algorithm::MidcoursePlanFail::HandoverGimbalRate),
                   "MidcoursePlanFail 新增枚举项应追加在末尾");
+    static_assert(static_cast<std::uint8_t>(plane::algorithm::MidcoursePlanFail::TrajectoryAccelInsufficient) >
+                          static_cast<std::uint8_t>(plane::algorithm::MidcoursePlanFail::TrajectoryEndpointSpeed) &&
+                      static_cast<std::uint8_t>(plane::algorithm::MidcoursePlanFail::TrajectoryProfileStall) >
+                          static_cast<std::uint8_t>(plane::algorithm::MidcoursePlanFail::TrajectoryAccelInsufficient),
+                  "MidcoursePlanFail 新增剖面失败枚举项应追加在末尾");
     try {
         test_target_timeout_boundaries_and_restart();
         test_new_session_ignores_cached_history();
