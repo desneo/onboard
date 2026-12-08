@@ -1,5 +1,14 @@
 #pragma once
 
+#if __has_include(<mavsdk/mavsdk.hpp>)
+#include <mavsdk/mavsdk.hpp>
+#include <mavsdk/plugins/action/action.hpp>
+#include <mavsdk/plugins/mavlink_passthrough/mavlink_passthrough.hpp>
+#include <mavsdk/plugins/mission/mission.hpp>
+#include <mavsdk/plugins/offboard/offboard.hpp>
+#include <mavsdk/plugins/param/param.hpp>
+#include <mavsdk/plugins/telemetry/telemetry.hpp>
+#else
 #include <mavsdk/mavsdk.h>
 #include <mavsdk/plugins/action/action.h>
 #include <mavsdk/plugins/mavlink_passthrough/mavlink_passthrough.h>
@@ -7,6 +16,7 @@
 #include <mavsdk/plugins/offboard/offboard.h>
 #include <mavsdk/plugins/param/param.h>
 #include <mavsdk/plugins/telemetry/telemetry.h>
+#endif
 
 #include <atomic>
 #include <condition_variable>
@@ -61,6 +71,9 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand& command,
                                        double current_yaw_deg, std::string& error) override;
     bool set_attitude(const AttitudeSetpoint& setpoint, std::string& error) override;
+    bool set_attitude_rate(const AttitudeRateSetpoint& setpoint, std::string& error) override;
+    void set_high_rate_own_callback(HighRateOwnCallback callback) override;
+    std::optional<HighRateOwnTelemetry> latest_high_rate_own() const override;
     bool get_cached_flight_control_params(FlightControlParams& params, std::string& error) const override;
     std::optional<TerminalGuidanceStatus> terminal_guidance_status() const override;
     bool start_terminal_guidance(std::uint64_t expected_link_generation, std::string& error) override;
@@ -202,11 +215,21 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::string flight_control_params_error_ = "尚未连接飞控并读取 PX4 参数";
     std::int64_t last_flight_control_params_attempt_ms_ = 0;
 
+    mutable std::mutex high_rate_mutex_;
+    HighRateOwnTelemetry high_rate_cache_{};
+    double distance_sensor_m_ = 0.0;
+    double distance_sensor_time_s_ = -1.0;
+    bool distance_sensor_valid_ = false;
+    double relative_altitude_m_ = 0.0;
+    bool relative_altitude_valid_ = false;
+    HighRateOwnCallback high_rate_own_cb_;
+
     std::mutex offboard_mutex_;
-    enum class OffboardSetpointKind { None, VelocityNed, Attitude };
+    enum class OffboardSetpointKind { None, VelocityNed, Attitude, AttitudeRate };
     mavsdk::Offboard::VelocityNedYaw velocity_setpoint_;
     std::optional<mavsdk::Offboard::AccelerationNed> acceleration_setpoint_;
     mavsdk::Offboard::Attitude attitude_setpoint_;
+    mavsdk::Offboard::AttitudeRate attitude_rate_setpoint_;
     OffboardSetpointKind offboard_setpoint_kind_ = OffboardSetpointKind::None;
     bool offboard_active_ = false;
     bool offboard_handover_ = false;

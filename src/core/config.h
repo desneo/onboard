@@ -72,6 +72,8 @@ struct AppConfig {
     int fc_heartbeat_timeout_ms = 5000;
     int fc_telemetry_rate_hz = 30;  ///< 飞控核心运动遥测（位置、NED 速度、欧拉角姿态）请求频率（Hz）。
     double fc_route_speed_m_s = 5.0;
+    double fc_attitude_rate_hz = 200.0;
+    double fc_pos_vel_rate_hz = 60.0;
 
     /// 是否仿真飞机：udp 链路且 fc_udp_url 端口处于当前 SITL 的 14580-14589，
     /// 或兼容的旧端口 14280-14289 时置为 true，同时用于 AgentInfo.isSim。
@@ -111,6 +113,16 @@ struct AppConfig {
         config.seeker_type = plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
         return config;
     }(bt_tick_period_s());
+
+    std::string e2e_guidance_mode = "midcourse";
+    std::string e2e_config_json = "config/e2e/config/gazebo_sim.json";
+    double e2e_control_hz = 60.0;
+    double e2e_warmup_s = 2.0;
+    double e2e_v_max_m_s = 40.0;
+    double e2e_auto_track_distance_m = 200.0;
+    bool e2e_gaze_assist_enable = true;
+    double e2e_caged_pitch_deg = -52.0;
+    std::string e2e_log_dir = "logs/e2e";
 };
 
 /// 根据机载部署预置中的吊舱品牌，解析中制导算法内部使用的导引头类型。

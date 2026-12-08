@@ -20,6 +20,7 @@
 #include "state/state_store_api.h"
 #include "task/command_context.h"
 #include "task/midcourse_state_provider.h"
+#include "task/nodes/e2e_controller.h"
 #include "task/nodes/midcourse_controller.h"
 #include "task/suicide_task_context.h"
 #include "task/task_execution_engine_api.h"
@@ -75,6 +76,7 @@ class TaskExecutionEngine final : public plane::core::IModule,
     plane::target::TargetStoreApi& target_store_;
     plane::camera::CameraControlApi& camera_control_;
     MidcourseController midcourse_controller_;
+    E2eController e2e_controller_;
 
     std::mutex mutex_;
     BT::Tree tree_;

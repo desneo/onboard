@@ -33,6 +33,7 @@ class TargetStore final : public plane::core::IModule, public TargetStoreApi {
 
     std::vector<plane::model::GcsTarget> gcs_targets() const override;
     bool gcs_target(const std::string& track_id, plane::model::GcsTarget& out) const override;
+    std::optional<TargetSnapshot> gcs_target_snapshot(const std::string& track_id) const override;
     std::vector<plane::model::GcsTarget> gcs_target_history(const std::string& track_id) const override;
     std::optional<std::int64_t> gcs_target_last_received_ms(const std::string& track_id) const override;
     std::uint64_t gcs_target_revision() const override;
@@ -46,6 +47,8 @@ class TargetStore final : public plane::core::IModule, public TargetStoreApi {
 
     struct Reception {
         std::int64_t received_ms = 0;
+        double received_mono_s = 0.0;
+        std::uint32_t sequence = 0;
         std::chrono::system_clock::time_point received_time;
     };
 

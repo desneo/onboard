@@ -100,6 +100,22 @@ bool TargetStore::gcs_target(const std::string& track_id, plane::model::GcsTarge
     return true;
 }
 
+std::optional<TargetSnapshot> TargetStore::gcs_target_snapshot(const std::string& track_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = gcs_latest_.find(track_id);
+    if (it == gcs_latest_.end()) {
+        return std::nullopt;
+    }
+    TargetSnapshot snap;
+    snap.target = it->second;
+    const auto rec = receptions_.find(track_id);
+    if (rec != receptions_.end()) {
+        snap.sequence = rec->second.sequence;
+        snap.receive_time_s = rec->second.received_mono_s;
+    }
+    return snap;
+}
+
 std::vector<plane::model::GcsTarget> TargetStore::gcs_target_history(const std::string& track_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = gcs_history_.find(track_id);
@@ -257,8 +273,11 @@ void TargetStore::on_gcs_target(const plane::model::GcsTarget& target) {
             return;
         }
         const auto now = plane::core::now_ms();
+        const double mono_s = plane::core::mono_now_s();
         auto& state = receptions_[target.trackId];
         state.received_ms = now;
+        state.received_mono_s = mono_s;
+        ++state.sequence;
         state.received_time = std::chrono::system_clock::now();
         gcs_latest_[target.trackId] = target;
         auto& history = gcs_history_[target.trackId];

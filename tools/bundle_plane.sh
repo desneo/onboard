@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # 组装 build/plane 独立运行目录（供 CMake 构建时自动调用）。
-# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs]
+# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs] [e2e_alg_library]
 set -euo pipefail
 
 BUILD_DIR="${1:?需要 build 目录}"
 ROOT="${2:?需要工程根目录}"
 MIDCOURSE_ALG_LIB="${3:?需要构建使用的中制导算法库路径}"
 EXTRA_LIB_DIRS="${4:-}"
+E2E_ALG_LIB="${5:-}"
 PLANE_DIR="${BUILD_DIR}/plane"
 
 if [ ! -x "${PLANE_DIR}/plane" ]; then
@@ -153,6 +154,27 @@ cp -a "${LIB_STAGE}/private/." "${PLANE_DIR}/lib/"
 
 # 按 SONAME 分发构建时链接的算法库，保证与公共接口匹配。
 install -m 0644 "${MIDCOURSE_ALG_LIB}" "${PLANE_DIR}/lib/libmidcourse_alg.so"
+if [ -n "${E2E_ALG_LIB}" ] && [ -f "${E2E_ALG_LIB}" ]; then
+  E2E_READELF="${READELF_BIN:-readelf}"
+  E2E_SONAME="$(LC_ALL=C "${E2E_READELF}" -d "${E2E_ALG_LIB}" 2>/dev/null | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p' | head -n 1 || true)"
+  E2E_REAL_FILE="$(readlink -f "${E2E_ALG_LIB}")"
+  E2E_BASE_NAME="$(basename "${E2E_REAL_FILE}")"
+  install -m 0644 "${E2E_REAL_FILE}" "${PLANE_DIR}/lib/${E2E_BASE_NAME}"
+  if [ -n "${E2E_SONAME}" ] && [ "${E2E_SONAME}" != "${E2E_BASE_NAME}" ]; then
+    ln -sf "${E2E_BASE_NAME}" "${PLANE_DIR}/lib/${E2E_SONAME}"
+  fi
+  if [ "libe2e_alg.so" != "${E2E_BASE_NAME}" ] && [ "libe2e_alg.so" != "${E2E_SONAME}" ]; then
+    ln -sf "${E2E_SONAME:-${E2E_BASE_NAME}}" "${PLANE_DIR}/lib/libe2e_alg.so"
+  fi
+  E2E_ROOT="$(dirname "$(dirname "${E2E_ALG_LIB}")")"
+  rm -rf -- "${PLANE_DIR}/config/e2e"
+  if [ -d "${E2E_ROOT}/config" ] && [ -d "${E2E_ROOT}/models" ]; then
+    mkdir -p "${PLANE_DIR}/config/e2e/config" "${PLANE_DIR}/config/e2e/models"
+    cp -f "${E2E_ROOT}/config/"*.json "${PLANE_DIR}/config/e2e/config/" 2>/dev/null || true
+    [ -f "${E2E_ROOT}/config/README.md" ] && cp -f "${E2E_ROOT}/config/README.md" "${PLANE_DIR}/config/e2e/config/" || true
+    cp -f "${E2E_ROOT}/models/"*.e2ewgt "${PLANE_DIR}/config/e2e/models/" 2>/dev/null || true
+  fi
+fi
 
 rm -f "${LDD_SNAPSHOT}"
 rm -rf -- "${LIB_STAGE}"

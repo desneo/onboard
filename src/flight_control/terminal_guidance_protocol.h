@@ -1,7 +1,12 @@
 #pragma once
 
+#if __has_include(<mavsdk/mavlink_address.hpp>)
+#include <mavsdk/mavlink_address.hpp>
+#include <mavsdk/mavlink_include.hpp>
+#else
 #include <mavsdk/mavlink_address.h>
 #include <mavsdk/mavlink_include.h>
+#endif
 
 #include <array>
 #include <cstdint>

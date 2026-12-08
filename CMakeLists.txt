@@ -17,6 +17,17 @@ execute_process(
 )
 
 include(cmake/Dependencies.cmake)
+if(_mavsdk_version STREQUAL "v4.1.0")
+  set(CMAKE_CXX_STANDARD 20)
+  add_compile_definitions(MAVSDK_ENABLE_MAVLINK_C_API=1)
+endif()
+
+add_library(plane_geo STATIC
+  src/geo/geo_tool.cpp
+)
+target_include_directories(plane_geo PUBLIC src)
+target_compile_options(plane_geo PRIVATE -Wall -Wextra)
+target_link_libraries(plane_geo PUBLIC plane::common_include PRIVATE GeographicLib::GeographicLib)
 
 add_library(plane_protocol STATIC
   src/communication/serialization.cpp
@@ -56,7 +67,6 @@ add_executable(plane
   src/state/state_monitor.cpp
   src/flight_control/attitude_conversion.cpp
   src/flight_control/flight_control_module.cpp
-  src/geo/geo_tool.cpp
   src/task/task_scheduler.cpp
   src/task/command_tree_plan.cpp
   src/task/nodes/arm_node.cpp
@@ -72,6 +82,8 @@ add_executable(plane
   src/task/nodes/wait_target_node.cpp
   src/task/nodes/midcourse_controller.cpp
   src/task/nodes/midcourse_node.cpp
+  src/task/nodes/e2e_controller.cpp
+  src/task/nodes/e2e_node.cpp
   src/task/nodes/terminal_guidance_node.cpp
   src/task/task_execution_engine.cpp
   src/target/target_store.cpp
@@ -85,8 +97,10 @@ target_compile_definitions(plane PRIVATE
 )
 target_link_libraries(plane PRIVATE
   plane_camera
+  plane_geo
   plane_protocol
   plane::midcourse_alg
+  plane::e2e_alg
   plane::deps
 )
 # 可执行文件直接输出到 build/plane/，该目录作为可整体拷贝的独立运行目录。
@@ -207,7 +221,7 @@ if(BUILD_TESTING)
   target_include_directories(task_target_monitor_test PRIVATE src)
   target_compile_options(task_target_monitor_test PRIVATE -Wall -Wextra)
   target_link_libraries(task_target_monitor_test PRIVATE
-    plane::common_include plane::eventpp plane::magic_enum plane::behaviortree plane::midcourse_alg spdlog::spdlog)
+    plane_geo plane::common_include plane::eventpp plane::magic_enum plane::behaviortree plane::midcourse_alg plane::e2e_alg spdlog::spdlog)
   add_test(NAME task_target_monitor COMMAND task_target_monitor_test)
   set_tests_properties(task_target_monitor PROPERTIES TIMEOUT 45)
 
@@ -314,13 +328,40 @@ if(BUILD_TESTING)
     spdlog::spdlog
   )
   add_test(NAME route_preflight COMMAND route_preflight_test)
+
+  add_executable(e2e_controller_test
+    tests/unit/e2e_controller_test.cpp
+    src/task/nodes/e2e_controller.cpp
+    src/task/command_tree_plan.cpp
+    src/core/config.cpp
+    src/core/runtime.cpp
+    src/core/time_utils.cpp
+    src/target/target_store.cpp
+  )
+  target_include_directories(e2e_controller_test PRIVATE src)
+  target_compile_options(e2e_controller_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(e2e_controller_test PRIVATE
+    PLANE_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    E2E_ALG_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../algorithm/e2e_alg"
+  )
+  target_link_libraries(e2e_controller_test PRIVATE
+    plane_camera
+    plane_geo
+    plane::common_include
+    plane::eventpp
+    plane::magic_enum
+    plane::e2e_alg
+    spdlog::spdlog
+  )
+  add_test(NAME e2e_controller COMMAND e2e_controller_test)
+  set_tests_properties(e2e_controller PROPERTIES TIMEOUT 30)
 endif()
 
 # 默认构建即组装 build/plane 独立运行目录：复制三方库、改写 rpath；不分发图像插件。
 add_custom_target(package_plane ALL
   COMMAND bash "${CMAKE_SOURCE_DIR}/tools/bundle_plane.sh" "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}"
-    "${PLANE_MIDCOURSE_ALG_LIBRARY}" "${PLANE_BUNDLE_LIB_DIRS}"
+    "${PLANE_MIDCOURSE_ALG_LIBRARY}" "${PLANE_BUNDLE_LIB_DIRS}" "${PLANE_E2E_ALG_LIBRARY}"
   DEPENDS plane
-  COMMENT "组装 build/plane 独立运行目录（三方库 + rpath）"
+  COMMENT "组装 build/plane 独立运行目录（三方库 + 算法库 + 模型/配置 + rpath）"
   VERBATIM
 )

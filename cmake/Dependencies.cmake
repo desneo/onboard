@@ -6,7 +6,10 @@ set(PLANE_COMMON_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../common/common_include"
     CACHE PATH "与外部交互的公共头文件目录（相对 plane 工程根）")
 set(PLANE_MIDCOURSE_ALG_LIBRARY
     "${CMAKE_SOURCE_DIR}/../algorithm/midcourse_alg/build/libmidcourse_alg.so"
-    CACHE FILEPATH "中制导算法 aarch64 动态库")
+    CACHE FILEPATH "中制导算法动态库")
+set(PLANE_E2E_ALG_LIBRARY
+    "${CMAKE_SOURCE_DIR}/../algorithm/e2e_alg/build/libe2e_alg.so"
+    CACHE FILEPATH "端到端制导算法动态库")
 set(_plane_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
 if(NOT _plane_target_arch MATCHES "^(aarch64|arm64|ARM64)$")
   if(CMAKE_CXX_COMPILER_TARGET MATCHES "^(aarch64|arm64|ARM64)")
@@ -37,11 +40,29 @@ endif()
 
 if(_plane_target_arch MATCHES "^(aarch64|arm64|ARM64)$")
   set(PLANE_PLATFORM_ARCH "arm64")
+  set(_plane_default_ubuntu "22.04")
 else()
   set(PLANE_PLATFORM_ARCH "x64")
+  set(_plane_default_ubuntu "22.04")
+  if(EXISTS "/etc/os-release")
+    file(STRINGS "/etc/os-release" _os_fields REGEX "^VERSION_ID=")
+    foreach(_field IN LISTS _os_fields)
+      if(_field MATCHES "^VERSION_ID=[\"']?([^\"']+)[\"']?$")
+        if(EXISTS "${PLANE_3RDPARTY_DIR}/fmt/12.2.0/x64/ubuntu${CMAKE_MATCH_1}")
+          set(_plane_default_ubuntu "${CMAKE_MATCH_1}")
+        endif()
+      endif()
+    endforeach()
+  endif()
 endif()
-set(PLANE_PLATFORM_DIR "${PLANE_PLATFORM_ARCH}/ubuntu22.04"
-    CACHE STRING "三方库平台子目录（按 CPU 架构自动选择，可覆盖）")
+set(PLANE_PLATFORM_DIR "${PLANE_PLATFORM_ARCH}/ubuntu${_plane_default_ubuntu}"
+    CACHE STRING "三方库平台子目录（按目标 CPU 架构自动选择，可覆盖）")
+
+if(PLANE_PLATFORM_DIR MATCHES "ubuntu24\\.04" AND EXISTS "${PLANE_3RDPARTY_DIR}/mavsdk/v4.1.0/${PLANE_PLATFORM_DIR}")
+  set(_mavsdk_version "v4.1.0")
+else()
+  set(_mavsdk_version "v3.17.4")
+endif()
 
 foreach(_dir "${PLANE_3RDPARTY_DIR}" "${PLANE_COMMON_INCLUDE_DIR}")
   if(NOT EXISTS "${_dir}")
@@ -53,7 +74,7 @@ list(PREPEND CMAKE_PREFIX_PATH
   "${PLANE_3RDPARTY_DIR}/fmt/12.2.0/${PLANE_PLATFORM_DIR}"
   "${PLANE_3RDPARTY_DIR}/spdlog/v1.17.0/${PLANE_PLATFORM_DIR}"
   "${PLANE_3RDPARTY_DIR}/geographiclib/v2.7/${PLANE_PLATFORM_DIR}"
-  "${PLANE_3RDPARTY_DIR}/mavsdk/v3.17.4/${PLANE_PLATFORM_DIR}"
+  "${PLANE_3RDPARTY_DIR}/mavsdk/${_mavsdk_version}/${PLANE_PLATFORM_DIR}"
   "${PLANE_3RDPARTY_DIR}/zenohc/1.10.0/${PLANE_PLATFORM_DIR}"
   "${PLANE_3RDPARTY_DIR}/zenohcpp/1.10.0/${PLANE_PLATFORM_DIR}"
 )
@@ -112,6 +133,14 @@ set_target_properties(plane_midcourse_alg PROPERTIES
 # 防止两套公共模型在后续升级时发生偏差。
 target_link_libraries(plane_midcourse_alg INTERFACE plane_common_include)
 
+if(NOT EXISTS "${PLANE_E2E_ALG_LIBRARY}")
+  message(FATAL_ERROR "缺少端到端制导算法库: ${PLANE_E2E_ALG_LIBRARY}")
+endif()
+add_library(plane_e2e_alg SHARED IMPORTED GLOBAL)
+set_target_properties(plane_e2e_alg PROPERTIES
+  IMPORTED_LOCATION "${PLANE_E2E_ALG_LIBRARY}")
+target_link_libraries(plane_e2e_alg INTERFACE plane_common_include)
+
 add_library(plane_deps INTERFACE)
 target_link_libraries(plane_deps INTERFACE
   fmt::fmt
@@ -135,6 +164,7 @@ add_library(plane::eventpp ALIAS plane_eventpp)
 add_library(plane::magic_enum ALIAS plane_magic_enum)
 add_library(plane::nlohmann_json ALIAS plane_nlohmann_json)
 add_library(plane::midcourse_alg ALIAS plane_midcourse_alg)
+add_library(plane::e2e_alg ALIAS plane_e2e_alg)
 
 foreach(_target fmt::fmt spdlog::spdlog GeographicLib::GeographicLib MAVSDK::mavsdk
                 zenohc::lib zenohcxx::zenohc)
@@ -165,13 +195,15 @@ if(_plane_is_arm64_target AND
 endif()
 
 get_filename_component(_plane_midcourse_alg_dir "${PLANE_MIDCOURSE_ALG_LIBRARY}" DIRECTORY)
+get_filename_component(_plane_e2e_alg_dir "${PLANE_E2E_ALG_LIBRARY}" DIRECTORY)
 set(_plane_bundle_lib_dir_list
   "${PLANE_3RDPARTY_DIR}/fmt/12.2.0/${PLANE_PLATFORM_DIR}/lib"
   "${PLANE_3RDPARTY_DIR}/spdlog/v1.17.0/${PLANE_PLATFORM_DIR}/lib"
   "${PLANE_3RDPARTY_DIR}/geographiclib/v2.7/${PLANE_PLATFORM_DIR}/lib"
-  "${PLANE_3RDPARTY_DIR}/mavsdk/v3.17.4/${PLANE_PLATFORM_DIR}/lib"
+  "${PLANE_3RDPARTY_DIR}/mavsdk/${_mavsdk_version}/${PLANE_PLATFORM_DIR}/lib"
   "${PLANE_3RDPARTY_DIR}/zenohc/1.10.0/${PLANE_PLATFORM_DIR}/lib"
   "${PLANE_3RDPARTY_DIR}/behaviortree/4.10.0/${PLANE_PLATFORM_DIR}/lib"
   "${_plane_midcourse_alg_dir}"
+  "${_plane_e2e_alg_dir}"
 )
 list(JOIN _plane_bundle_lib_dir_list ":" PLANE_BUNDLE_LIB_DIRS)

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 #include "message.h"
@@ -23,6 +24,28 @@ struct TaskGimbalAngles {
     double pitch_deg = 0.0;
 };
 
+/// 只读光学导引头测量快照（弧度制，receive_time_s 为本机 CLOCK_MONOTONIC 秒，供高频闭环算法消费）。
+struct PodOpticalMeasurement {
+    bool valid = false;
+    bool connected = false;
+    bool tracking = false;
+    bool can_move = false;
+    std::uint32_t sequence = 0;
+    double receive_time_s = 0.0;
+    double frame_yaw_rad = 0.0;
+    double frame_pitch_rad = 0.0;
+    double frame_yaw_rate_rad_s = 0.0;
+    double frame_pitch_rate_rad_s = 0.0;
+    bool frame_rate_valid = false;
+    double yaw_misalignment_rad = 0.0;
+    double pitch_misalignment_rad = 0.0;
+    double yaw_los_rate_rad_s = 0.0;
+    double pitch_los_rate_rad_s = 0.0;
+    bool los_rate_valid = false;
+};
+
+using PodOpticalMeasurementCallback = std::function<void(const PodOpticalMeasurement&)>;
+
 class CameraControlApi {
    public:
     virtual ~CameraControlApi() = default;
@@ -36,6 +59,15 @@ class CameraControlApi {
     virtual std::optional<PodGimbalState> gimbal_state() const { return std::nullopt; }
     /// 当前是否存在有效吊舱遥测且导引头处于有效跟踪状态（跟踪有效=true）。
     virtual bool tracking_valid() const { return false; }
+    /// 当前配置的导引头是否支持机械转向。
+    virtual bool can_move() const {
+        const auto state = pod_state();
+        return state && state->canMove;
+    }
+    /// 获取最新只读光学导引头测量快照（不改变外部 PodState 协议与任务控制行为）。
+    virtual std::optional<PodOpticalMeasurement> latest_optical_measurement() const { return std::nullopt; }
+    /// 注册收到新有效导引头遥测帧时的只读回调（在相机工作线程触发，空回调取消注册）。
+    virtual void set_optical_measurement_callback(PodOpticalMeasurementCallback) {}
 
     /// 开始一轮任务云台控制；新会话会清除上一轮人工接管状态。
     virtual void begin_task_gimbal_control() {}

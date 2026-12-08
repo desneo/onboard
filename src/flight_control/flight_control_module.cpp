@@ -1,6 +1,10 @@
 #include "flight_control/flight_control_module.h"
 
+#if __has_include(<mavsdk/mavlink_include.hpp>)
+#include <mavsdk/mavlink_include.hpp>
+#else
 #include <mavsdk/mavlink_include.h>
+#endif
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -23,10 +27,16 @@
 
 namespace plane::flight_control {
 
+using plane::core::mono_now_s;
 using plane::core::now_ms;
 using plane::core::normalize_log_zero;
 
 namespace {
+
+constexpr double kRadToDeg = 57.2957795130823208768;
+constexpr double kDistanceSensorFreshS = 0.5;
+constexpr double kSerialLowBaudLimitHz = 50.0;
+constexpr double kSerialLowBaudPosVelHz = 25.0;
 
 constexpr int kMonitorIntervalMs = 200;
 constexpr int kOffboardIntervalMs = 50;
@@ -498,9 +508,14 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
             cache_.absolute_altitude_m = value.absolute_altitude_m;
             cache_.position_updated = ManualTakeover::Clock::now();
         }
+        if (std::isfinite(value.relative_altitude_m)) {
+            std::lock_guard<std::mutex> hlock(high_rate_mutex_);
+            relative_altitude_m_ = value.relative_altitude_m;
+            relative_altitude_valid_ = true;
+        }
         update_takeover_evidence();
     });
-    telemetry_->subscribe_home([this, generation](mavsdk::Telemetry::Position value) {
+    telemetry_->subscribe_home([this, generation](const auto& value) {
         if (connection_generation_ != generation) {
             return;
         }
@@ -536,6 +551,84 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         cache_.vn_m_s = value.north_m_s;
         cache_.ve_m_s = value.east_m_s;
         cache_.vd_m_s = value.down_m_s;
+    });
+    telemetry_->subscribe_attitude_quaternion([this, generation](mavsdk::Telemetry::Quaternion value) {
+        if (connection_generation_ != generation) return;
+        if (!std::isfinite(value.w) || !std::isfinite(value.x) || !std::isfinite(value.y) ||
+            !std::isfinite(value.z)) {
+            return;
+        }
+        HighRateOwnTelemetry snap;
+        HighRateOwnCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(high_rate_mutex_);
+            high_rate_cache_.quaternion_wxyz[0] = value.w;
+            high_rate_cache_.quaternion_wxyz[1] = value.x;
+            high_rate_cache_.quaternion_wxyz[2] = value.y;
+            high_rate_cache_.quaternion_wxyz[3] = value.z;
+            high_rate_cache_.attitude_valid = true;
+            high_rate_cache_.receive_time_s = mono_now_s();
+            if (distance_sensor_valid_ &&
+                (high_rate_cache_.receive_time_s - distance_sensor_time_s_) <= kDistanceSensorFreshS) {
+                high_rate_cache_.agl_m = distance_sensor_m_;
+                high_rate_cache_.agl_valid = true;
+            } else if (relative_altitude_valid_) {
+                high_rate_cache_.agl_m = relative_altitude_m_;
+                high_rate_cache_.agl_valid = true;
+            } else if (high_rate_cache_.local_position_valid) {
+                high_rate_cache_.agl_m = -high_rate_cache_.position_ned_m[2];
+                high_rate_cache_.agl_valid = true;
+            }
+            snap = high_rate_cache_;
+            cb = high_rate_own_cb_;
+        }
+        if (cb) {
+            cb(snap);
+        }
+    });
+    telemetry_->subscribe_attitude_angular_velocity_body(
+        [this, generation](mavsdk::Telemetry::AngularVelocityBody value) {
+            if (connection_generation_ != generation) return;
+            if (!std::isfinite(value.roll_rad_s) || !std::isfinite(value.pitch_rad_s) ||
+                !std::isfinite(value.yaw_rad_s)) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(high_rate_mutex_);
+            high_rate_cache_.body_rate_frd_rad_s[0] = value.roll_rad_s;
+            high_rate_cache_.body_rate_frd_rad_s[1] = value.pitch_rad_s;
+            high_rate_cache_.body_rate_frd_rad_s[2] = value.yaw_rad_s;
+            high_rate_cache_.body_rate_valid = true;
+        });
+    telemetry_->subscribe_position_velocity_ned([this, generation](mavsdk::Telemetry::PositionVelocityNed value) {
+        if (connection_generation_ != generation) return;
+        if (!std::isfinite(value.position.north_m) || !std::isfinite(value.position.east_m) ||
+            !std::isfinite(value.position.down_m) || !std::isfinite(value.velocity.north_m_s) ||
+            !std::isfinite(value.velocity.east_m_s) || !std::isfinite(value.velocity.down_m_s)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(high_rate_mutex_);
+        high_rate_cache_.position_ned_m[0] = value.position.north_m;
+        high_rate_cache_.position_ned_m[1] = value.position.east_m;
+        high_rate_cache_.position_ned_m[2] = value.position.down_m;
+        high_rate_cache_.velocity_ned_m_s[0] = value.velocity.north_m_s;
+        high_rate_cache_.velocity_ned_m_s[1] = value.velocity.east_m_s;
+        high_rate_cache_.velocity_ned_m_s[2] = value.velocity.down_m_s;
+        high_rate_cache_.local_position_valid = true;
+        high_rate_cache_.receive_time_s = mono_now_s();
+    });
+    telemetry_->subscribe_distance_sensor([this, generation](mavsdk::Telemetry::DistanceSensor value) {
+        if (connection_generation_ != generation) return;
+        if (!std::isfinite(value.current_distance_m) || value.current_distance_m < 0.0F) {
+            return;
+        }
+        if (std::isfinite(value.maximum_distance_m) && value.maximum_distance_m > 0.0F &&
+            value.current_distance_m > value.maximum_distance_m) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(high_rate_mutex_);
+        distance_sensor_m_ = value.current_distance_m;
+        distance_sensor_time_s_ = mono_now_s();
+        distance_sensor_valid_ = true;
     });
     telemetry_->subscribe_fixedwing_metrics([this, generation](mavsdk::Telemetry::FixedwingMetrics value) {
         if (connection_generation_ != generation) {
@@ -741,6 +834,15 @@ void FlightControlModule::detach_system() {
         cache_.last_alert_status_text_ms = 0;
         monitor_snapshot = build_own_state_locked();
     }
+    {
+        std::lock_guard<std::mutex> hlock(high_rate_mutex_);
+        high_rate_cache_ = {};
+        distance_sensor_m_ = 0.0;
+        distance_sensor_time_s_ = -1.0;
+        distance_sensor_valid_ = false;
+        relative_altitude_m_ = 0.0;
+        relative_altitude_valid_ = false;
+    }
     event_bus_.publish(plane::state::events::kOwnStateChanged, monitor_snapshot);
     mission_.reset();
     param_.reset();
@@ -825,6 +927,8 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
     if (!telemetry_) {
         return;
     }
+    const bool e2e_high_rate_mode =
+        (config_.e2e_guidance_mode == "e2e" || config_.e2e_guidance_mode == "e2e_check");
     const auto now = ManualTakeover::Clock::now();
     std::uint64_t generation = 0;
     std::uint64_t link_gen = 0;
@@ -864,7 +968,7 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
         link_gen = link_generation_;
         pending_telemetry_rate_requests_ += static_cast<std::size_t>(need_position) +
                                             static_cast<std::size_t>(need_attitude) +
-                                            (need_unused_suppression ? 10U : 0U);
+                                            (need_unused_suppression ? (e2e_high_rate_mode ? 11U : 10U) : 0U);
     }
 
     const int configured_rate_hz = config_.fc_telemetry_rate_hz > 0 ? config_.fc_telemetry_rate_hz : 30;
@@ -939,8 +1043,26 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
 
     telemetry_->set_rate_fixedwing_metrics_async(kFixedwingMetricsRateHz, make_aux_callback("VFR_HUD"));
     telemetry_->set_rate_imu_async(kDisableStreamRateHz, make_aux_callback("HIGHRES_IMU"));
-    telemetry_->set_rate_attitude_quaternion_async(kDisableStreamRateHz, make_aux_callback("ATTITUDE_QUATERNION"));
-    telemetry_->set_rate_position_velocity_ned_async(kDisableStreamRateHz, make_aux_callback("LOCAL_POSITION_NED"));
+    if (e2e_high_rate_mode) {
+        double att_hz = config_.fc_attitude_rate_hz;
+        double pos_hz = config_.fc_pos_vel_rate_hz;
+        if (config_.fc_link_type == "serial" && config_.fc_serial_baud > 0 && config_.fc_serial_baud <= 115200) {
+            const double clamped_att = std::min(att_hz, kSerialLowBaudLimitHz);
+            const double clamped_pos = std::min(pos_hz, kSerialLowBaudPosVelHz);
+            SPDLOG_WARN(
+                "检测到低速串口飞控链路，自动限制高频遥测速率: fc_serial_baud={} "
+                "attitude_rate_hz={:.1f}->{:.1f} pos_vel_rate_hz={:.1f}->{:.1f}",
+                config_.fc_serial_baud, att_hz, clamped_att, pos_hz, clamped_pos);
+            att_hz = clamped_att;
+            pos_hz = clamped_pos;
+        }
+        telemetry_->set_rate_attitude_quaternion_async(att_hz, make_aux_callback("ATTITUDE_QUATERNION"));
+        telemetry_->set_rate_position_velocity_ned_async(pos_hz, make_aux_callback("LOCAL_POSITION_NED"));
+        telemetry_->set_rate_distance_sensor_async(std::min(pos_hz, 60.0), make_aux_callback("DISTANCE_SENSOR"));
+    } else {
+        telemetry_->set_rate_attitude_quaternion_async(kDisableStreamRateHz, make_aux_callback("ATTITUDE_QUATERNION"));
+        telemetry_->set_rate_position_velocity_ned_async(kDisableStreamRateHz, make_aux_callback("LOCAL_POSITION_NED"));
+    }
     telemetry_->set_rate_odometry_async(kDisableStreamRateHz, make_aux_callback("ODOMETRY"));
     telemetry_->set_rate_altitude_async(kDisableStreamRateHz, make_aux_callback("ALTITUDE"));
     telemetry_->set_rate_scaled_imu_async(kDisableStreamRateHz, make_aux_callback("SCALED_IMU"));
@@ -1037,6 +1159,16 @@ void FlightControlModule::refresh_flight_control_params_cache_if_needed() {
               read_positive("MPC_Z_VEL_MAX_UP", value.mpc_z_vel_max_up) &&
               read_positive("MPC_Z_VEL_MAX_DN", value.mpc_z_vel_max_dn) &&
               read_positive("MPC_ACC_HOR_MAX", value.mpc_acc_hor_max);
+    if (ok) {
+        const auto [thr_res, thr_val] = param_->get_param_float("MPC_THR_HOVER");
+        if (thr_res == mavsdk::Param::Result::Success && std::isfinite(thr_val) && thr_val > 0.01F && thr_val < 0.99F) {
+            value.mpc_thr_hover = thr_val;
+            value.mpc_thr_hover_valid = true;
+            std::lock_guard<std::mutex> hlock(high_rate_mutex_);
+            high_rate_cache_.hover_thrust = thr_val;
+            high_rate_cache_.hover_thrust_valid = true;
+        }
+    }
     if (ok && !connected_) {
         ok = false;
         error = "读取 PX4 参数期间飞控连接中断";
@@ -1101,6 +1233,8 @@ void FlightControlModule::offboard_loop() {
                 report_offboard_result("Offboard 速度", send_velocity_setpoint_locked());
             } else if (offboard_setpoint_kind_ == OffboardSetpointKind::Attitude) {
                 report_offboard_result("Offboard Attitude", offboard_->set_attitude(attitude_setpoint_));
+            } else if (offboard_setpoint_kind_ == OffboardSetpointKind::AttitudeRate) {
+                report_offboard_result("Offboard AttitudeRate", offboard_->set_attitude_rate(attitude_rate_setpoint_));
             }
         }
     }
@@ -1632,6 +1766,97 @@ bool FlightControlModule::set_attitude(const AttitudeSetpoint& command, std::str
         normalize_log_zero(attitude_setpoint_.pitch_deg, 2), normalize_log_zero(attitude_setpoint_.yaw_deg, 2),
         normalize_log_zero(attitude_setpoint_.thrust_value, 3));
     return true;
+}
+
+bool FlightControlModule::set_attitude_rate(const AttitudeRateSetpoint& command, std::string& error) {
+    if (!wait_for_control(error)) {
+        return false;
+    }
+    if (!std::isfinite(command.roll_rate_rad_s) || !std::isfinite(command.pitch_rate_rad_s) ||
+        !std::isfinite(command.yaw_rate_rad_s) || !std::isfinite(command.thrust_value)) {
+        error = "AttitudeRate 设定值包含非有限值";
+        report_offboard_error("Offboard AttitudeRate", error, true);
+        return false;
+    }
+
+    mavsdk::Offboard::AttitudeRate setpoint;
+    setpoint.roll_deg_s = static_cast<float>(command.roll_rate_rad_s * kRadToDeg);
+    setpoint.pitch_deg_s = static_cast<float>(command.pitch_rate_rad_s * kRadToDeg);
+    setpoint.yaw_deg_s = static_cast<float>(command.yaw_rate_rad_s * kRadToDeg);
+    setpoint.thrust_value = std::clamp(static_cast<float>(command.thrust_value), 0.0F, 1.0F);
+
+    bool telemetry_offboard = false;
+    {
+        std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+        telemetry_offboard = cache_.flight_mode == mavsdk::Telemetry::FlightMode::Offboard;
+    }
+
+    std::lock_guard<std::mutex> lock(offboard_mutex_);
+    if (!offboard_ || !connected_) {
+        error = "飞控未连接";
+        report_offboard_error("Offboard AttitudeRate", "Offboard AttitudeRate 设定值下发失败: " + error);
+        return false;
+    }
+    diagnostics_.offboard_input_validity(connection_generation_.load(), "Offboard AttitudeRate", true);
+    attitude_rate_setpoint_ = setpoint;
+    offboard_setpoint_kind_ = OffboardSetpointKind::AttitudeRate;
+    const mavsdk::Offboard::Result result = offboard_->set_attitude_rate(attitude_rate_setpoint_);
+    report_offboard_result("Offboard AttitudeRate", result);
+    if (result != mavsdk::Offboard::Result::Success) {
+        error = "Offboard AttitudeRate 设定值下发失败: " + result_text(result);
+        return false;
+    }
+    const std::int64_t now = now_ms();
+    if (offboard_active_ && telemetry_offboard) {
+        return true;
+    }
+    if (offboard_active_ && now - last_offboard_start_ms_ < kOffboardRestartIntervalMs) {
+        return true;
+    }
+    const bool restarting = offboard_active_;
+    report_command_started(restarting ? "OffboardStart（AttitudeRate 重新启动）" : "OffboardStart（AttitudeRate）");
+    const auto start_result = await_async<mavsdk::Offboard::Result>(
+        [this](mavsdk::Offboard::ResultCallback cb) { offboard_->start_async(std::move(cb)); });
+    if (start_result != mavsdk::Offboard::Result::Success) {
+        error = "下发飞控 OffboardStart（AttitudeRate）失败: " + result_text(start_result);
+        report_command_failed(error);
+        return false;
+    }
+    offboard_active_ = true;
+    last_offboard_start_ms_ = now;
+    SPDLOG_INFO(
+        "下发飞控指令成功: Offboard 角速率{}（roll_deg_s={:.1f} pitch_deg_s={:.1f} "
+        "yaw_deg_s={:.1f} thrust_value={:.3f}）",
+        restarting ? "重新启动" : "启动", normalize_log_zero(attitude_rate_setpoint_.roll_deg_s, 1),
+        normalize_log_zero(attitude_rate_setpoint_.pitch_deg_s, 1),
+        normalize_log_zero(attitude_rate_setpoint_.yaw_deg_s, 1),
+        normalize_log_zero(attitude_rate_setpoint_.thrust_value, 3));
+    return true;
+}
+
+void FlightControlModule::set_high_rate_own_callback(HighRateOwnCallback callback) {
+    std::lock_guard<std::mutex> lock(high_rate_mutex_);
+    high_rate_own_cb_ = std::move(callback);
+}
+
+std::optional<HighRateOwnTelemetry> FlightControlModule::latest_high_rate_own() const {
+    std::lock_guard<std::mutex> lock(high_rate_mutex_);
+    if (!high_rate_cache_.attitude_valid && !high_rate_cache_.local_position_valid) {
+        return std::nullopt;
+    }
+    HighRateOwnTelemetry copy = high_rate_cache_;
+    const double now_s = mono_now_s();
+    if (distance_sensor_valid_ && (now_s - distance_sensor_time_s_) <= kDistanceSensorFreshS) {
+        copy.agl_m = distance_sensor_m_;
+        copy.agl_valid = true;
+    } else if (relative_altitude_valid_) {
+        copy.agl_m = relative_altitude_m_;
+        copy.agl_valid = true;
+    } else if (copy.local_position_valid) {
+        copy.agl_m = -copy.position_ned_m[2];
+        copy.agl_valid = true;
+    }
+    return copy;
 }
 
 bool FlightControlModule::get_cached_flight_control_params(FlightControlParams& params, std::string& error) const {

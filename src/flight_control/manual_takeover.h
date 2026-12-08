@@ -1,6 +1,10 @@
 #pragma once
 
+#if __has_include(<mavsdk/plugins/telemetry/telemetry.hpp>)
+#include <mavsdk/plugins/telemetry/telemetry.hpp>
+#else
 #include <mavsdk/plugins/telemetry/telemetry.h>
+#endif
 
 #include <chrono>
 #include <optional>

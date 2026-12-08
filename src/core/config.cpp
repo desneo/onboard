@@ -472,6 +472,8 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"flight_control.heartbeat_timeout_ms", "fc_heartbeat_timeout_ms"},
         {"flight_control.telemetry_rate_hz", "fc_telemetry_rate_hz"},
         {"flight_control.route_speed_m_s", "fc_route_speed_m_s"},
+        {"flight_control.attitude_rate_hz", "fc_attitude_rate_hz"},
+        {"flight_control.pos_vel_rate_hz", "fc_pos_vel_rate_hz"},
         {"behavior_tree.tree_update_rate_hz", "bt_update_rate_hz"},
         {"behavior_tree.node_timeout_ms", "bt_node_timeout_ms"},
         {"behavior_tree.mission_start_timeout_ms", "bt_mission_start_timeout_ms"},
@@ -608,6 +610,16 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             out.fc_telemetry_rate_hz = rate_hz;
         } else if (key == "fc_route_speed_m_s") {
             out.fc_route_speed_m_s = std::stod(value);
+        } else if (key == "fc_attitude_rate_hz") {
+            out.fc_attitude_rate_hz = std::stod(value);
+            if (!std::isfinite(out.fc_attitude_rate_hz) || out.fc_attitude_rate_hz <= 0.0) {
+                throw std::invalid_argument("flight_control.attitude_rate_hz 必须为正数");
+            }
+        } else if (key == "fc_pos_vel_rate_hz") {
+            out.fc_pos_vel_rate_hz = std::stod(value);
+            if (!std::isfinite(out.fc_pos_vel_rate_hz) || out.fc_pos_vel_rate_hz <= 0.0) {
+                throw std::invalid_argument("flight_control.pos_vel_rate_hz 必须为正数");
+            }
         } else if (key == "bt_update_rate_hz") {
             const int rate_hz = parse_positive_int(value);
             if (rate_hz == 0) {
@@ -650,6 +662,46 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             }
         } else if (key == "midcourse_target_invalid_grace_s") {
             load_midcourse_algorithm_option(raw_key, value, out);
+        } else if (key == "e2e.guidance_mode") {
+            if (value != "midcourse" && value != "e2e" && value != "e2e_check") {
+                throw std::invalid_argument("e2e.guidance_mode 非法: " + value);
+            }
+            out.e2e_guidance_mode = value;
+        } else if (key == "e2e.config_json") {
+            if (value.empty()) {
+                throw std::invalid_argument("e2e.config_json 不能为空");
+            }
+            out.e2e_config_json = value;
+        } else if (key == "e2e.control_hz") {
+            out.e2e_control_hz = std::stod(value);
+            if (!std::isfinite(out.e2e_control_hz) || out.e2e_control_hz <= 0.0) {
+                throw std::invalid_argument("e2e.control_hz 必须为正数");
+            }
+        } else if (key == "e2e.warmup_s") {
+            out.e2e_warmup_s = std::stod(value);
+            if (!std::isfinite(out.e2e_warmup_s) || out.e2e_warmup_s < 0.0) {
+                throw std::invalid_argument("e2e.warmup_s 不能为负数");
+            }
+        } else if (key == "e2e.v_max_m_s") {
+            out.e2e_v_max_m_s = std::stod(value);
+            if (!std::isfinite(out.e2e_v_max_m_s) || out.e2e_v_max_m_s < 18.0 || out.e2e_v_max_m_s > 65.0) {
+                throw std::invalid_argument("e2e.v_max_m_s 超出有效范围 [18, 65]");
+            }
+        } else if (key == "e2e.auto_track_distance_m") {
+            out.e2e_auto_track_distance_m = std::stod(value);
+            if (!std::isfinite(out.e2e_auto_track_distance_m) || out.e2e_auto_track_distance_m < 0.0) {
+                throw std::invalid_argument("e2e.auto_track_distance_m 不能为负数");
+            }
+        } else if (key == "e2e.gaze_assist_enable") {
+            out.e2e_gaze_assist_enable = parse_bool(value);
+        } else if (key == "e2e.caged_pitch_deg") {
+            out.e2e_caged_pitch_deg = std::stod(value);
+            if (!std::isfinite(out.e2e_caged_pitch_deg) || out.e2e_caged_pitch_deg < -90.0 ||
+                out.e2e_caged_pitch_deg > 30.0) {
+                throw std::invalid_argument("e2e.caged_pitch_deg 超出有效范围 [-90, 30]");
+            }
+        } else if (key == "e2e.log_dir") {
+            out.e2e_log_dir = value;
         } else if (key == "terminal_guidance_enter_on_handover") {
             if (value == "true") {
                 out.terminal_guidance_enter_on_handover = true;
@@ -721,10 +773,21 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
     loaded.bt_update_rate_hz = 0;
     loaded.bt_mission_start_timeout_ms = 3000;
     loaded.fc_telemetry_rate_hz = 30;
+    loaded.fc_attitude_rate_hz = 200.0;
+    loaded.fc_pos_vel_rate_hz = 60.0;
     loaded.midcourse_target_history_size = 0;
     loaded.midcourse_target_timeout_ms = 0;
     loaded.midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;
     loaded.terminal_guidance_enter_on_handover = true;
+    loaded.e2e_guidance_mode = "midcourse";
+    loaded.e2e_config_json = "config/e2e/config/gazebo_sim.json";
+    loaded.e2e_control_hz = 60.0;
+    loaded.e2e_warmup_s = 2.0;
+    loaded.e2e_v_max_m_s = 40.0;
+    loaded.e2e_auto_track_distance_m = 200.0;
+    loaded.e2e_gaze_assist_enable = true;
+    loaded.e2e_caged_pitch_deg = -52.0;
+    loaded.e2e_log_dir = "logs/e2e";
     std::string profile;
     try {
         profile = read_main_config(path, loaded);

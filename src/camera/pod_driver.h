@@ -22,6 +22,14 @@ struct PodGimbalTelemetry {
     double pitch_rate_deg_s = 0.0;
 };
 
+struct PodOpticalTrackingTelemetry {
+    double yaw_misalignment_deg = 0.0;
+    double pitch_misalignment_deg = 0.0;
+    double yaw_los_rate_deg_s = 0.0;
+    double pitch_los_rate_deg_s = 0.0;
+    bool los_rate_valid = false;
+};
+
 using PodFieldsDecoder = void (*)(const PodFrame& frame,
                                   std::map<std::string, plane::model::PodStateField>& fields);
 
@@ -32,6 +40,7 @@ struct PodTelemetry {
     std::optional<bool> auto_lock_enabled;
     bool tracking_valid = false;
     std::optional<PodGimbalTelemetry> gimbal;
+    std::optional<PodOpticalTrackingTelemetry> optical;
 };
 
 /// 单个型号的吊舱驱动，由相机工作线程串行调用。

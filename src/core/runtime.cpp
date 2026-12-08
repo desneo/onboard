@@ -63,7 +63,9 @@ void Runtime::shutdown() {
         (*it)->release();
         SPDLOG_INFO("模块停止: {}", (*it)->name());
     }
-    modules_.clear();
+    while (!modules_.empty()) {
+        modules_.pop_back();
+    }
 }
 
 }  // namespace plane::core

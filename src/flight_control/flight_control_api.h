@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -64,7 +65,35 @@ struct FlightControlParams {
     double mpc_z_vel_max_up = 0.0;
     double mpc_z_vel_max_dn = 0.0;
     double mpc_acc_hor_max = 0.0;
+    double mpc_thr_hover = 0.0;
+    bool mpc_thr_hover_valid = false;
 };
+
+/// 端到端控制机体系角速率 + 归一化推力设定（FRD rad/s, thrust_value [0, 1]）。
+struct AttitudeRateSetpoint {
+    double roll_rate_rad_s = 0.0;
+    double pitch_rate_rad_s = 0.0;
+    double yaw_rate_rad_s = 0.0;
+    double thrust_value = 0.0;
+};
+
+/// 高频自机遥测快照（面向 200 Hz Slerp + 60 Hz E2E 闭环，统一 CLOCK_MONOTONIC 秒）。
+struct HighRateOwnTelemetry {
+    double receive_time_s = 0.0;
+    bool local_position_valid = false;
+    bool attitude_valid = false;
+    bool body_rate_valid = false;
+    bool agl_valid = false;
+    bool hover_thrust_valid = false;
+    double position_ned_m[3] = {0.0, 0.0, 0.0};
+    double velocity_ned_m_s[3] = {0.0, 0.0, 0.0};
+    double quaternion_wxyz[4] = {1.0, 0.0, 0.0, 0.0};
+    double body_rate_frd_rad_s[3] = {0.0, 0.0, 0.0};
+    double agl_m = 0.0;
+    double hover_thrust = 0.0;
+};
+
+using HighRateOwnCallback = std::function<void(const HighRateOwnTelemetry&)>;
 
 /// 中制导 Attitude 输出；四元数为机体到 NED，推力为机体系归一化值。
 using AttitudeSetpoint = plane::algorithm::AttitudeCommand;
@@ -127,6 +156,12 @@ class FlightControlApi {
     virtual bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand& command,
                                                double current_yaw_deg, std::string& error) = 0;
     virtual bool set_attitude(const AttitudeSetpoint& setpoint, std::string& error) = 0;
+    virtual bool set_attitude_rate(const AttitudeRateSetpoint&, std::string& error) {
+        error = "飞控不支持角速率模式";
+        return false;
+    }
+    virtual void set_high_rate_own_callback(HighRateOwnCallback) {}
+    virtual std::optional<HighRateOwnTelemetry> latest_high_rate_own() const { return std::nullopt; }
     /// 返回飞控连接建立后预先读取的 PX4 飞控系统参数；本调用不访问 PX4。
     virtual bool get_cached_flight_control_params(FlightControlParams& params, std::string& error) const = 0;
     virtual std::optional<TerminalGuidanceStatus> terminal_guidance_status() const { return std::nullopt; }

@@ -195,6 +195,7 @@ void CameraControlModule::stop() {
     }
     std::unique_lock<std::shared_mutex> state_lock(state_mutex_);
     gimbal_state_.reset();
+    optical_measurement_.reset();
     tracking_valid_ = false;
     latest_raw_frame_.clear();
     fields_decoder_ = nullptr;
@@ -355,6 +356,20 @@ bool CameraControlModule::tracking_valid() const {
     return tracking_valid_;
 }
 
+bool CameraControlModule::can_move() const {
+    return driver_ && driver_->can_move();
+}
+
+std::optional<PodOpticalMeasurement> CameraControlModule::latest_optical_measurement() const {
+    std::shared_lock<std::shared_mutex> lock(state_mutex_);
+    return optical_measurement_;
+}
+
+void CameraControlModule::set_optical_measurement_callback(PodOpticalMeasurementCallback callback) {
+    std::unique_lock<std::shared_mutex> lock(state_mutex_);
+    optical_callback_ = std::move(callback);
+}
+
 void CameraControlModule::set_control_error(std::string error) {
     std::unique_lock<std::shared_mutex> lock(state_mutex_);
     if (!error.empty() && error != control_error_) {
@@ -423,6 +438,7 @@ void CameraControlModule::worker_loop() {
                 latest_raw_frame_.clear();
                 fields_decoder_ = nullptr;
                 gimbal_state_.reset();
+                optical_measurement_.reset();
                 tracking_valid_ = false;
             }
             SPDLOG_WARN("吊舱遥测超时: pod_model={}", config_.pod_model);
@@ -510,7 +526,11 @@ void CameraControlModule::worker_loop() {
                 task_auto_lock_feedback_valid = true;
                 ++task_auto_lock_feedback_sequence;
                 const bool tracking_valid = telemetry->tracking_valid;
+                const double mono_now = core::mono_now_s();
+                PodOpticalMeasurement optical_snap;
+                PodOpticalMeasurementCallback optical_cb;
                 {
+                    constexpr double kDegToRad = 0.017453292519943295769;
                     std::unique_lock<std::shared_mutex> state_lock(state_mutex_);
                     state_->connected = true;
                     state_->timestamp_ms = core::now_ms();
@@ -524,6 +544,28 @@ void CameraControlModule::worker_loop() {
                     } else {
                         gimbal_state_.reset();
                     }
+                    optical_snap.valid = true;
+                    optical_snap.connected = true;
+                    optical_snap.tracking = tracking_valid;
+                    optical_snap.can_move = driver_ && driver_->can_move();
+                    optical_snap.sequence = ++optical_sequence_;
+                    optical_snap.receive_time_s = mono_now;
+                    if (telemetry->gimbal) {
+                        optical_snap.frame_yaw_rad = telemetry->gimbal->yaw_deg * kDegToRad;
+                        optical_snap.frame_pitch_rad = telemetry->gimbal->pitch_deg * kDegToRad;
+                        optical_snap.frame_yaw_rate_rad_s = telemetry->gimbal->yaw_rate_deg_s * kDegToRad;
+                        optical_snap.frame_pitch_rate_rad_s = telemetry->gimbal->pitch_rate_deg_s * kDegToRad;
+                        optical_snap.frame_rate_valid = true;
+                    }
+                    if (telemetry->optical) {
+                        optical_snap.yaw_misalignment_rad = telemetry->optical->yaw_misalignment_deg * kDegToRad;
+                        optical_snap.pitch_misalignment_rad = telemetry->optical->pitch_misalignment_deg * kDegToRad;
+                        optical_snap.yaw_los_rate_rad_s = telemetry->optical->yaw_los_rate_deg_s * kDegToRad;
+                        optical_snap.pitch_los_rate_rad_s = telemetry->optical->pitch_los_rate_deg_s * kDegToRad;
+                        optical_snap.los_rate_valid = telemetry->optical->los_rate_valid;
+                    }
+                    optical_measurement_ = optical_snap;
+                    optical_cb = optical_callback_;
                     if (telemetry->fields_decoder != nullptr && !telemetry->raw_frame.empty()) {
                         fields_decoder_ = telemetry->fields_decoder;
                         latest_raw_frame_.assign(telemetry->raw_frame.begin(), telemetry->raw_frame.end());
@@ -533,6 +575,9 @@ void CameraControlModule::worker_loop() {
                         latest_raw_frame_.clear();
                         state_->fields = std::move(telemetry->fields);
                     }
+                }
+                if (optical_cb) {
+                    optical_cb(optical_snap);
                 }
                 if (tracking_valid) {
                     std::lock_guard<std::mutex> lock(mutex_);
