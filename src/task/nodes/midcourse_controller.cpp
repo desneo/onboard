@@ -29,16 +29,16 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kRadToDeg = 180.0 / kPi;
 
-std::string geo_text(const plane::model::GeoPoint& value) {
+std::string geo_text(const plane::common::GeoPoint& value) {
     return fmt::format("{{latitude={:.6f} longitude={:.6f} height={:.1f} altitude={:.1f}}}", value.latitude,
                        value.longitude, value.height, value.altitude);
 }
 
-std::string measurement_text(const plane::algorithm::TargetMeasurement& value) {
-    return fmt::format("{{geo={} timestamp_ms={}}}", geo_text(value.geo), value.timestamp_ms);
+std::string measurement_text(const plane::common::TargetMeasurement& value) {
+    return fmt::format("{{geo_pos={} timestamp_ms={}}}", geo_text(value.geo_pos), value.timestamp_ms);
 }
 
-std::string history_text(const std::vector<plane::algorithm::TargetMeasurement>& history) {
+std::string history_text(const std::vector<plane::common::TargetMeasurement>& history) {
     std::string text = "[";
     for (const auto& measurement : history) {
         if (text.size() > 1) text += ", ";
@@ -47,32 +47,40 @@ std::string history_text(const std::vector<plane::algorithm::TargetMeasurement>&
     return text + "]";
 }
 
-std::string command_text(const plane::algorithm::MidcourseCommand& command) {
-    if (const auto* value = std::get_if<plane::algorithm::VelocityAccelerationCommand>(&command.value)) {
+std::string yaw_command_text(const plane::common::YawCommand& yaw) {
+    if (yaw.mode == plane::common::YawMode::Angle) {
+        return fmt::format("{{mode=Angle yaw_rad={:.2f}}}", plane::core::normalize_log_zero(yaw.yaw_rad, 2));
+    }
+    if (yaw.mode == plane::common::YawMode::Rate) {
+        return fmt::format("{{mode=Rate yaw_rate_rad_s={:.2f}}}",
+                           plane::core::normalize_log_zero(yaw.yaw_rate_rad_s, 2));
+    }
+    return "{mode=None}";
+}
+
+std::string command_text(const plane::common::ControlCommand& command) {
+    if (const auto* value = std::get_if<plane::common::VelocityCommand>(&command.value)) {
+        const std::string accel_text =
+            value->accel_feedforward_m_s2
+                ? fmt::format("[{:.2f}, {:.2f}, {:.2f}]",
+                              plane::core::normalize_log_zero((*value->accel_feedforward_m_s2)[0], 2),
+                              plane::core::normalize_log_zero((*value->accel_feedforward_m_s2)[1], 2),
+                              plane::core::normalize_log_zero((*value->accel_feedforward_m_s2)[2], 2))
+                : "nullopt";
         return fmt::format(
-            "VelocityAccelerationCommand{{vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} an_m_s2={:.2f} "
-            "ae_m_s2={:.2f} ad_m_s2={:.2f} yaw_rad={}}}",
+            "VelocityCommand{{vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} accel_feedforward_m_s2={} yaw={}}}",
             plane::core::normalize_log_zero(value->vn_m_s, 2),
             plane::core::normalize_log_zero(value->ve_m_s, 2),
-            plane::core::normalize_log_zero(value->vd_m_s, 2),
-            plane::core::normalize_log_zero(value->an_m_s2, 2),
-            plane::core::normalize_log_zero(value->ae_m_s2, 2),
-            plane::core::normalize_log_zero(value->ad_m_s2, 2),
-            value->yaw_rad
-                ? fmt::format("{:.2f}", plane::core::normalize_log_zero(*value->yaw_rad, 2))
-                : "nullopt");
+            plane::core::normalize_log_zero(value->vd_m_s, 2), accel_text, yaw_command_text(value->yaw));
     }
-    if (const auto* value = std::get_if<plane::algorithm::AttitudeCommand>(&command.value)) {
+    if (const auto* value = std::get_if<plane::common::AttitudeCommand>(&command.value)) {
         return fmt::format(
-            "AttitudeCommand{{quat_body_to_ned=[{:.4f}, {:.4f}, {:.4f}, {:.4f}] "
-            "thrust_body=[{:.3f}, {:.3f}, {:.3f}]}}",
+            "AttitudeCommand{{quat_body_to_ned=[{:.4f}, {:.4f}, {:.4f}, {:.4f}] thrust_normalized={:.3f}}}",
             plane::core::normalize_log_zero(value->quat_body_to_ned[0], 4),
             plane::core::normalize_log_zero(value->quat_body_to_ned[1], 4),
             plane::core::normalize_log_zero(value->quat_body_to_ned[2], 4),
             plane::core::normalize_log_zero(value->quat_body_to_ned[3], 4),
-            plane::core::normalize_log_zero(value->thrust_body[0], 3),
-            plane::core::normalize_log_zero(value->thrust_body[1], 3),
-            plane::core::normalize_log_zero(value->thrust_body[2], 3));
+            plane::core::normalize_log_zero(value->thrust_normalized, 3));
     }
     return "<无指令>";
 }
@@ -86,7 +94,7 @@ std::string quaternion_text(const std::optional<std::array<double, 4>>& value) {
                        plane::core::normalize_log_zero((*value)[3], 4));
 }
 
-std::optional<std::array<double, 4>> body_to_ned_quaternion(const plane::model::VehicleState& state) {
+std::optional<std::array<double, 4>> body_to_ned_quaternion(const plane::common::VehicleState& state) {
     const double roll = static_cast<double>(state.roll_deg) * kDegToRad;
     const double pitch = static_cast<double>(state.pitch_deg) * kDegToRad;
     const double yaw = static_cast<double>(state.yaw_deg) * kDegToRad;
@@ -103,7 +111,7 @@ std::optional<std::array<double, 4>> body_to_ned_quaternion(const plane::model::
                                  cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy};
 }
 
-std::string gimbal_state_text(const plane::algorithm::TwoAxisGimbalState& state) {
+std::string gimbal_state_text(const plane::common::TwoAxisGimbalState& state) {
     return fmt::format(
         "{{az_rad={:.2f} el_rad={:.2f} az_rate_rad_s={:.2f} el_rate_rad_s={:.2f} timestamp_ms={} valid={}}}",
         plane::core::normalize_log_zero(state.az_rad, 2), plane::core::normalize_log_zero(state.el_rad, 2),
@@ -111,16 +119,16 @@ std::string gimbal_state_text(const plane::algorithm::TwoAxisGimbalState& state)
         plane::core::normalize_log_zero(state.el_rate_rad_s, 2), state.timestamp_ms, state.valid);
 }
 
-std::string gimbal_output_text(const plane::algorithm::TwoAxisGimbalCommand& output) {
+std::string gimbal_output_text(const plane::common::TwoAxisGimbalCommand& output) {
     return fmt::format("{{mode={} az_rad={:.2f} el_rad={:.2f}}}", magic_enum::enum_name(output.mode),
                        plane::core::normalize_log_zero(output.az_rad, 2),
                        plane::core::normalize_log_zero(output.el_rad, 2));
 }
 
-std::string output_text(const plane::algorithm::MidCourseOutput& output) {
+std::string output_text(const plane::algorithm::MidcourseOutput& output) {
     return fmt::format(
-        "{{cmd={{mode={} value={}}} eta_seconds={:.2f} following={} terminal_confirmed={} handover_ready={}}}",
-        magic_enum::enum_name(output.cmd.mode), command_text(output.cmd),
+        "{{command={{mode={} value={}}} eta_seconds={:.2f} following={} terminal_confirmed={} handover_ready={}}}",
+        magic_enum::enum_name(output.command.mode), command_text(output.command),
         plane::core::normalize_log_zero(output.eta_seconds, 2), output.following, output.terminal_confirmed,
         output.handover_ready);
 }
@@ -131,8 +139,8 @@ std::string enum_name_or(Enum value, const char* fallback) {
     return name.empty() ? std::string(fallback) : std::string(name);
 }
 
-plane::model::MidcourseState to_midcourse_state(const plane::algorithm::MidcourseTelemetry& raw) {
-    plane::model::MidcourseState state;
+plane::common::MidcourseState to_midcourse_state(const plane::algorithm::MidcourseTelemetry& raw) {
+    plane::common::MidcourseState state;
     state.seq = raw.seq;
     state.ned_origin = raw.ned_origin;
     state.target_age_s = raw.target_age_s;
@@ -154,7 +162,7 @@ plane::model::MidcourseState to_midcourse_state(const plane::algorithm::Midcours
     for (std::size_t index = 0; index < count; ++index) {
         const auto& src = raw.trajectory_points[index];
         state.trajectory_points.push_back(
-            plane::model::MidcourseTrajectoryPoint{src.t_s, {src.pos_ned_m[0], src.pos_ned_m[1], src.pos_ned_m[2]}});
+            plane::common::TrajectoryPoint{src.t_s, {src.pos_ned_m[0], src.pos_ned_m[1], src.pos_ned_m[2]}});
     }
     return state;
 }
@@ -167,7 +175,7 @@ struct MidcourseController::Impl {
         std::optional<std::int64_t> last_update_log_ms;
         std::optional<std::int64_t> last_gimbal_log_ms;
         std::optional<std::int64_t> last_gimbal_warn_ms;
-        std::optional<plane::algorithm::TwoAxisGimbalControlMode> last_gimbal_mode;
+        std::optional<plane::common::TwoAxisGimbalControlMode> last_gimbal_mode;
         std::optional<std::int64_t> last_handover_wait_log_ms;
         std::optional<std::int64_t> last_telemetry_warn_ms;
         bool handover_disabled_logged = false;
@@ -184,7 +192,7 @@ struct MidcourseController::Impl {
           target_store(target_store_value),
           camera_control(camera_control_value) {}
 
-    void on_target(const plane::model::GcsTarget& target) {
+    void on_target(const plane::common::GcsTarget& target) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!session || locked_track_id.empty() || target.trackId != locked_track_id ||
             target.timestamp_ms <= last_measurement_timestamp_ms) {
@@ -198,7 +206,7 @@ struct MidcourseController::Impl {
                   [](const auto& first, const auto& second) { return first.timestamp_ms < second.timestamp_ms; });
         for (const auto& target : pending_targets) {
             if (target.timestamp_ms <= last_measurement_timestamp_ms) continue;
-            const plane::algorithm::TargetMeasurement measurement{target.geoPos, target.timestamp_ms};
+            const plane::common::TargetMeasurement measurement{target.geoPos, target.timestamp_ms};
             SPDLOG_INFO("中制导算法 MidcourseAlgorithm::updateTarget 输入: measurement={}",
                         measurement_text(measurement));
             error.clear();
@@ -300,7 +308,7 @@ struct MidcourseController::Impl {
         if (initialized) {
             return true;
         }
-        const std::vector<plane::model::GcsTarget> history =
+        const std::vector<plane::common::GcsTarget> history =
             target_store.gcs_target_updates_after(locked_track_id, target_revision).history;
         const auto required_history_size = static_cast<std::size_t>(config.midcourse_target_history_size);
         if (history.size() < required_history_size) {
@@ -320,19 +328,19 @@ struct MidcourseController::Impl {
                         terminal_status ? magic_enum::enum_name(terminal_status->state) : "<无>");
         }
         const auto first = history.end() - static_cast<std::ptrdiff_t>(required_history_size);
-        std::vector<plane::model::GcsTarget> init_history(first, history.end());
+        std::vector<plane::common::GcsTarget> init_history(first, history.end());
         for (std::size_t index = 1; index < init_history.size(); ++index) {
             if (init_history[index].timestamp_ms <= init_history[index - 1].timestamp_ms) {
                 error = "中制导初始化历史时间戳未严格递增";
                 return false;
             }
         }
-        std::vector<plane::algorithm::TargetMeasurement> measurements;
+        std::vector<plane::common::TargetMeasurement> measurements;
         measurements.reserve(init_history.size());
         for (const auto& target : init_history) {
             measurements.push_back({target.geoPos, target.timestamp_ms});
         }
-        const plane::model::VehicleState own = state_store.own_state();
+        const plane::common::VehicleState own = state_store.own_state();
         if (!check_target_timeout_locked(error)) {
             return false;
         }
@@ -381,7 +389,7 @@ struct MidcourseController::Impl {
         SPDLOG_INFO("人工吊舱机械指令已接管，本次中制导停止算法云台控制");
     }
 
-    void update_gimbal_locked(const plane::algorithm::MidcourseVehicleState& vehicle, std::int64_t now) {
+    void update_gimbal_locked(const plane::common::EgoState& vehicle, std::int64_t now) {
         if (seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
             !task_gimbal_control_started || task_gimbal_manual_override) {
             return;
@@ -399,7 +407,7 @@ struct MidcourseController::Impl {
             session->last_gimbal_log_ms.reset();
             SPDLOG_INFO("导引头未处于有效跟踪状态，恢复中制导云台角度控制");
         }
-        plane::algorithm::TwoAxisGimbalState state;
+        plane::common::TwoAxisGimbalState state;
         if (const auto raw = camera_control.gimbal_state()) {
             state.az_rad = raw->yaw_deg * kDegToRad;
             state.el_rad = raw->pitch_deg * kDegToRad;
@@ -409,12 +417,12 @@ struct MidcourseController::Impl {
             state.valid = true;
         }
 
-        plane::algorithm::TwoAxisGimbalCommand output;
+        plane::common::TwoAxisGimbalCommand output;
         std::string gimbal_error;
         const bool updated = session->algorithm.updateGimbal(vehicle, state, output, gimbal_error);
-        const bool known_mode = output.mode == plane::algorithm::TwoAxisGimbalControlMode::Hold ||
-                                output.mode == plane::algorithm::TwoAxisGimbalControlMode::AngleTrack;
-        const bool valid_angles = output.mode != plane::algorithm::TwoAxisGimbalControlMode::AngleTrack ||
+        const bool known_mode = output.mode == plane::common::TwoAxisGimbalControlMode::Hold ||
+                                output.mode == plane::common::TwoAxisGimbalControlMode::AngleTrack;
+        const bool valid_angles = output.mode != plane::common::TwoAxisGimbalControlMode::AngleTrack ||
                                   (std::isfinite(output.az_rad) && std::isfinite(output.el_rad));
         const bool valid_output = updated && known_mode && valid_angles;
         if (!valid_output && gimbal_error.empty()) {
@@ -427,16 +435,16 @@ struct MidcourseController::Impl {
                                   now - *session->last_gimbal_log_ms >= kUpdateLogIntervalMs;
         if (valid_output && (periodic_log || mode_changed)) {
             SPDLOG_INFO(
-                "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={{geoPos={} startPos={} "
+                "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={{geo_pos={} ned_origin={} "
                 "vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} yaw_rad={:.2f} quat_body_to_ned={}}} "
                 "gimbal_state={}",
-                geo_text(vehicle.geoPos), geo_text(vehicle.startPos),
+                geo_text(vehicle.geo_pos), geo_text(vehicle.ned_origin),
                 plane::core::normalize_log_zero(vehicle.vn_m_s, 2),
                 plane::core::normalize_log_zero(vehicle.ve_m_s, 2),
                 plane::core::normalize_log_zero(vehicle.vd_m_s, 2),
                 plane::core::normalize_log_zero(vehicle.yaw_rad.value_or(0.0), 2),
                 quaternion_text(vehicle.quat_body_to_ned), gimbal_state_text(state));
-            if (output.mode == plane::algorithm::TwoAxisGimbalControlMode::AngleTrack) {
+            if (output.mode == plane::common::TwoAxisGimbalControlMode::AngleTrack) {
                 const plane::camera::TaskGimbalAngles angles{output.az_rad * kRadToDeg,
                                                               output.el_rad * kRadToDeg};
                 SPDLOG_INFO(
@@ -455,10 +463,10 @@ struct MidcourseController::Impl {
                    (!session->last_gimbal_warn_ms ||
                     now - *session->last_gimbal_warn_ms >= kUpdateLogIntervalMs)) {
             SPDLOG_WARN(
-                "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={{geoPos={} startPos={} "
+                "中制导算法 MidcourseAlgorithm::updateGimbal 输入: vehicle={{geo_pos={} ned_origin={} "
                 "vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} yaw_rad={:.2f} quat_body_to_ned={}}} "
                 "gimbal_state={}",
-                geo_text(vehicle.geoPos), geo_text(vehicle.startPos),
+                geo_text(vehicle.geo_pos), geo_text(vehicle.ned_origin),
                 plane::core::normalize_log_zero(vehicle.vn_m_s, 2),
                 plane::core::normalize_log_zero(vehicle.ve_m_s, 2),
                 plane::core::normalize_log_zero(vehicle.vd_m_s, 2),
@@ -474,7 +482,7 @@ struct MidcourseController::Impl {
         if (valid_output) {
             session->last_gimbal_mode = output.mode;
         }
-        if (!valid_output || output.mode == plane::algorithm::TwoAxisGimbalControlMode::Hold) {
+        if (!valid_output || output.mode == plane::common::TwoAxisGimbalControlMode::Hold) {
             set_task_gimbal_angles_locked(std::nullopt);
             return;
         }
@@ -515,11 +523,11 @@ struct MidcourseController::Impl {
     std::uint64_t target_revision = 0;
     std::int64_t last_progress_log_ms = 0;
     std::int64_t last_measurement_timestamp_ms = 0;
-    std::vector<plane::model::GcsTarget> pending_targets;
+    std::vector<plane::common::GcsTarget> pending_targets;
     std::optional<plane::algorithm::MidcourseSeekerType> seeker_type;
     bool seeker_initialized = false;
     std::optional<AlgorithmSession> session;
-    std::optional<plane::model::MidcourseState> latest_state;
+    std::optional<plane::common::MidcourseState> latest_state;
 };
 
 MidcourseController::MidcourseController(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
@@ -536,9 +544,9 @@ void MidcourseController::start() {
     if (impl_->subscribed) {
         return;
     }
-    impl_->event_bus.subscribe<plane::model::GcsTarget>(
+    impl_->event_bus.subscribe<plane::common::GcsTarget>(
         plane::communication::events::kGcsTargetReceived,
-        [impl = impl_.get()](const plane::model::GcsTarget& target) { impl->on_target(target); });
+        [impl = impl_.get()](const plane::common::GcsTarget& target) { impl->on_target(target); });
     impl_->subscribed = true;
 }
 
@@ -627,7 +635,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         }
     }
 
-    const plane::model::VehicleState own = impl_->state_store.own_state();
+    const plane::common::VehicleState own = impl_->state_store.own_state();
     if (!std::isfinite(static_cast<double>(own.yaw_deg))) {
         impl_->latest_state.reset();
         error = "中制导本机实际航向 yaw_deg 必须为有限数";
@@ -635,7 +643,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     }
     const bool uses_two_axis_gimbal =
         impl_->seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
-    const plane::algorithm::MidcourseVehicleState vehicle{
+    const plane::common::EgoState vehicle{
         own.geoPos, own.startPos, own.vn_m_s, own.ve_m_s, own.vd_m_s,
         static_cast<double>(own.yaw_deg) * kDegToRad,
         uses_two_axis_gimbal ? body_to_ned_quaternion(own) : std::nullopt};
@@ -643,7 +651,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         impl_->latest_state.reset();
         return TickResult::Failure;
     }
-    plane::algorithm::MidCourseOutput output;
+    plane::algorithm::MidcourseOutput output;
     error.clear();
     const bool updated = impl_->session->algorithm.update(vehicle, output, error);
     const std::int64_t now = plane::core::now_ms();
@@ -658,9 +666,9 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         first_midcourse_ready) {
         SPDLOG_INFO(
             "中制导算法 MidcourseAlgorithm::update 输入: "
-            "vehicle={{geoPos={} startPos={} vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} yaw_rad={:.2f} "
+            "vehicle={{geo_pos={} ned_origin={} vn_m_s={:.2f} ve_m_s={:.2f} vd_m_s={:.2f} yaw_rad={:.2f} "
             "quat_body_to_ned={}}}",
-            geo_text(vehicle.geoPos), geo_text(vehicle.startPos),
+            geo_text(vehicle.geo_pos), geo_text(vehicle.ned_origin),
             plane::core::normalize_log_zero(vehicle.vn_m_s, 2),
             plane::core::normalize_log_zero(vehicle.ve_m_s, 2),
             plane::core::normalize_log_zero(vehicle.vd_m_s, 2),
@@ -686,19 +694,25 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         impl_->latest_state.reset();
         return TickResult::Failure;
     }
-    const auto* velocity = std::get_if<plane::algorithm::VelocityAccelerationCommand>(&output.cmd.value);
-    const auto* attitude = std::get_if<plane::algorithm::AttitudeCommand>(&output.cmd.value);
-    bool sent;
-    if ((output.cmd.mode == plane::algorithm::MidcourseControlMode::VelocityAcceleration ||
-         output.cmd.mode == plane::algorithm::MidcourseControlMode::Velocity) &&
-        velocity) {
-        plane::model::NedVelocity command;
+    const auto* velocity = std::get_if<plane::common::VelocityCommand>(&output.command.value);
+    const auto* attitude = std::get_if<plane::common::AttitudeCommand>(&output.command.value);
+    bool sent = false;
+    if (output.command.mode == plane::common::ControlMode::Velocity && velocity) {
+        plane::common::NedVelocity command;
         command.north_m_s = velocity->vn_m_s;
         command.east_m_s = velocity->ve_m_s;
         command.down_m_s = velocity->vd_m_s;
-        command.yaw_deg = velocity->yaw_rad ? *velocity->yaw_rad * kRadToDeg : static_cast<double>(own.yaw_deg);
+        if (velocity->yaw.mode == plane::common::YawMode::Angle) {
+            command.yaw_deg = velocity->yaw.yaw_rad * kRadToDeg;
+        } else if (velocity->yaw.mode == plane::common::YawMode::None) {
+            command.yaw_deg = static_cast<double>(own.yaw_deg);
+        } else {
+            impl_->latest_state.reset();
+            error = "中制导速度控制不支持角速度航向约束模式";
+            return TickResult::Failure;
+        }
         sent = impl_->flight_control.set_ned_velocity(command, error);
-    } else if (output.cmd.mode == plane::algorithm::MidcourseControlMode::Attitude && attitude) {
+    } else if (output.command.mode == plane::common::ControlMode::Attitude && attitude) {
         sent = impl_->flight_control.set_attitude(*attitude, error);
     } else {
         impl_->latest_state.reset();
@@ -780,7 +794,7 @@ void MidcourseController::stop() {
     impl_->session.reset();
 }
 
-std::optional<plane::model::MidcourseState> MidcourseController::latest_state() const {
+std::optional<plane::common::MidcourseState> MidcourseController::latest_state() const {
     if (!impl_) {
         return std::nullopt;
     }

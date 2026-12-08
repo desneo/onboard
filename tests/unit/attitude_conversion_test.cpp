@@ -25,7 +25,7 @@ int main() {
     EulerAttitudeSetpoint output;
 
     AttitudeSetpoint identity;
-    identity.thrust_body = {0.0, 0.0, 0.42};
+    identity.thrust_normalized = 0.42;
     assert(convert_attitude_setpoint(identity, output, error));
     assert(near(output.roll_deg, 0.0F));
     assert(near(output.pitch_deg, 0.0F));
@@ -35,7 +35,7 @@ int main() {
     constexpr double kSqrtHalf = 0.7071067811865476;
     AttitudeSetpoint yaw_90;
     yaw_90.quat_body_to_ned = {kSqrtHalf * 2.0, 0.0, 0.0, kSqrtHalf * 2.0};
-    yaw_90.thrust_body = {0.0, 0.0, 0.5};
+    yaw_90.thrust_normalized = 0.5;
     assert(convert_attitude_setpoint(yaw_90, output, error));
     assert(near(output.roll_deg, 0.0F));
     assert(near(output.pitch_deg, 0.0F));
@@ -48,10 +48,13 @@ int main() {
     invalid.quat_body_to_ned[0] = std::numeric_limits<double>::quiet_NaN();
     assert(!convert_attitude_setpoint(invalid, output, error));
     invalid = identity;
-    invalid.thrust_body[0] = 0.01;
+    invalid.thrust_normalized = -0.01;
     assert(!convert_attitude_setpoint(invalid, output, error));
     invalid = identity;
-    invalid.thrust_body[2] = 1.01;
+    invalid.thrust_normalized = 1.01;
+    assert(!convert_attitude_setpoint(invalid, output, error));
+    invalid = identity;
+    invalid.thrust_normalized = std::numeric_limits<double>::quiet_NaN();
     assert(!convert_attitude_setpoint(invalid, output, error));
     return 0;
 }

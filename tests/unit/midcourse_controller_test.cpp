@@ -146,7 +146,7 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     int velocity_calls = 0;
     int clear_calls = 0;
     plane::flight_control::AttitudeSetpoint last_attitude;
-    std::optional<plane::model::NedVelocity> last_velocity;
+    std::optional<plane::common::NedVelocity> last_velocity;
 
     bool arm(std::string&) override { return true; }
     bool disarm(std::string&) override { return true; }
@@ -155,9 +155,9 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool return_to_launch(std::string&) override { return true; }
     bool hold(std::string&) override { return true; }
     bool stop_motor(std::string&) override { return true; }
-    bool goto_waypoint(const plane::model::GeoPoint&, std::string&) override { return true; }
-    bool execute_route(const std::vector<plane::model::GeoPoint>&, std::string&) override { return true; }
-    bool set_ned_velocity(const plane::model::NedVelocity& value, std::string&) override {
+    bool goto_waypoint(const plane::common::GeoPoint&, std::string&) override { return true; }
+    bool execute_route(const std::vector<plane::common::GeoPoint>&, std::string&) override { return true; }
+    bool set_ned_velocity(const plane::common::NedVelocity& value, std::string&) override {
         require(std::isfinite(value.north_m_s) && std::isfinite(value.east_m_s) && std::isfinite(value.down_m_s) &&
                     std::isfinite(value.yaw_deg),
                 "中制导下发的速度和航向必须是有限数");
@@ -165,7 +165,7 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
         ++velocity_calls;
         return true;
     }
-    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
+    bool set_ned_velocity_acceleration(const plane::common::VelocityCommand&, double,
                                        std::string&) override {
         throw std::runtime_error("中制导速度控制不应下发加速度前馈");
     }
@@ -190,21 +190,21 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
 
 class FakeStateStore final : public plane::state::StateStoreApi {
    public:
-    plane::model::VehicleState value;
+    plane::common::VehicleState value;
 
-    plane::model::VehicleState own_state() const override { return value; }
-    std::vector<plane::model::VehicleState> peer_states() const override { return {}; }
-    bool peer_state(const std::string&, plane::model::VehicleState&) const override { return false; }
+    plane::common::VehicleState own_state() const override { return value; }
+    std::vector<plane::common::VehicleState> peer_states() const override { return {}; }
+    bool peer_state(const std::string&, plane::common::VehicleState&) const override { return false; }
     plane::state::GcsLinkState gcs_link() const override { return {}; }
-    void update_own_state(const plane::model::VehicleState& state) override { value = state; }
-    void update_peer_state(const plane::model::VehicleState&) override {}
+    void update_own_state(const plane::common::VehicleState& state) override { value = state; }
+    void update_peer_state(const plane::common::VehicleState&) override {}
     void set_gcs_link_connected(bool) override {}
 };
 
 class FakeCamera final : public plane::camera::CameraControlApi {
    public:
-    void submit_command(const plane::model::PodCommand&, std::chrono::steady_clock::time_point) override {}
-    std::optional<plane::model::PodState> pod_state() const override { return std::nullopt; }
+    void submit_command(const plane::common::PodCommand&, std::chrono::steady_clock::time_point) override {}
+    std::optional<plane::common::PodState> pod_state() const override { return std::nullopt; }
     std::optional<plane::camera::PodGimbalState> gimbal_state() const override { return state; }
     bool tracking_valid() const override { return tracking; }
     void begin_task_gimbal_control() override {
@@ -232,8 +232,8 @@ class FakeCamera final : public plane::camera::CameraControlApi {
         plane::camera::PodGimbalState{7.0, -12.0, 1.5, -2.5, 123456};
 };
 
-plane::model::GcsTarget target(const std::string& id, int index) {
-    plane::model::GcsTarget result;
+plane::common::GcsTarget target(const std::string& id, int index) {
+    plane::common::GcsTarget result;
     result.trackId = id;
     result.timestamp_ms = 1'800'000'000'000LL + static_cast<std::int64_t>(index) * 1000;
     result.geoPos.latitude = 30.010 + 0.00001 * static_cast<double>(index);
@@ -619,7 +619,7 @@ int main() {
         require(flight.attitude_calls == 1 && flight.velocity_calls == 71, "姿态档未下发姿态指令");
         double norm_squared = 0.0;
         for (double value : flight.last_attitude.quat_body_to_ned) norm_squared += value * value;
-        require(std::abs(norm_squared - 1.0) < 1e-6 && std::isfinite(flight.last_attitude.thrust_body[2]),
+        require(std::abs(norm_squared - 1.0) < 1e-6 && std::isfinite(flight.last_attitude.thrust_normalized),
                 "姿态档输出的四元数或推力无效");
         controller.stop();
 

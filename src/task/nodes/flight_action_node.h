@@ -68,7 +68,7 @@ class FlightActionNode : public BT::StatefulActionNode {
     virtual BT::NodeStatus checkFinish() = 0;
     virtual void log_running_progress() const {}
 
-    static bool has_loggable_altitude(const plane::model::VehicleState& state) {
+    static bool has_loggable_altitude(const plane::common::VehicleState& state) {
         return state.fcLinkState == "connected" && std::isfinite(state.geoPos.height) &&
                std::isfinite(state.geoPos.altitude);
     }

@@ -43,7 +43,7 @@ bool AdjustHeightNode::dispatch(std::string& error) {
         return false;
     }
 
-    plane::model::GeoPoint temporary_waypoint = state.geoPos;
+    plane::common::GeoPoint temporary_waypoint = state.geoPos;
     temporary_waypoint.height = target_relative_height_m_;
     SPDLOG_INFO(
         "通过临时航点调整相对高度: latitude={:.6f} longitude={:.6f} geoPos.height={:.1f} "

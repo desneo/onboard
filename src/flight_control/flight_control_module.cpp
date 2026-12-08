@@ -454,8 +454,8 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
             }
         });
     const bool connected = system_->is_connected();
-    std::optional<plane::model::Alert> link_alert;
-    plane::model::VehicleState monitor_snapshot;
+    std::optional<plane::common::Alert> link_alert;
+    plane::common::VehicleState monitor_snapshot;
     {
         std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         self_check_link_ = std::move(self_check_link);
@@ -469,7 +469,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
 
     telemetry_->subscribe_status_text([this, generation](mavsdk::Telemetry::StatusText value) {
         const std::string type_name(magic_enum::enum_name(value.type));
-        std::optional<plane::model::Alert> diagnostic;
+        std::optional<plane::common::Alert> diagnostic;
         {
             std::unique_lock<std::shared_mutex> lock(cache_mutex_);
             if (!connected_ || connection_generation_ != generation) return;
@@ -551,7 +551,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         if (connection_generation_ != generation) {
             return;
         }
-        std::optional<plane::model::VehicleState> monitor_snapshot;
+        std::optional<plane::common::VehicleState> monitor_snapshot;
         {
             std::unique_lock<std::shared_mutex> lock(cache_mutex_);
             if (connection_generation_ != generation) {
@@ -569,7 +569,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     });
     telemetry_->subscribe_flight_mode([this, generation](mavsdk::Telemetry::FlightMode value) {
         mavsdk::Telemetry::FlightMode previous;
-        std::optional<plane::model::Alert> diagnostic;
+        std::optional<plane::common::Alert> diagnostic;
         {
             std::lock_guard<std::mutex> lock(control_mutex_);
             if (!connected_ || connection_generation_ != generation) {
@@ -592,7 +592,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         publish_diagnostic(diagnostic);
     });
     telemetry_->subscribe_armed([this, generation](bool value) {
-        std::optional<plane::model::Alert> diagnostic;
+        std::optional<plane::common::Alert> diagnostic;
         {
             std::unique_lock<std::shared_mutex> lock(cache_mutex_);
             if (!connected_ || connection_generation_ != generation) {
@@ -624,7 +624,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         if (connection_generation_ != generation) {
             return;
         }
-        std::optional<plane::model::Alert> diagnostic;
+        std::optional<plane::common::Alert> diagnostic;
         {
             std::unique_lock<std::shared_mutex> lock(cache_mutex_);
             if (!connected_ || connection_generation_ != generation) {
@@ -650,8 +650,8 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         update_takeover_evidence();
     });
     system_->subscribe_is_connected([this, generation](bool connected) {
-        std::optional<plane::model::Alert> link_alert;
-        plane::model::VehicleState monitor_snapshot;
+        std::optional<plane::common::Alert> link_alert;
+        plane::common::VehicleState monitor_snapshot;
         {
             std::lock_guard<std::mutex> lock(control_mutex_);
             if (connection_generation_ != generation) {
@@ -695,7 +695,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
 void FlightControlModule::detach_system() {
     std::shared_ptr<mavsdk::MavlinkPassthrough> self_check_link;
     mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_handle;
-    std::optional<plane::model::Alert> link_alert;
+    std::optional<plane::common::Alert> link_alert;
     {
         std::lock_guard<std::mutex> lock(control_mutex_);
         ++connection_generation_;
@@ -727,7 +727,7 @@ void FlightControlModule::detach_system() {
         offboard_.reset();
     }
     invalidate_flight_control_params_cache("飞控系统已移除");
-    plane::model::VehicleState monitor_snapshot;
+    plane::common::VehicleState monitor_snapshot;
     {
         std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         cache_.armed = false;
@@ -752,7 +752,7 @@ void FlightControlModule::detach_system() {
     }
 }
 
-std::optional<plane::model::Alert> FlightControlModule::update_link_state_locked(bool connected) {
+std::optional<plane::common::Alert> FlightControlModule::update_link_state_locked(bool connected) {
     auto diagnostic = diagnostics_.link(connection_generation_.load(), connected);
     if (connected_ == connected) {
         return diagnostic;
@@ -1062,8 +1062,8 @@ void FlightControlModule::refresh_flight_control_params_cache_if_needed() {
         value.mpc_xy_vel_max, value.mpc_z_vel_max_up, value.mpc_z_vel_max_dn, value.mpc_acc_hor_max);
 }
 
-plane::model::VehicleState FlightControlModule::build_own_state_locked() const {
-    plane::model::VehicleState state;
+plane::common::VehicleState FlightControlModule::build_own_state_locked() const {
+    plane::common::VehicleState state;
     state.planeId = config_.plane_id;
     state.geoPos.latitude = cache_.latitude_deg;
     state.geoPos.longitude = cache_.longitude_deg;
@@ -1087,7 +1087,7 @@ plane::model::VehicleState FlightControlModule::build_own_state_locked() const {
     return state;
 }
 
-plane::model::VehicleState FlightControlModule::own_state() const {
+plane::common::VehicleState FlightControlModule::own_state() const {
     std::shared_lock<std::shared_mutex> lock(cache_mutex_);
     return build_own_state_locked();
 }
@@ -1382,15 +1382,15 @@ bool FlightControlModule::stop_motor(std::string& error) {
     return true;
 }
 
-bool FlightControlModule::goto_waypoint(const plane::model::GeoPoint& point, std::string& error) {
+bool FlightControlModule::goto_waypoint(const plane::common::GeoPoint& point, std::string& error) {
     return upload_and_start_mission({point}, false, error);
 }
 
-bool FlightControlModule::execute_route(const std::vector<plane::model::GeoPoint>& points, std::string& error) {
+bool FlightControlModule::execute_route(const std::vector<plane::common::GeoPoint>& points, std::string& error) {
     return upload_and_start_mission(points, true, error);
 }
 
-bool FlightControlModule::upload_and_start_mission(const std::vector<plane::model::GeoPoint>& points, bool fly_through,
+bool FlightControlModule::upload_and_start_mission(const std::vector<plane::common::GeoPoint>& points, bool fly_through,
                                                    std::string& error) {
     if (!ensure_connected(error, "UploadMission")) {
         return false;
@@ -1463,7 +1463,7 @@ bool FlightControlModule::upload_and_start_mission(const std::vector<plane::mode
     return true;
 }
 
-bool FlightControlModule::set_ned_velocity(const plane::model::NedVelocity& velocity, std::string& error) {
+bool FlightControlModule::set_ned_velocity(const plane::common::NedVelocity& velocity, std::string& error) {
     const std::array values{velocity.north_m_s, velocity.east_m_s, velocity.down_m_s, velocity.yaw_deg};
     if (!std::all_of(values.begin(), values.end(), [](double value) {
             return std::abs(value) <= std::numeric_limits<float>::max();
@@ -1477,14 +1477,26 @@ bool FlightControlModule::set_ned_velocity(const plane::model::NedVelocity& velo
                                  std::nullopt, error);
 }
 
-bool FlightControlModule::set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand& command,
+bool FlightControlModule::set_ned_velocity_acceleration(const plane::common::VelocityCommand& command,
                                                         double current_yaw_deg, std::string& error) {
-    const double yaw_deg = command.yaw_rad ? *command.yaw_rad * (180.0 / kPi) : current_yaw_deg;
-    const std::array values{command.vn_m_s, command.ve_m_s, command.vd_m_s, command.an_m_s2,
-                            command.ae_m_s2, command.ad_m_s2, yaw_deg};
-    if (!std::all_of(values.begin(), values.end(), [](double value) {
-            return std::abs(value) <= std::numeric_limits<float>::max();
-        })) {
+    if (command.yaw.mode == plane::common::YawMode::Rate) {
+        error = "Offboard 速度控制不支持角速度航向约束模式";
+        report_offboard_error("Offboard 速度", error, true);
+        return false;
+    }
+    const double yaw_deg =
+        command.yaw.mode == plane::common::YawMode::Angle ? command.yaw.yaw_rad * (180.0 / kPi) : current_yaw_deg;
+    const std::array vel_values{command.vn_m_s, command.ve_m_s, command.vd_m_s, yaw_deg};
+    const bool vel_ok = std::all_of(vel_values.begin(), vel_values.end(), [](double value) {
+        return std::isfinite(value) && std::abs(value) <= std::numeric_limits<float>::max();
+    });
+    const bool accel_ok = !command.accel_feedforward_m_s2 ||
+                          std::all_of(command.accel_feedforward_m_s2->begin(), command.accel_feedforward_m_s2->end(),
+                                      [](double value) {
+                                          return std::isfinite(value) &&
+                                                 std::abs(value) <= std::numeric_limits<float>::max();
+                                      });
+    if (!vel_ok || !accel_ok) {
         error = "Offboard 速度、加速度或航向超出有限浮点范围";
         report_offboard_error("Offboard 速度", error, true);
         return false;
@@ -1492,9 +1504,12 @@ bool FlightControlModule::set_ned_velocity_acceleration(const plane::algorithm::
     const mavsdk::Offboard::VelocityNedYaw velocity{static_cast<float>(command.vn_m_s),
                                                    static_cast<float>(command.ve_m_s),
                                                    static_cast<float>(command.vd_m_s), static_cast<float>(yaw_deg)};
-    const mavsdk::Offboard::AccelerationNed acceleration{static_cast<float>(command.an_m_s2),
-                                                         static_cast<float>(command.ae_m_s2),
-                                                         static_cast<float>(command.ad_m_s2)};
+    std::optional<mavsdk::Offboard::AccelerationNed> acceleration;
+    if (command.accel_feedforward_m_s2) {
+        const auto& accel = *command.accel_feedforward_m_s2;
+        acceleration = mavsdk::Offboard::AccelerationNed{static_cast<float>(accel[0]), static_cast<float>(accel[1]),
+                                                         static_cast<float>(accel[2])};
+    }
     return set_velocity_setpoint(velocity, acceleration, error);
 }
 
@@ -1778,20 +1793,20 @@ FlightStatus FlightControlModule::flight_status_locked() const {
     return status;
 }
 
-void FlightControlModule::publish_diagnostic(const std::optional<plane::model::Alert>& alert) const {
+void FlightControlModule::publish_diagnostic(const std::optional<plane::common::Alert>& alert) const {
     if (alert) event_bus_.publish(events::kDiagnostic, *alert);
 }
 
 void FlightControlModule::report_command_started(const std::string& operation) const {
     if (!control_can_advance()) return;
-    publish_diagnostic(plane::model::Alert{"flight_control_command_started", "开始下发飞控指令：" + operation});
+    publish_diagnostic(plane::common::Alert{"flight_control_command_started", "开始下发飞控指令：" + operation});
 }
 
 void FlightControlModule::report_command_failed(const std::string& detail) const {
     // 接管后旧执行被发送门控正常阻止，不额外生成失败告警。
     if (control_gate_ == ControlGate::Takeover) return;
     report_error(detail);
-    publish_diagnostic(plane::model::Alert{"flight_control_command_failed", detail});
+    publish_diagnostic(plane::common::Alert{"flight_control_command_failed", detail});
 }
 
 void FlightControlModule::report_offboard_error(const std::string& operation, const std::string& error,

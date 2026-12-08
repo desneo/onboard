@@ -7,7 +7,6 @@ namespace plane::flight_control {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kHorizontalThrustTolerance = 1e-6;
 
 }  // namespace
 
@@ -18,18 +17,11 @@ bool convert_attitude_setpoint(const AttitudeSetpoint& input, EulerAttitudeSetpo
             return false;
         }
     }
-    for (double value : input.thrust_body) {
-        if (!std::isfinite(value)) {
-            error = "Attitude 推力包含非有限值";
-            return false;
-        }
-    }
-    if (std::fabs(input.thrust_body[0]) > kHorizontalThrustTolerance ||
-        std::fabs(input.thrust_body[1]) > kHorizontalThrustTolerance) {
-        error = "Attitude 横向机体系推力必须为零";
+    if (!std::isfinite(input.thrust_normalized)) {
+        error = "Attitude 推力包含非有限值";
         return false;
     }
-    if (input.thrust_body[2] < 0.0 || input.thrust_body[2] > 1.0) {
+    if (input.thrust_normalized < 0.0 || input.thrust_normalized > 1.0) {
         error = "Attitude 推力必须位于 [0, 1]";
         return false;
     }
@@ -54,7 +46,7 @@ bool convert_attitude_setpoint(const AttitudeSetpoint& input, EulerAttitudeSetpo
     output.roll_deg = static_cast<float>(roll_rad * 180.0 / kPi);
     output.pitch_deg = static_cast<float>(pitch_rad * 180.0 / kPi);
     output.yaw_deg = static_cast<float>(yaw_rad * 180.0 / kPi);
-    output.thrust = static_cast<float>(input.thrust_body[2]);
+    output.thrust = static_cast<float>(input.thrust_normalized);
     return true;
 }
 

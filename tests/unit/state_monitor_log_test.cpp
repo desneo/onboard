@@ -16,16 +16,16 @@ namespace {
 class TestCommunication final : public plane::communication::CommunicationApi {
    public:
     bool sendToStation(const plane::communication::OutgoingMessage& message) override {
-        alerts.push_back(std::get<plane::model::Alert>(message));
+        alerts.push_back(std::get<plane::common::Alert>(message));
         return accept_alert;
     }
 
     bool sendToPlane(const std::string&, const plane::communication::OutgoingMessage&) override { return false; }
     bool sendToAll(const plane::communication::OutgoingMessage&) override { return false; }
-    bool queryAgent(const std::string&, plane::model::Message&, std::string&, int) override { return false; }
+    bool queryAgent(const std::string&, plane::common::Message&, std::string&, int) override { return false; }
 
     bool accept_alert = false;
-    std::vector<plane::model::Alert> alerts;
+    std::vector<plane::common::Alert> alerts;
 };
 
 }  // namespace
@@ -47,7 +47,7 @@ int main() {
     monitor.start();
     output.str("");
 
-    plane::model::VehicleState state;
+    plane::common::VehicleState state;
     state.fcLinkState = "connected";
     // 原始电压低于阈值，舍入后与阈值相同。
     state.voltage_v = 20.9990234375F;

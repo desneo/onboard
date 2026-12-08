@@ -8,7 +8,8 @@
 #include <vector>
 
 #include "algorithm/midcourse_alg.h"
-#include "message.h"
+#include "model/message.h"
+#include "vehicle/control_command.h"
 
 namespace plane::flight_control {
 
@@ -66,8 +67,8 @@ struct FlightControlParams {
     double mpc_acc_hor_max = 0.0;
 };
 
-/// 中制导 Attitude 输出；四元数为机体到 NED，推力为机体系归一化值。
-using AttitudeSetpoint = plane::algorithm::AttitudeCommand;
+/// 中制导 Attitude 输出；四元数为机体到 NED，推力为归一化标量 [0, 1]。
+using AttitudeSetpoint = plane::common::AttitudeCommand;
 
 enum class TerminalGuidanceState : std::uint8_t {
     NotStarted = 0,
@@ -121,10 +122,10 @@ class FlightControlApi {
     virtual bool return_to_launch(std::string& error) = 0;
     virtual bool hold(std::string& error) = 0;
     virtual bool stop_motor(std::string& error) = 0;
-    virtual bool goto_waypoint(const plane::model::GeoPoint& point, std::string& error) = 0;
-    virtual bool execute_route(const std::vector<plane::model::GeoPoint>& points, std::string& error) = 0;
-    virtual bool set_ned_velocity(const plane::model::NedVelocity& velocity, std::string& error) = 0;
-    virtual bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand& command,
+    virtual bool goto_waypoint(const plane::common::GeoPoint& point, std::string& error) = 0;
+    virtual bool execute_route(const std::vector<plane::common::GeoPoint>& points, std::string& error) = 0;
+    virtual bool set_ned_velocity(const plane::common::NedVelocity& velocity, std::string& error) = 0;
+    virtual bool set_ned_velocity_acceleration(const plane::common::VelocityCommand& command,
                                                double current_yaw_deg, std::string& error) = 0;
     virtual bool set_attitude(const AttitudeSetpoint& setpoint, std::string& error) = 0;
     /// 返回飞控连接建立后预先读取的 PX4 飞控系统参数；本调用不访问 PX4。
@@ -143,7 +144,7 @@ class FlightControlApi {
     virtual std::string link_state() const = 0;
     virtual plane::flight_control::FlightStatus flight_status() const = 0;
     /// 直接读取飞控模块维护的最新本机状态快照（零中间层拷贝）。
-    virtual plane::model::VehicleState own_state() const { return {}; }
+    virtual plane::common::VehicleState own_state() const { return {}; }
 };
 
 }  // namespace plane::flight_control

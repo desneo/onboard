@@ -46,32 +46,32 @@ int available_port() {
 }
 
 struct Tasks : plane::task::TaskStateProvider {
-    plane::model::TaskState current_task_state() const override { return {}; }
+    plane::common::TaskState current_task_state() const override { return {}; }
 };
 
 class TestMidcourseProvider final : public plane::task::MidcourseStateProvider {
    public:
-    void set(std::optional<plane::model::MidcourseState> state) {
+    void set(std::optional<plane::common::MidcourseState> state) {
         std::lock_guard<std::mutex> lock(mutex_);
         state_ = std::move(state);
     }
 
-    std::optional<plane::model::MidcourseState> midcourse_state() const override {
+    std::optional<plane::common::MidcourseState> midcourse_state() const override {
         std::lock_guard<std::mutex> lock(mutex_);
         return state_;
     }
 
    private:
     mutable std::mutex mutex_;
-    std::optional<plane::model::MidcourseState> state_;
+    std::optional<plane::common::MidcourseState> state_;
 };
 
 class TestCamera final : public plane::camera::CameraControlApi {
    public:
-    TestCamera(std::mutex& mutex, std::condition_variable& changed, plane::model::PodState state)
+    TestCamera(std::mutex& mutex, std::condition_variable& changed, plane::common::PodState state)
         : mutex_(mutex), changed_(changed), state_(std::move(state)) {}
 
-    void submit_command(const plane::model::PodCommand& command,
+    void submit_command(const plane::common::PodCommand& command,
                         std::chrono::steady_clock::time_point received_at) override {
         std::lock_guard<std::mutex> lock(mutex_);
         commands.push_back(command);
@@ -80,30 +80,30 @@ class TestCamera final : public plane::camera::CameraControlApi {
     }
 
     void set_task_auto_lock_enabled(bool) override {}
-    std::optional<plane::model::PodState> pod_state() const override { return state_; }
+    std::optional<plane::common::PodState> pod_state() const override { return state_; }
 
-    std::vector<plane::model::PodCommand> commands;
+    std::vector<plane::common::PodCommand> commands;
     std::vector<std::chrono::steady_clock::time_point> received_times;
 
    private:
     std::mutex& mutex_;
     std::condition_variable& changed_;
-    const plane::model::PodState state_;
+    const plane::common::PodState state_;
 };
 }  // namespace
 
 int main() {
     using namespace plane::communication;
-    using plane::model::AgentInfo;
-    using plane::model::AgentType;
-    using plane::model::Message;
-    using plane::model::MessageType;
-    using plane::model::MidcourseState;
-    using plane::model::MidcourseTrajectoryPoint;
-    using plane::model::PodCommand;
-    using plane::model::PodCommandType;
-    using plane::model::PodState;
-    using plane::model::SelfCheckResult;
+    using plane::common::AgentInfo;
+    using plane::common::AgentType;
+    using plane::common::Message;
+    using plane::common::MessageType;
+    using plane::common::MidcourseState;
+    using plane::common::TrajectoryPoint;
+    using plane::common::PodCommand;
+    using plane::common::PodCommandType;
+    using plane::common::PodState;
+    using plane::common::SelfCheckResult;
     static_assert(static_cast<int>(MessageType::VehicleState) == 7, "既有类型序号改变");
     static_assert(static_cast<int>(MessageType::AgentInfo) == 8, "AgentInfo 序号错误");
     static_assert(static_cast<int>(MessageType::MidcourseState) == 12, "MidcourseState 序号错误");
@@ -180,9 +180,9 @@ int main() {
     require(observer.subscribe(
                 "sendToStation",
                 [&](const std::string& wire) {
-                    plane::model::Message envelope;
+                    plane::common::Message envelope;
                     std::string error;
-                    plane::model::Ack ack;
+                    plane::common::Ack ack;
                     PodState pod_state;
                     MidcourseState midcourse_state;
                     SelfCheckResult self_check_result;
@@ -246,23 +246,23 @@ int main() {
         received.push_back(info);
         changed.notify_all();
     });
-    using ReceivedCommand = plane::communication::ReceivedControl<plane::model::Command>;
-    using ReceivedTask = plane::communication::ReceivedControl<plane::model::TaskInfo>;
+    using ReceivedCommand = plane::communication::ReceivedControl<plane::common::Command>;
+    using ReceivedTask = plane::communication::ReceivedControl<plane::common::TaskInfo>;
     bus.subscribe<ReceivedCommand>(events::kCommandReceived, [&](const ReceivedCommand& request) {
         const auto& command = request.value;
         std::lock_guard<std::mutex> lock(mutex);
-        if (command.type == plane::model::CommandType::SelfCheck) {
+        if (command.type == plane::common::CommandType::SelfCheck) {
             ++self_check_count;
             return;
         }
         expected_flight_command_received = command.commandId == "control-1" &&
-                                           command.type == plane::model::CommandType::Hover;
+                                           command.type == plane::common::CommandType::Hover;
         ++command_count;
     });
     bus.subscribe<ReceivedTask>(events::kTaskInfoReceived, [&](const ReceivedTask& request) {
         const auto& task = request.value;
         std::lock_guard<std::mutex> lock(mutex);
-        expected_task_received = task.taskId == "task-1" && task.taskAction == plane::model::TaskAction::Stop;
+        expected_task_received = task.taskId == "task-1" && task.taskAction == plane::common::TaskAction::Stop;
         ++task_count;
     });
     bus.subscribe<plane::state::GcsLinkState>(plane::state::events::kGcsLinkChanged,
@@ -286,7 +286,7 @@ int main() {
     quiet(1);
 
     const std::string command_topic = "sendToPlane/" + config.plane_id;
-    auto send_and_wait_for_ack = [&](const plane::model::Message& message) {
+    auto send_and_wait_for_ack = [&](const plane::common::Message& message) {
         std::size_t previous_count;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -646,11 +646,11 @@ int main() {
     {
         MidcourseState sample;
         sample.seq = 12;
-        sample.ned_origin = {39.9, 116.3, 0.0F, 50.0F};
+        sample.ned_origin = {39.9, 116.3, 50.0F, 0.0F};
         sample.target_age_s = 0.2;
         sample.phase = "TrajectoryTracking";
         sample.handover_feasible = true;
-        sample.handover_geo = {39.905, 116.302, 80.0F, 130.0F};
+        sample.handover_geo = {39.905, 116.302, 130.0F, 80.0F};
         sample.handover_vel_ned_m_s = {12.5, -3.2, -1.0};
         sample.handover_t_h_s = 18.4;
         sample.eta_s = 12.1;
@@ -661,8 +661,8 @@ int main() {
         sample.trajectory_duration_s = 18.4;
         sample.trajectory_point_count = 2;
         sample.trajectory_points = {
-            MidcourseTrajectoryPoint{0.0F, {0.0F, 0.0F, -30.0F}},
-            MidcourseTrajectoryPoint{0.5F, {10.2F, -3.4F, -25.0F}},
+            TrajectoryPoint{0.0F, {0.0F, 0.0F, -30.0F}},
+            TrajectoryPoint{0.5F, {10.2F, -3.4F, -25.0F}},
         };
         std::string encoded;
         require(to_payload(sample, encoded, error), "MidcourseState 编码失败: " + error);

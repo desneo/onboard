@@ -481,7 +481,7 @@ GCS 预检；串口和其他 UDP 连接仍以 `CompanionComputer` 身份接入�
 
 机载和地面站通过 `sendToAll` 发布 `AgentInfo`。节点启动、发现其他节点上线或重连时上报，
 重复上线通知按存活标记去重。各节点在同一 Zenoh 网络中使用唯一的 `agentId`。
-字段、枚举和通信地址见 [`message.h`](../common/common_include/message.h) 与[跨端流程](../common/docs/groundstation-onboard-flow.md)。
+字段、枚举和通信地址见 [`model/message.h`](../common/common_include/model/message.h) 与[跨端流程](../common/docs/groundstation-onboard-flow.md)。
 机载以 `station/liveliness/{stationId}` 作为地面站链路状态的唯一依据：任一地面站存活标记上线时为已连接，
 最后一个标记下线时为已断开。`TaskInfo`、`Command`、`SystemParam`、`GcsTarget` 和 `PodCommand` 等业务报文不改变该状态。
 

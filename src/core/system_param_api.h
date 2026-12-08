@@ -1,6 +1,6 @@
 #pragma once
 
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::core {
 
@@ -9,7 +9,7 @@ class SystemParamApi {
    public:
     virtual ~SystemParamApi() = default;
 
-    virtual plane::model::SystemParam current() const = 0;
+    virtual plane::common::SystemParam current() const = 0;
 };
 
 }  // namespace plane::core

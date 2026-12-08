@@ -55,10 +55,10 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool return_to_launch(std::string& error) override;
     bool hold(std::string& error) override;
     bool stop_motor(std::string& error) override;
-    bool goto_waypoint(const plane::model::GeoPoint& point, std::string& error) override;
-    bool execute_route(const std::vector<plane::model::GeoPoint>& points, std::string& error) override;
-    bool set_ned_velocity(const plane::model::NedVelocity& velocity, std::string& error) override;
-    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand& command,
+    bool goto_waypoint(const plane::common::GeoPoint& point, std::string& error) override;
+    bool execute_route(const std::vector<plane::common::GeoPoint>& points, std::string& error) override;
+    bool set_ned_velocity(const plane::common::NedVelocity& velocity, std::string& error) override;
+    bool set_ned_velocity_acceleration(const plane::common::VelocityCommand& command,
                                        double current_yaw_deg, std::string& error) override;
     bool set_attitude(const AttitudeSetpoint& setpoint, std::string& error) override;
     bool get_cached_flight_control_params(FlightControlParams& params, std::string& error) const override;
@@ -70,7 +70,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
 
     std::string link_state() const override;
     plane::flight_control::FlightStatus flight_status() const override;
-    plane::model::VehicleState own_state() const override;
+    plane::common::VehicleState own_state() const override;
 
    private:
     struct TelemetryCache {
@@ -127,10 +127,10 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void suppress_raw_unused_streams_if_needed();
     void refresh_flight_control_params_cache_if_needed();
     void invalidate_flight_control_params_cache(const std::string& reason);
-    plane::model::VehicleState build_own_state_locked() const;
+    plane::common::VehicleState build_own_state_locked() const;
     bool ensure_connected(std::string& error, const std::string& operation);
     FlightStatus flight_status_locked() const;
-    std::optional<plane::model::Alert> update_link_state_locked(bool connected);
+    std::optional<plane::common::Alert> update_link_state_locked(bool connected);
     bool allow_outgoing_message(const mavlink_message_t& message);
     std::string self_check_action_error_locked(const SelfCheckAction& action) const;
     SelfCheckArmResult run_self_check_action(const FlightStatus& expected, bool arming,
@@ -141,12 +141,12 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void update_takeover_evidence();
     ManualTakeover::Evidence takeover_evidence_locked() const;
     void apply_takeover_result_locked(const ManualTakeover::Result& result);
-    bool upload_and_start_mission(const std::vector<plane::model::GeoPoint>& points, bool fly_through,
+    bool upload_and_start_mission(const std::vector<plane::common::GeoPoint>& points, bool fly_through,
                                   std::string& error);
     bool set_velocity_setpoint(mavsdk::Offboard::VelocityNedYaw velocity,
                               std::optional<mavsdk::Offboard::AccelerationNed> acceleration, std::string& error);
     mavsdk::Offboard::Result send_velocity_setpoint_locked();
-    void publish_diagnostic(const std::optional<plane::model::Alert>& alert) const;
+    void publish_diagnostic(const std::optional<plane::common::Alert>& alert) const;
     void report_command_started(const std::string& operation) const;
     void report_command_failed(const std::string& detail) const;
     void report_offboard_error(const std::string& operation, const std::string& error, bool invalid_input = false);

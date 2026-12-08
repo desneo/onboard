@@ -14,7 +14,7 @@ const GeographicLib::Geodesic& geodesic() {
 
 }  // namespace
 
-double GeoCalculator::distance_m(const plane::model::GeoPoint& from, const plane::model::GeoPoint& to) {
+double GeoCalculator::distance_m(const plane::common::GeoPoint& from, const plane::common::GeoPoint& to) {
     double distance = 0.0;
     double azimuth = 0.0;
     double reverse_azimuth = 0.0;
@@ -22,7 +22,7 @@ double GeoCalculator::distance_m(const plane::model::GeoPoint& from, const plane
     return distance;
 }
 
-double GeoCalculator::bearing_deg(const plane::model::GeoPoint& from, const plane::model::GeoPoint& to) {
+double GeoCalculator::bearing_deg(const plane::common::GeoPoint& from, const plane::common::GeoPoint& to) {
     double distance = 0.0;
     double azimuth = 0.0;
     double reverse_azimuth = 0.0;

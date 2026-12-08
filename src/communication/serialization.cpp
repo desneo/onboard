@@ -27,14 +27,14 @@ Number number_or_default(const json& in, const char* key, Number fallback = Numb
     return item->get<Number>();
 }
 
-json to_json(const plane::model::GeoPoint& value) {
+json to_json(const plane::common::GeoPoint& value) {
     return json{{"latitude", finite_or_default(value.latitude)},
                 {"longitude", finite_or_default(value.longitude)},
                 {"height", finite_or_default(value.height)},
                 {"altitude", finite_or_default(value.altitude)}};
 }
 
-void geo_point_from_json(const json& in, plane::model::GeoPoint& out) {
+void geo_point_from_json(const json& in, plane::common::GeoPoint& out) {
     out.latitude = number_or_default<double>(in, "latitude");
     out.longitude = number_or_default<double>(in, "longitude");
     out.height = number_or_default<float>(in, "height");
@@ -57,8 +57,8 @@ bool is_valid_agent_id(std::string_view agent_id) {
     return !agent_id.empty() && agent_id.find_first_of("/*?#$") == std::string_view::npos;
 }
 
-bool to_payload(const plane::model::PodCommand& value, std::string& out, std::string& error) {
-    using plane::model::PodCommandType;
+bool to_payload(const plane::common::PodCommand& value, std::string& out, std::string& error) {
+    using plane::common::PodCommandType;
     try {
         json payload{{"type", std::string(magic_enum::enum_name(value.type))}};
         switch (value.type) {
@@ -108,11 +108,11 @@ bool to_payload(const plane::model::PodCommand& value, std::string& out, std::st
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::PodCommand& out, std::string& error) {
-    using plane::model::PodCommandType;
+bool from_payload(const std::string& payload, plane::common::PodCommand& out, std::string& error) {
+    using plane::common::PodCommandType;
     try {
         const json in = json::parse(payload);
-        plane::model::PodCommand value;
+        plane::common::PodCommand value;
         if (!enum_from_string(in.at("type").get<std::string>(), value.type)) {
             error = "未知 PodCommandType";
             return false;
@@ -167,7 +167,7 @@ bool from_payload(const std::string& payload, plane::model::PodCommand& out, std
     }
 }
 
-bool to_payload(const plane::model::PodState& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::PodState& value, std::string& out, std::string& error) {
     try {
         json fields = json::object();
         for (const auto& [name, field] : value.fields) {
@@ -191,7 +191,7 @@ bool to_payload(const plane::model::PodState& value, std::string& out, std::stri
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::PodState& out, std::string& error) {
+bool from_payload(const std::string& payload, plane::common::PodState& out, std::string& error) {
     try {
         const json in = json::parse(payload);
         const auto& fields = in.at("fields");
@@ -205,7 +205,7 @@ bool from_payload(const std::string& payload, plane::model::PodState& out, std::
             error = "PodState.fields 必须为对象且 timestamp_ms 必须为整数";
             return false;
         }
-        plane::model::PodState value;
+        plane::common::PodState value;
         value.planeId = in.at("planeId").get<std::string>();
         value.model = in.at("model").get<std::string>();
         value.connected = in.at("connected").get<bool>();
@@ -233,7 +233,7 @@ bool from_payload(const std::string& payload, plane::model::PodState& out, std::
     }
 }
 
-bool to_payload(const plane::model::AgentInfo& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::AgentInfo& value, std::string& out, std::string& error) {
     try {
         out = json{{"agentId", value.agentId},
                    {"agentType", std::string(magic_enum::enum_name(value.agentType))},
@@ -248,14 +248,14 @@ bool to_payload(const plane::model::AgentInfo& value, std::string& out, std::str
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::AgentInfo& out, std::string& error) {
+bool from_payload(const std::string& payload, plane::common::AgentInfo& out, std::string& error) {
     try {
         const json in = json::parse(payload);
         if (!in.is_object() || in.size() != 5) {
             error = "AgentInfo 必须包含五个公共字段";
             return false;
         }
-        plane::model::AgentInfo value;
+        plane::common::AgentInfo value;
         value.agentId = in.at("agentId").get<std::string>();
         if (!is_valid_agent_id(value.agentId)) {
             error = "AgentInfo.agentId 非法";
@@ -276,7 +276,7 @@ bool from_payload(const std::string& payload, plane::model::AgentInfo& out, std:
     }
 }
 
-bool to_payload(const plane::model::TaskInfo& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::TaskInfo& value, std::string& out, std::string& error) {
     try {
         out = json{{"taskId", value.taskId},
                    {"taskCode", std::string(magic_enum::enum_name(value.taskCode))},
@@ -290,7 +290,7 @@ bool to_payload(const plane::model::TaskInfo& value, std::string& out, std::stri
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::TaskInfo& out, std::string& error) {
+bool from_payload(const std::string& payload, plane::common::TaskInfo& out, std::string& error) {
     try {
         const json in = json::parse(payload);
         out.taskId = in.at("taskId").get<std::string>();
@@ -311,7 +311,7 @@ bool from_payload(const std::string& payload, plane::model::TaskInfo& out, std::
     }
 }
 
-bool to_payload(const plane::model::Command& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::Command& value, std::string& out, std::string& error) {
     try {
         json waypoints = json::array();
         for (const auto& point : value.waypoints) {
@@ -329,7 +329,7 @@ bool to_payload(const plane::model::Command& value, std::string& out, std::strin
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::Command& out, std::string& error) {
+bool from_payload(const std::string& payload, plane::common::Command& out, std::string& error) {
     try {
         const json in = json::parse(payload);
         out.commandId = in.at("commandId").get<std::string>();
@@ -337,14 +337,14 @@ bool from_payload(const std::string& payload, plane::model::Command& out, std::s
             error = "未知 CommandType";
             return false;
         }
-        if (out.type == plane::model::CommandType::SelfCheck && out.commandId.empty()) {
+        if (out.type == plane::common::CommandType::SelfCheck && out.commandId.empty()) {
             error = "SelfCheck 缺少 commandId";
             return false;
         }
         out.takeoffHeight_m = in.value("takeoffHeight_m", 0.0F);
         out.waypoints.clear();
         for (const auto& item : in.value("waypoints", json::array())) {
-            plane::model::GeoPoint point;
+            plane::common::GeoPoint point;
             geo_point_from_json(item, point);
             out.waypoints.push_back(point);
         }
@@ -355,7 +355,7 @@ bool from_payload(const std::string& payload, plane::model::Command& out, std::s
     }
 }
 
-bool to_payload(const plane::model::SelfCheckResult& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::SelfCheckResult& value, std::string& out, std::string& error) {
     try {
         out = json{{"commandId", value.commandId}, {"success", value.success}, {"detail", value.detail}}.dump();
         return true;
@@ -365,7 +365,7 @@ bool to_payload(const plane::model::SelfCheckResult& value, std::string& out, st
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::SelfCheckResult& out, std::string& error) {
+bool from_payload(const std::string& payload, plane::common::SelfCheckResult& out, std::string& error) {
     try {
         const json in = json::parse(payload);
         auto command_id = in.at("commandId").get<std::string>();
@@ -381,7 +381,7 @@ bool from_payload(const std::string& payload, plane::model::SelfCheckResult& out
     }
 }
 
-bool to_payload(const plane::model::SystemParam& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::SystemParam& value, std::string& out, std::string& error) {
     try {
         out = json{{"safeHeight_m", value.safeHeight_m}}.dump();
         return true;
@@ -391,7 +391,7 @@ bool to_payload(const plane::model::SystemParam& value, std::string& out, std::s
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::SystemParam& out, std::string& error) {
+bool from_payload(const std::string& payload, plane::common::SystemParam& out, std::string& error) {
     try {
         const json in = json::parse(payload);
         out.safeHeight_m = in.value("safeHeight_m", 0.0);
@@ -402,7 +402,7 @@ bool from_payload(const std::string& payload, plane::model::SystemParam& out, st
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::GcsTarget& out, std::string& error) {
+bool from_payload(const std::string& payload, plane::common::GcsTarget& out, std::string& error) {
     try {
         const json in = json::parse(payload);
         out.trackId = in.at("trackId").get<std::string>();
@@ -420,7 +420,7 @@ bool from_payload(const std::string& payload, plane::model::GcsTarget& out, std:
     }
 }
 
-bool to_payload(const plane::model::Alert& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::Alert& value, std::string& out, std::string& error) {
     try {
         out = json{{"type", value.type}, {"detail", value.detail}}.dump();
         return true;
@@ -430,7 +430,7 @@ bool to_payload(const plane::model::Alert& value, std::string& out, std::string&
     }
 }
 
-bool to_payload(const plane::model::Ack& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::Ack& value, std::string& out, std::string& error) {
     try {
         out = json{{"ackId", value.ackId}}.dump();
         return true;
@@ -440,7 +440,7 @@ bool to_payload(const plane::model::Ack& value, std::string& out, std::string& e
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::Ack& out, std::string& error) {
+bool from_payload(const std::string& payload, plane::common::Ack& out, std::string& error) {
     try {
         const json in = json::parse(payload);
         out.ackId = in.at("ackId").get<std::string>();
@@ -451,7 +451,7 @@ bool from_payload(const std::string& payload, plane::model::Ack& out, std::strin
     }
 }
 
-bool to_payload(const plane::model::VehicleState& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::VehicleState& value, std::string& out, std::string& error) {
     try {
         out = json{{"planeId", value.planeId},
                    {"geoPos", to_json(value.geoPos)},
@@ -477,7 +477,7 @@ bool to_payload(const plane::model::VehicleState& value, std::string& out, std::
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::VehicleState& out, std::string& error) {
+bool from_payload(const std::string& payload, plane::common::VehicleState& out, std::string& error) {
     try {
         const json in = json::parse(payload);
         out.planeId = in.at("planeId").get<std::string>();
@@ -505,7 +505,7 @@ bool from_payload(const std::string& payload, plane::model::VehicleState& out, s
     }
 }
 
-bool to_payload(const plane::model::TaskState& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::TaskState& value, std::string& out, std::string& error) {
     try {
         out = json{{"taskId", value.taskId},
                    {"status", std::string(magic_enum::enum_name(value.status))},
@@ -519,7 +519,7 @@ bool to_payload(const plane::model::TaskState& value, std::string& out, std::str
     }
 }
 
-bool to_payload(const plane::model::MidcourseState& value, std::string& out, std::string& error) {
+bool to_payload(const plane::common::MidcourseState& value, std::string& out, std::string& error) {
     try {
         if (value.trajectory_point_count != value.trajectory_points.size()) {
             error = "MidcourseState.trajectory_point_count 与 trajectory_points 数量不一致";
@@ -560,7 +560,7 @@ bool to_payload(const plane::model::MidcourseState& value, std::string& out, std
     }
 }
 
-bool from_payload(const std::string& payload, plane::model::MidcourseState& out, std::string& error) {
+bool from_payload(const std::string& payload, plane::common::MidcourseState& out, std::string& error) {
     try {
         const json in = json::parse(payload);
         if (!in.is_object()) {
@@ -623,7 +623,7 @@ bool from_payload(const std::string& payload, plane::model::MidcourseState& out,
             return true;
         };
 
-        plane::model::MidcourseState value;
+        plane::common::MidcourseState value;
         std::uint64_t seq = 0;
         std::uint64_t trajectory_id = 0;
         std::uint64_t point_count = 0;
@@ -684,7 +684,7 @@ bool from_payload(const std::string& payload, plane::model::MidcourseState& out,
             if (!read_finite(item, "t_s", t_s) || !read_vec3(item.at("pos_ned_m"), "pos_ned_m", pos)) {
                 return false;
             }
-            value.trajectory_points.push_back(plane::model::MidcourseTrajectoryPoint{
+            value.trajectory_points.push_back(plane::common::TrajectoryPoint{
                 static_cast<float>(t_s),
                 {static_cast<float>(pos[0]), static_cast<float>(pos[1]), static_cast<float>(pos[2])}});
         }
@@ -696,7 +696,7 @@ bool from_payload(const std::string& payload, plane::model::MidcourseState& out,
     }
 }
 
-std::string encode_envelope(const plane::model::Message& message) {
+std::string encode_envelope(const plane::common::Message& message) {
     const json envelope{{"senderId", message.senderId},
                         {"messageId", message.messageId},
                         {"type", message_type_to_string(message.type)},
@@ -704,7 +704,7 @@ std::string encode_envelope(const plane::model::Message& message) {
     return envelope.dump();
 }
 
-bool decode_envelope(const std::string& wire, plane::model::Message& out, std::string& error) {
+bool decode_envelope(const std::string& wire, plane::common::Message& out, std::string& error) {
     try {
         const json envelope = json::parse(wire);
         out.senderId = envelope.at("senderId").get<std::string>();
@@ -722,9 +722,9 @@ bool decode_envelope(const std::string& wire, plane::model::Message& out, std::s
     }
 }
 
-std::string message_type_to_string(plane::model::MessageType type) { return std::string(magic_enum::enum_name(type)); }
+std::string message_type_to_string(plane::common::MessageType type) { return std::string(magic_enum::enum_name(type)); }
 
-bool message_type_from_string(const std::string& name, plane::model::MessageType& out) {
+bool message_type_from_string(const std::string& name, plane::common::MessageType& out) {
     return enum_from_string(name, out);
 }
 

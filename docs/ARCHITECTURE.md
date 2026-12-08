@@ -119,7 +119,7 @@ Communication 通过 ZenohTransport 声明 `plane/liveliness/<plane_id>`，并�
 其他飞机的上下线变化按存活标记去重记录。任一地面站标记在线时地面站链路为已连接，
 最后一个标记下线时为已断开。存活性判断由 Zenoh 负责，业务报文和状态更新日志不作为在线心跳。
 
-`message.h` 定义 `AgentInfo`、`AgentType`、查询地址与两类存活标记。Communication 先订阅报文、
+`model/message.h` 定义 `AgentInfo`、`AgentType`、查询地址与两类存活标记。Communication 先订阅报文、
 存活标记并声明查询服务，再声明自身标记，由工作线程向 `sendToAll` 发布 `AgentInfo`。
 发现其他节点新上线或重连时补报，按存活标记去重。机载上报和查询读取同一 `AppConfig` 的飞机 ID、
 IP、视频地址与仿真判定结果。
@@ -189,7 +189,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 
 `gcs_sim` 是 7790 雷达 UDP 与 Zenoh 之间的独立适配工具。雷达过滤、目标编码及其测试位于
 `tools/gcs_sim`。它与主程序共用 `plane_protocol` 的报文编解码、查询和 Zenoh 传输。
-机载目标缓存和中制导直接使用 `common_include/message.h` 定义的 `plane::model::GcsTarget`。
+机载目标缓存和中制导直接使用 `common_include/model/message.h` 定义的 `plane::common::GcsTarget`。
 防守机状态只从 `sendToAll` 的
 `VehicleState` 缓存获得，雷达 UDP 不承担友机状态输入。适配器按扫描时间用 NED 速度外推友机，
 对 confirmed 航迹执行允许“友机未出现在扫描中”的全局一对一门限匹配；只过滤 50 米内实际匹配的
@@ -247,7 +247,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 
 跨工程数据结构和插件接口统一放在 `../common/common_include`：
 
-- 数据模型使用 `plane::model`；
+- 公共数据模型与跨模块契约使用 `plane::common`；
 - 插件接口使用 `plane::algorithm`；
 - 数据模型头文件只依赖 C++ 标准库；
 - 本工程不引用图像插件接口，不引入 OpenCV 或图像帧类型；
@@ -413,7 +413,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 | 地理计算 | 统一封装 GeographicLib |
 | GCS 目标历史 | 按 `midcourse.target_history_size` 为每个目标全局保留最近 N 条；Midcourse 初始化仅使用本次会话进入后重新收到的 N 条 |
 | 中制导集成 | 引用 `common_include/algorithm/midcourse_alg.h`，直连带 SONAME 的 `libmidcourse_alg.so`（不使用 Pluma）；随包分发 `lib/midcourse_algorithm.ini` 与 `config/seekers/*.ini`，通过 `initSeekerFromIni` 与 `initFromIni` 由算法库直接解析参数 |
-| 中制导输出 | 读取 `MidCourseOutput`，`Velocity` 与 `VelocityAcceleration` 均下发纯 NED 速度与航向（无加速度前馈），`Attitude` 下发姿态与推力 Offboard；飞控层转换单位及 MAVSDK 设定值格式，先发设定值再启动 Offboard |
+| 中制导输出 | 读取 `MidcourseOutput` 的 `plane::common::ControlCommand`，`Velocity` 模式（无论是否带加速度前馈）统一向飞控下发纯 NED 速度与航向，`Attitude` 模式下发姿态四元数与归一化推力标量 Offboard；飞控层转换单位及 MAVSDK 设定值格式，先发设定值再启动 Offboard |
 | 导引头规划边界 | 机载按 `pod_model` 将捷联映射为 `Strapdown`、艾晟和中科映射为 `TwoAxisGimbal`；平台式在中制导期间按导引头有效跟踪状态暂停或恢复 `updateGimbal()`（未跟踪或丢目标时持续以任务 `SetAngles` 保持目标在视野中，不退出自动锁定）；首次满足 `midcourse.handover_signal`（默认 `handover_ready`，可选 `following`）时声明任务自动锁定；完整交班条件须同时满足配置信号与当前连接内有效的飞控准备状态，正式进入末制导时停止任务云台控制 |
 | 末制导交互 | 标准 MAVLink `TUNNEL` 承载最小状态和命令；飞控算法通过专用 uORB 解耦，SITL 模拟模块使用相同契约 |
 | 雷达友机过滤 | 友机状态来自 Zenoh；只过滤门限内实际匹配航迹，友机未出现在雷达帧中不阻塞靶机 |

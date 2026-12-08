@@ -29,7 +29,7 @@ class TaskScheduler final : public plane::core::IModule, public TaskStateProvide
     void stop() override;
     void release() override;
 
-    plane::model::TaskState current_task_state() const override;
+    plane::common::TaskState current_task_state() const override;
 
     /// 两阶段接线：Communication 构造完成后注入，用于发送任务状态、告警和自检结果。
     void set_communication(plane::communication::CommunicationApi& communication);
@@ -39,7 +39,7 @@ class TaskScheduler final : public plane::core::IModule, public TaskStateProvide
 
     struct ControlSnapshot {
         ControlKind kind = ControlKind::None;
-        plane::model::TaskState task_state;
+        plane::common::TaskState task_state;
         std::string command_id;
         std::string type;
         std::string current_tree;
@@ -48,19 +48,19 @@ class TaskScheduler final : public plane::core::IModule, public TaskStateProvide
 
     using ControlTime = std::chrono::steady_clock::time_point;
 
-    void on_task_info(const plane::model::TaskInfo& task, ControlTime received_at);
-    void on_command(const plane::model::Command& command, ControlTime received_at);
+    void on_task_info(const plane::common::TaskInfo& task, ControlTime received_at);
+    void on_command(const plane::common::Command& command, ControlTime received_at);
     void on_manual_takeover(const plane::flight_control::ManualTakeoverEvent& event);
     void on_engine_result(const TaskEngineResult& result);
     void on_execution_progress(const TaskProgress& progress);
     bool prepare_control(ControlTime received_at, const std::string& interruption);
     bool claim_control_locked(std::uint64_t execution_id, ControlSnapshot& snapshot);
     bool finish_control(const TaskEngineResult& result);
-    void report_finished(ControlSnapshot snapshot, plane::model::TaskStatus status, const std::string& detail);
-    void report_rejected_command(const plane::model::Command& command, const std::string& detail);
+    void report_finished(ControlSnapshot snapshot, plane::common::TaskStatus status, const std::string& detail);
+    void report_rejected_command(const plane::common::Command& command, const std::string& detail);
     void clear_control_locked();
-    void report_task_state(const plane::model::TaskState& state);
-    void report_self_check_result(const plane::model::SelfCheckResult& result);
+    void report_task_state(const plane::common::TaskState& state);
+    void report_self_check_result(const plane::common::SelfCheckResult& result);
     void send_alert(const std::string& detail, const std::string& type = "command_dispatch_failed");
     void report_error(const std::string& detail) const;
 
@@ -81,7 +81,7 @@ class TaskScheduler final : public plane::core::IModule, public TaskStateProvide
     std::string control_type_;
     std::string current_tree_;
     std::string current_node_;
-    plane::model::TaskState task_state_;
+    plane::common::TaskState task_state_;
 };
 
 }  // namespace plane::task

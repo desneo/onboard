@@ -3,41 +3,41 @@
 #include <string>
 #include <string_view>
 
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::communication {
 
 bool is_valid_agent_id(std::string_view agent_id);
 
-bool to_payload(const plane::model::TaskInfo& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::Command& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::SelfCheckResult& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::PodCommand& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::PodState& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::MidcourseState& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::SystemParam& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::Alert& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::AgentInfo& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::VehicleState& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::TaskState& value, std::string& out, std::string& error);
-bool to_payload(const plane::model::Ack& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::TaskInfo& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::Command& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::SelfCheckResult& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::PodCommand& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::PodState& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::MidcourseState& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::SystemParam& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::Alert& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::AgentInfo& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::VehicleState& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::TaskState& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::Ack& value, std::string& out, std::string& error);
 
-bool from_payload(const std::string& payload, plane::model::TaskInfo& out, std::string& error);
-bool from_payload(const std::string& payload, plane::model::Command& out, std::string& error);
-bool from_payload(const std::string& payload, plane::model::SelfCheckResult& out, std::string& error);
-bool from_payload(const std::string& payload, plane::model::PodCommand& out, std::string& error);
-bool from_payload(const std::string& payload, plane::model::PodState& out, std::string& error);
-bool from_payload(const std::string& payload, plane::model::MidcourseState& out, std::string& error);
-bool from_payload(const std::string& payload, plane::model::SystemParam& out, std::string& error);
-bool from_payload(const std::string& payload, plane::model::GcsTarget& out, std::string& error);
-bool from_payload(const std::string& payload, plane::model::Ack& out, std::string& error);
-bool from_payload(const std::string& payload, plane::model::AgentInfo& out, std::string& error);
-bool from_payload(const std::string& payload, plane::model::VehicleState& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::TaskInfo& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::Command& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::SelfCheckResult& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::PodCommand& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::PodState& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::MidcourseState& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::SystemParam& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::GcsTarget& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::Ack& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::AgentInfo& out, std::string& error);
+bool from_payload(const std::string& payload, plane::common::VehicleState& out, std::string& error);
 
-std::string encode_envelope(const plane::model::Message& message);
-bool decode_envelope(const std::string& wire, plane::model::Message& out, std::string& error);
+std::string encode_envelope(const plane::common::Message& message);
+bool decode_envelope(const std::string& wire, plane::common::Message& out, std::string& error);
 
-std::string message_type_to_string(plane::model::MessageType type);
-bool message_type_from_string(const std::string& name, plane::model::MessageType& out);
+std::string message_type_to_string(plane::common::MessageType type);
+bool message_type_from_string(const std::string& name, plane::common::MessageType& out);
 
 }  // namespace plane::communication

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "communication/zenoh_transport.h"
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::communication {
 
@@ -15,7 +15,7 @@ std::string plane_liveliness_key(const std::string& plane_id);
 std::string agent_query_key(const std::string& agent_id);
 
 /// 原生 Zenoh 查询及消息校验；供 Communication 与地面站联调工具复用。
-bool queryAgent(ZenohTransport& transport, const std::string& agent_id, plane::model::Message& reply,
+bool queryAgent(ZenohTransport& transport, const std::string& agent_id, plane::common::Message& reply,
                 std::string& error, int timeout_ms = 2000);
 
 }  // namespace plane::communication

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::task {
 
@@ -9,7 +9,7 @@ class TaskStateProvider {
    public:
     virtual ~TaskStateProvider() = default;
 
-    virtual plane::model::TaskState current_task_state() const = 0;
+    virtual plane::common::TaskState current_task_state() const = 0;
 };
 
 }  // namespace plane::task

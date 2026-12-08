@@ -10,7 +10,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::flight_control {
 
@@ -20,7 +20,7 @@ class FlightControlDiagnostics {
    public:
     using Clock = std::chrono::steady_clock;
 
-    std::optional<plane::model::Alert> link(std::uint64_t generation, bool connected) {
+    std::optional<plane::common::Alert> link(std::uint64_t generation, bool connected) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (generation < generation_) return std::nullopt;
         if (generation != generation_ || !connected_ || *connected_ != connected) {
@@ -30,7 +30,7 @@ class FlightControlDiagnostics {
         return state_locked("fcLinkState", connected ? "connected" : "disconnected", connected_, connected);
     }
 
-    std::optional<plane::model::Alert> status_text(std::uint64_t generation, const std::string& type,
+    std::optional<plane::common::Alert> status_text(std::uint64_t generation, const std::string& type,
                                                  const std::string& text, Clock::time_point now = Clock::now()) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!current_connection_locked(generation) || text.empty() || !reportable_status_type(type)) {
@@ -53,37 +53,37 @@ class FlightControlDiagnostics {
             recent_status_texts_.erase(oldest);
         }
         recent_status_texts_.emplace(key, now);
-        return plane::model::Alert{"flight_control_status_text", "飞控 STATUSTEXT：type=" + type + " text=" + text};
+        return plane::common::Alert{"flight_control_status_text", "飞控 STATUSTEXT：type=" + type + " text=" + text};
     }
 
-    std::optional<plane::model::Alert> flight_mode(std::uint64_t generation, const std::string& value) {
+    std::optional<plane::common::Alert> flight_mode(std::uint64_t generation, const std::string& value) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!current_connection_locked(generation) || value.empty() || value == "Unknown") return std::nullopt;
         if (flight_mode_ && *flight_mode_ == value) return std::nullopt;
         if (!flight_mode_) {
             flight_mode_ = value;
-            return plane::model::Alert{"flight_control_state_changed", "飞控当前状态：flightMode=" + value};
+            return plane::common::Alert{"flight_control_state_changed", "飞控当前状态：flightMode=" + value};
         }
         const std::string previous = *flight_mode_;
         flight_mode_ = value;
-        return plane::model::Alert{"flight_control_state_changed",
+        return plane::common::Alert{"flight_control_state_changed",
                                    "飞控状态变化：flightMode previous=" + previous + " value=" + value};
     }
 
-    std::optional<plane::model::Alert> armed(std::uint64_t generation, bool value) {
+    std::optional<plane::common::Alert> armed(std::uint64_t generation, bool value) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!current_connection_locked(generation)) return std::nullopt;
         return state_locked("armed", value ? "true" : "false", armed_, value);
     }
 
-    std::optional<plane::model::Alert> inair(std::uint64_t generation, bool value) {
+    std::optional<plane::common::Alert> inair(std::uint64_t generation, bool value) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!current_connection_locked(generation)) return std::nullopt;
         return state_locked("inair", value ? "true" : "false", inair_, value);
     }
 
     /// 每个设定值种类只报告首个错误、错误原因变化和首次恢复。
-    std::optional<plane::model::Alert> offboard_result(std::uint64_t generation, const std::string& operation,
+    std::optional<plane::common::Alert> offboard_result(std::uint64_t generation, const std::string& operation,
                                                      const std::string& error) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (generation != generation_) return std::nullopt;
@@ -93,11 +93,11 @@ class FlightControlDiagnostics {
             if (invalid_offboard_inputs_.count(operation) != 0) return std::nullopt;
             if (it == offboard_errors_.end()) return std::nullopt;
             offboard_errors_.erase(it);
-            return plane::model::Alert{"offboard_send_recovered", "飞控 Offboard 设定值下发恢复：" + operation};
+            return plane::common::Alert{"offboard_send_recovered", "飞控 Offboard 设定值下发恢复：" + operation};
         }
         if (it != offboard_errors_.end() && it->second == error) return std::nullopt;
         offboard_errors_[operation] = error;
-        return plane::model::Alert{"flight_control_command_failed", error};
+        return plane::common::Alert{"flight_control_command_failed", error};
     }
 
     void offboard_input_validity(std::uint64_t generation, const std::string& operation, bool valid) {
@@ -130,17 +130,17 @@ class FlightControlDiagnostics {
         return generation == generation_ && connected_.value_or(false);
     }
 
-    std::optional<plane::model::Alert> state_locked(const std::string& field, const std::string& text,
+    std::optional<plane::common::Alert> state_locked(const std::string& field, const std::string& text,
                                                   std::optional<bool>& baseline, bool value) {
         if (baseline && *baseline == value) return std::nullopt;
         if (!baseline) {
             baseline = value;
-            return plane::model::Alert{"flight_control_state_changed", "飞控当前状态：" + field + "=" + text};
+            return plane::common::Alert{"flight_control_state_changed", "飞控当前状态：" + field + "=" + text};
         }
         const std::string previous = field == "fcLinkState" ? (*baseline ? "connected" : "disconnected")
                                                            : (*baseline ? "true" : "false");
         baseline = value;
-        return plane::model::Alert{"flight_control_state_changed",
+        return plane::common::Alert{"flight_control_state_changed",
                                    "飞控状态变化：" + field + " previous=" + previous + " value=" + text};
     }
 

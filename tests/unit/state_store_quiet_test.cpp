@@ -17,15 +17,15 @@ int main() {
     plane::core::AppConfig config;
     plane::state::StateStore store(event_bus, config);
     int updates = 0;
-    event_bus.subscribe<plane::model::VehicleState>(plane::state::events::kPeerStateChanged,
-                                                    [&](const plane::model::VehicleState&) { ++updates; });
-    plane::model::VehicleState state;
+    event_bus.subscribe<plane::common::VehicleState>(plane::state::events::kPeerStateChanged,
+                                                    [&](const plane::common::VehicleState&) { ++updates; });
+    plane::common::VehicleState state;
     state.planeId = "test-peer";
     for (int index = 0; index < 100; ++index) {
         state.airspeed_m_s = static_cast<float>(index);
         store.update_peer_state(state);
     }
-    plane::model::VehicleState latest;
+    plane::common::VehicleState latest;
     if (updates != 100 || !store.peer_state(state.planeId, latest) || latest.airspeed_m_s != 99.0F) return 1;
     logger->flush();
     if (!output.str().empty()) return 2;
@@ -52,11 +52,11 @@ int main() {
     }
 
     int own_events = 0;
-    event_bus.subscribe<plane::model::VehicleState>(
-        plane::state::events::kOwnStateChanged, [&](const plane::model::VehicleState&) { ++own_events; });
+    event_bus.subscribe<plane::common::VehicleState>(
+        plane::state::events::kOwnStateChanged, [&](const plane::common::VehicleState&) { ++own_events; });
 
     // 绑定直读 provider 后，own_state() 零中间拷贝直接返回最新源状态，且读取/源更新不产生多余日志或事件。
-    plane::model::VehicleState live_source;
+    plane::common::VehicleState live_source;
     live_source.planeId = "uav-self";
     live_source.fcLinkState = "connected";
     live_source.voltage_v = 24.5F;
@@ -74,7 +74,7 @@ int main() {
 
     // 停止后自动解绑 provider，回退读取本地缓存。
     store.stop();
-    plane::model::VehicleState fallback;
+    plane::common::VehicleState fallback;
     fallback.planeId = "uav-fallback";
     fallback.fcLinkState = "disconnected";
     fallback.voltage_v = 20.5F;

@@ -17,7 +17,7 @@ namespace {
 
 constexpr std::int64_t kMissingTargetIntervalMs = 2000;
 
-std::string geo_text(const plane::model::GeoPoint& value) {
+std::string geo_text(const plane::common::GeoPoint& value) {
     return fmt::format("{{latitude={:.6f} longitude={:.6f} height={:.1f} altitude={:.1f}}}", value.latitude,
                        value.longitude, value.height, value.altitude);
 }
@@ -52,9 +52,9 @@ bool TargetStore::start() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (running_) return true;
     if (!subscribed_) {
-        event_bus_.subscribe<plane::model::GcsTarget>(
+        event_bus_.subscribe<plane::common::GcsTarget>(
             plane::communication::events::kGcsTargetReceived,
-            [this](const plane::model::GcsTarget& target) { on_gcs_target(target); });
+            [this](const plane::common::GcsTarget& target) { on_gcs_target(target); });
         subscribed_ = true;
     }
     running_ = true;
@@ -80,9 +80,9 @@ void TargetStore::stop() {
 
 void TargetStore::release() {}
 
-std::vector<plane::model::GcsTarget> TargetStore::gcs_targets() const {
+std::vector<plane::common::GcsTarget> TargetStore::gcs_targets() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::vector<plane::model::GcsTarget> result;
+    std::vector<plane::common::GcsTarget> result;
     result.reserve(gcs_latest_.size());
     for (const auto& item : gcs_latest_) {
         result.push_back(item.second);
@@ -90,7 +90,7 @@ std::vector<plane::model::GcsTarget> TargetStore::gcs_targets() const {
     return result;
 }
 
-bool TargetStore::gcs_target(const std::string& track_id, plane::model::GcsTarget& out) const {
+bool TargetStore::gcs_target(const std::string& track_id, plane::common::GcsTarget& out) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = gcs_latest_.find(track_id);
     if (it == gcs_latest_.end()) {
@@ -100,13 +100,13 @@ bool TargetStore::gcs_target(const std::string& track_id, plane::model::GcsTarge
     return true;
 }
 
-std::vector<plane::model::GcsTarget> TargetStore::gcs_target_history(const std::string& track_id) const {
+std::vector<plane::common::GcsTarget> TargetStore::gcs_target_history(const std::string& track_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = gcs_history_.find(track_id);
     if (it == gcs_history_.end()) {
         return {};
     }
-    std::vector<plane::model::GcsTarget> result;
+    std::vector<plane::common::GcsTarget> result;
     result.reserve(it->second.size());
     for (const auto& item : it->second) {
         result.push_back(item.target);
@@ -238,7 +238,7 @@ void TargetStore::monitor_loop() {
     }
 }
 
-void TargetStore::on_gcs_target(const plane::model::GcsTarget& target) {
+void TargetStore::on_gcs_target(const plane::common::GcsTarget& target) {
     if (target.trackId.empty() || target.timestamp_ms <= 0) {
         SPDLOG_WARN("忽略非法 GCS 目标: trackId={} timestamp_ms={} geoPos={}", target.trackId,
                     target.timestamp_ms, geo_text(target.geoPos));

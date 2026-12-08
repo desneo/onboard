@@ -30,7 +30,7 @@
 #include "communication/zenoh_transport.h"
 #include "core/log_value.h"
 #include "core/log_pattern.h"
-#include "message.h"
+#include "model/message.h"
 #include "radar_target_filter.h"
 
 namespace {
@@ -56,7 +56,7 @@ struct Action {
     ActionKind kind = ActionKind::Command;
     std::string type;         ///< CommandType 或 TaskCode
     std::string task_action;  ///< TaskAction，仅 Task 使用
-    plane::model::PodCommand pod{};
+    plane::common::PodCommand pod{};
     std::chrono::milliseconds pod_rate_duration{0};
     bool pod_release = true;
 };
@@ -81,7 +81,7 @@ struct Options {
     std::string task_id;
     std::string target_track_id;
     float takeoff_height_m = 10.0F;
-    std::vector<plane::model::GeoPoint> waypoints;
+    std::vector<plane::common::GeoPoint> waypoints;
     std::string gcs_target_id;
     int gcs_target_repeat = 1;
     std::vector<std::pair<std::string, std::string>> send_params;
@@ -226,13 +226,13 @@ Action parse_pod_action(const std::string& option, const std::string& value) {
         if (end != fields[2].size() || duration_ms <= 0) {
             throw std::invalid_argument(option + " 的持续时间必须为正整数毫秒");
         }
-        action.pod.type = plane::model::PodCommandType::SetRate;
+        action.pod.type = plane::common::PodCommandType::SetRate;
         action.pod.pitchRate_deg_s = pitch;
         action.pod.yawRate_deg_s = yaw;
         action.pod_rate_duration = std::chrono::milliseconds(duration_ms);
         action.pod_release = option == "--pod-rate";
     } else {
-        action.pod.type = plane::model::PodCommandType::SetAngles;
+        action.pod.type = plane::common::PodCommandType::SetAngles;
         action.pod.pitch_deg = pitch;
         action.pod.yaw_deg = yaw;
     }
@@ -266,7 +266,7 @@ Action parse_pod_lock_click_target(const std::string& value) {
     };
 
     Action action{ActionKind::PodCommand, {}, {}};
-    action.pod.type = plane::model::PodCommandType::LockClickTarget;
+    action.pod.type = plane::common::PodCommandType::LockClickTarget;
     action.pod.targetX = parse_coordinate(fields[0], "x");
     action.pod.targetY = parse_coordinate(fields[1], "y");
     return action;
@@ -329,7 +329,7 @@ Options parse_options(int argc, char** argv) {
             if (fields.size() != 3 && fields.size() != 4) {
                 throw std::invalid_argument("--waypoint 格式应为 lat,lon,height[,altitude]");
             }
-            plane::model::GeoPoint point;
+            plane::common::GeoPoint point;
             point.latitude = std::stod(fields[0]);
             point.longitude = std::stod(fields[1]);
             point.height = std::stof(fields[2]);
@@ -357,8 +357,8 @@ Options parse_options(int argc, char** argv) {
             options.actions.push_back({ActionKind::Command, argv[++i], {}});
         } else if (arg == "--pod-zero-pitch" || arg == "--pod-zero-yaw") {
             Action action{ActionKind::PodCommand, {}, {}};
-            action.pod.type = arg == "--pod-zero-pitch" ? plane::model::PodCommandType::ZeroPitch
-                                                       : plane::model::PodCommandType::ZeroYaw;
+            action.pod.type = arg == "--pod-zero-pitch" ? plane::common::PodCommandType::ZeroPitch
+                                                       : plane::common::PodCommandType::ZeroYaw;
             options.actions.push_back(action);
         } else if (arg == "--pod-angles" || arg == "--pod-rate" || arg == "--pod-rate-timeout") {
             if (i + 1 >= argc) throw std::invalid_argument(arg + " 缺少参数");
@@ -372,17 +372,17 @@ Options parse_options(int argc, char** argv) {
                    arg == "--pod-disable-electric-lock") {
             Action action{ActionKind::PodCommand, {}, {}};
             if (arg == "--pod-auto-lock-target") {
-                action.pod.type = plane::model::PodCommandType::AutoLockTarget;
+                action.pod.type = plane::common::PodCommandType::AutoLockTarget;
             } else if (arg == "--pod-unlock-target") {
-                action.pod.type = plane::model::PodCommandType::UnlockTarget;
+                action.pod.type = plane::common::PodCommandType::UnlockTarget;
             } else if (arg == "--pod-enable-detection") {
-                action.pod.type = plane::model::PodCommandType::EnableDetection;
+                action.pod.type = plane::common::PodCommandType::EnableDetection;
             } else if (arg == "--pod-disable-detection") {
-                action.pod.type = plane::model::PodCommandType::DisableDetection;
+                action.pod.type = plane::common::PodCommandType::DisableDetection;
             } else if (arg == "--pod-enable-electric-lock") {
-                action.pod.type = plane::model::PodCommandType::EnableElectricLock;
+                action.pod.type = plane::common::PodCommandType::EnableElectricLock;
             } else {
-                action.pod.type = plane::model::PodCommandType::DisableElectricLock;
+                action.pod.type = plane::common::PodCommandType::DisableElectricLock;
             }
             options.actions.push_back(action);
         } else if (arg == "--anti-uav") {
@@ -431,7 +431,7 @@ std::string build_wire(const std::string& sender_id, const std::string& message_
     return envelope.dump();
 }
 
-std::string encode_target_payload(const plane::model::GcsTarget& target) {
+std::string encode_target_payload(const plane::common::GcsTarget& target) {
     const auto& position = target.geoPos;
     return nlohmann::json{{"trackId", target.trackId},
                           {"geoPos",
@@ -480,7 +480,7 @@ int main(int argc, char** argv) {
     std::condition_variable cv;
     std::set<std::string> acked_ids;
     std::string pending_self_check;
-    std::optional<plane::model::SelfCheckResult> self_check_result;
+    std::optional<plane::common::SelfCheckResult> self_check_result;
     std::atomic<std::uint64_t> sequence{100};
 
     plane::communication::ZenohTransport session;
@@ -519,7 +519,7 @@ int main(int argc, char** argv) {
             return;
         }
         if (envelope.type == "AgentInfo") {
-            plane::model::AgentInfo info;
+            plane::common::AgentInfo info;
             std::string decode_error;
             if (from_broadcast && plane::communication::from_payload(envelope.payload, info, decode_error) &&
                 envelope.sender_id == info.agentId) {
@@ -535,7 +535,7 @@ int main(int argc, char** argv) {
                 SPDLOG_WARN("忽略非 sendToAll 来源的飞机状态: senderId={}", envelope.sender_id);
                 return;
             }
-            plane::model::VehicleState state;
+            plane::common::VehicleState state;
             std::string decode_error;
             if (plane::communication::from_payload(envelope.payload, state, decode_error)) {
                 std::string filter_error;
@@ -564,7 +564,7 @@ int main(int argc, char** argv) {
         }
         if (envelope.type == "PodState") {
             if (from_broadcast || envelope.sender_id != options.plane_id) return;
-            plane::model::PodState state;
+            plane::common::PodState state;
             std::string decode_error;
             if (!plane::communication::from_payload(envelope.payload, state, decode_error) ||
                 state.planeId != envelope.sender_id) {
@@ -577,7 +577,7 @@ int main(int argc, char** argv) {
         }
         if (envelope.type == "MidcourseState") {
             if (from_broadcast || (!options.plane_id.empty() && envelope.sender_id != options.plane_id)) return;
-            plane::model::MidcourseState state;
+            plane::common::MidcourseState state;
             std::string decode_error;
             if (!plane::communication::from_payload(envelope.payload, state, decode_error)) {
                 SPDLOG_WARN("MidcourseState 无效: senderId={} {}", envelope.sender_id, decode_error);
@@ -593,7 +593,7 @@ int main(int argc, char** argv) {
         }
         if (envelope.type == "SelfCheckResult") {
             if (from_broadcast || envelope.sender_id != options.plane_id) return;
-            plane::model::SelfCheckResult result;
+            plane::common::SelfCheckResult result;
             std::string decode_error;
             if (!plane::communication::from_payload(envelope.payload, result, decode_error)) {
                 SPDLOG_WARN("SelfCheckResult 解码失败: senderId={} {}", envelope.sender_id, decode_error);
@@ -638,8 +638,8 @@ int main(int argc, char** argv) {
 
     const std::string station_token = plane::communication::station_liveliness_key(options.sender_id);
     const std::string agent_key = plane::communication::agent_query_key(options.sender_id);
-    const plane::model::AgentInfo agent_info{
-        options.sender_id, plane::model::AgentType::GroundStation, options.board_ip, "", true};
+    const plane::common::AgentInfo agent_info{
+        options.sender_id, plane::common::AgentType::GroundStation, options.board_ip, "", true};
     std::string agent_info_payload;
     std::mutex presence_mutex;
     std::set<std::string> online_agent_keys;
@@ -657,12 +657,12 @@ int main(int argc, char** argv) {
         return plane::communication::encode_envelope(
             {options.sender_id, options.sender_id + "-info-" + std::to_string(unix_now_ms()) + "-" +
                                     std::to_string(++sequence),
-             plane::model::MessageType::AgentInfo, agent_info_payload});
+             plane::common::MessageType::AgentInfo, agent_info_payload});
     };
     const auto publish_agent_info = [&]() {
         std::string publish_error;
         std::lock_guard<std::mutex> lock(g_send_mutex);
-        if (!session.put(std::string(plane::model::topic_sendToAll), agent_info_wire(), publish_error)) {
+        if (!session.put(std::string(plane::common::topic_sendToAll), agent_info_wire(), publish_error)) {
             SPDLOG_ERROR("发布 AgentInfo 失败: {}", publish_error);
             return false;
         }
@@ -673,10 +673,10 @@ int main(int argc, char** argv) {
     CloseSession close_session{session};
 
     if (!session.subscribe(
-            std::string(plane::model::topic_sendToStation), [&](const std::string& wire) { on_sample(wire, false); },
+            std::string(plane::common::topic_sendToStation), [&](const std::string& wire) { on_sample(wire, false); },
             error) ||
         !session.subscribe(
-            std::string(plane::model::topic_sendToAll), [&](const std::string& wire) { on_sample(wire, true); },
+            std::string(plane::common::topic_sendToAll), [&](const std::string& wire) { on_sample(wire, true); },
             error)) {
         SPDLOG_ERROR("{}", error);
         return 2;
@@ -780,7 +780,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 radar_datagram_count.fetch_add(1);
-                std::vector<plane::model::GcsTarget> targets;
+                std::vector<plane::common::GcsTarget> targets;
                 std::string filter_error;
                 const std::string payload(buffer.data(), static_cast<std::size_t>(received));
                 if (!radar_filter.process_scan(payload, unix_now_ms(), targets, filter_error)) {
@@ -822,7 +822,7 @@ int main(int argc, char** argv) {
             options.friendly_match_max_distance_m);
     }
     if (!options.query_type.empty()) {
-        plane::model::Message reply;
+        plane::common::Message reply;
         const auto& query_agent_id = options.query_agent_id.empty() ? options.plane_id : options.query_agent_id;
         if (!plane::communication::queryAgent(session, query_agent_id, reply, error,
                                               options.query_timeout_ms)) {
@@ -836,7 +836,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_stop_signal);
     const std::string pod_id_prefix = options.sender_id + "-pod-" + std::to_string(unix_now_ms()) + "-" +
                                       std::to_string(::getpid()) + "-";
-    const auto send_pod = [&](const plane::model::PodCommand& command) {
+    const auto send_pod = [&](const plane::common::PodCommand& command) {
         std::string payload;
         std::string error;
         if (!plane::communication::to_payload(command, payload, error)) {
@@ -845,7 +845,7 @@ int main(int argc, char** argv) {
         const std::string id = pod_id_prefix + std::to_string(++sequence);
         send_wire(session, "sendToPlane/" + options.plane_id,
                   plane::communication::encode_envelope(
-                      {options.sender_id, id, plane::model::MessageType::PodCommand, std::move(payload)}));
+                      {options.sender_id, id, plane::common::MessageType::PodCommand, std::move(payload)}));
         return id;
     };
 
@@ -858,7 +858,7 @@ int main(int argc, char** argv) {
         if (g_stop_requested != 0) break;
         if (action.kind == ActionKind::PodCommand) {
             try {
-                if (action.pod.type == plane::model::PodCommandType::SetRate) {
+                if (action.pod.type == plane::common::PodCommandType::SetRate) {
                     SPDLOG_INFO("开始发送吊舱速度: pitchRate_deg_s={:.2f} yawRate_deg_s={:.2f}",
                                 plane::core::normalize_log_zero(action.pod.pitchRate_deg_s, 2),
                                 plane::core::normalize_log_zero(action.pod.yawRate_deg_s, 2));
@@ -873,7 +873,7 @@ int main(int argc, char** argv) {
                         std::this_thread::sleep_until(std::min(end, next));
                     } while (g_stop_requested == 0 && std::chrono::steady_clock::now() < end);
                     if (action.pod_release) {
-                        send_pod(plane::model::PodCommand{plane::model::PodCommandType::SetRate});
+                        send_pod(plane::common::PodCommand{plane::common::PodCommandType::SetRate});
                         SPDLOG_INFO("已发送吊舱松手双零速度");
                     } else {
                         SPDLOG_INFO("吊舱速度已停发，等待机载超时停车");
@@ -961,7 +961,7 @@ int main(int argc, char** argv) {
     if (!options.gcs_target_id.empty()) {
         const std::int64_t first_timestamp_ms = unix_now_ms();
         for (int i = 0; i < options.gcs_target_repeat; ++i) {
-            const plane::model::GcsTarget target{
+            const plane::common::GcsTarget target{
                 options.gcs_target_id, {30.0 + 0.0001 * i, 120.0, 50.0F, 60.0F}, first_timestamp_ms + i * 1000LL};
             const std::string message_id = options.gcs_target_id + "-" + std::to_string(++sequence);
             send_wire(session, "sendToPlane/" + options.plane_id,
@@ -999,7 +999,7 @@ int main(int argc, char** argv) {
             {"flightMode", "AUTO.MISSION"},
             {"fcLinkState", "connected"}};
         const std::string message_id = options.peer_plane_id + "-" + std::to_string(++sequence);
-        send_wire(session, std::string(plane::model::topic_sendToAll),
+        send_wire(session, std::string(plane::common::topic_sendToAll),
                   build_wire(options.peer_plane_id, message_id, "VehicleState", payload.dump()));
         SPDLOG_INFO("已发送友机状态: planeId={}", options.peer_plane_id);
     }

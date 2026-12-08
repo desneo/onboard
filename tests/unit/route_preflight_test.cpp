@@ -34,8 +34,8 @@ void run_ticks(BT::TreeNode& node, int count) {
 class FakeFlightControl final : public plane::flight_control::FlightControlApi {
    public:
     plane::flight_control::FlightStatus status;
-    plane::model::NedVelocity last_velocity;
-    plane::model::GeoPoint last_waypoint;
+    plane::common::NedVelocity last_velocity;
+    plane::common::GeoPoint last_waypoint;
     int velocity_calls = 0;
     int clear_calls = 0;
     int waypoint_calls = 0;
@@ -55,20 +55,20 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
         return true;
     }
     bool stop_motor(std::string&) override { return true; }
-    bool goto_waypoint(const plane::model::GeoPoint& point, std::string&) override {
+    bool goto_waypoint(const plane::common::GeoPoint& point, std::string&) override {
         last_waypoint = point;
         ++waypoint_calls;
         status.mission_current = 0;
         status.mission_total = 1;
         return true;
     }
-    bool execute_route(const std::vector<plane::model::GeoPoint>&, std::string&) override { return true; }
-    bool set_ned_velocity(const plane::model::NedVelocity& velocity, std::string&) override {
+    bool execute_route(const std::vector<plane::common::GeoPoint>&, std::string&) override { return true; }
+    bool set_ned_velocity(const plane::common::NedVelocity& velocity, std::string&) override {
         last_velocity = velocity;
         ++velocity_calls;
         return true;
     }
-    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
+    bool set_ned_velocity_acceleration(const plane::common::VelocityCommand&, double,
                                        std::string&) override { return false; }
     bool set_attitude(const plane::flight_control::AttitudeSetpoint&, std::string&) override { return false; }
     bool get_cached_flight_control_params(plane::flight_control::FlightControlParams&, std::string&) const override {
@@ -81,37 +81,37 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
 
 class FakeStateStore final : public plane::state::StateStoreApi {
    public:
-    plane::model::VehicleState state;
+    plane::common::VehicleState state;
 
-    plane::model::VehicleState own_state() const override { return state; }
-    std::vector<plane::model::VehicleState> peer_states() const override { return {}; }
-    bool peer_state(const std::string&, plane::model::VehicleState&) const override { return false; }
+    plane::common::VehicleState own_state() const override { return state; }
+    std::vector<plane::common::VehicleState> peer_states() const override { return {}; }
+    bool peer_state(const std::string&, plane::common::VehicleState&) const override { return false; }
     plane::state::GcsLinkState gcs_link() const override { return {}; }
-    void update_own_state(const plane::model::VehicleState& value) override { state = value; }
-    void update_peer_state(const plane::model::VehicleState&) override {}
+    void update_own_state(const plane::common::VehicleState& value) override { state = value; }
+    void update_peer_state(const plane::common::VehicleState&) override {}
     void set_gcs_link_connected(bool) override {}
 };
 
 class FakeSystemParam final : public plane::core::SystemParamApi {
    public:
-    plane::model::SystemParam value;
+    plane::common::SystemParam value;
 
-    plane::model::SystemParam current() const override { return value; }
+    plane::common::SystemParam current() const override { return value; }
 };
 
 void route_tree_depends_on_flight_state() {
     plane::flight_control::FlightStatus status;
-    require(plane::task::command_node_names(plane::model::CommandType::Route, status) ==
+    require(plane::task::command_node_names(plane::common::CommandType::Route, status) ==
                 std::vector<std::string>({"Arm", "Takeoff", "AdjustHeight", "Mission"}),
             "未解锁且未起飞的航线节点错误");
 
     status.armed = true;
-    require(plane::task::command_node_names(plane::model::CommandType::Route, status) ==
+    require(plane::task::command_node_names(plane::common::CommandType::Route, status) ==
                 std::vector<std::string>({"Takeoff", "AdjustHeight", "Mission"}),
             "已解锁但未起飞的航线节点错误");
 
     status.in_air = true;
-    require(plane::task::command_node_names(plane::model::CommandType::Route, status) ==
+    require(plane::task::command_node_names(plane::common::CommandType::Route, status) ==
                 std::vector<std::string>({"AdjustHeight", "Mission"}),
             "已起飞的航线节点错误");
 }
@@ -137,7 +137,7 @@ void height_adjust_uses_relative_height(std::ostringstream& output) {
     config.bt_update_rate_hz = 20;
     config.bt_height_adjust_tolerance_m = 1.0;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Route;
+    context.type = plane::common::CommandType::Route;
     context.waypoints.resize(1);
     context.waypoints.front().height = 20.0F;
     // 海拔目标刻意低于当前海拔；若误用 altitude，控制方向会与相对高度相反。
@@ -187,7 +187,7 @@ void height_adjust_supports_descent_and_halt() {
     plane::core::AppConfig config;
     config.bt_update_rate_hz = 20;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Route;
+    context.type = plane::common::CommandType::Route;
     context.waypoints.resize(1);
     context.waypoints.front().height = 20.0F;
     FakeFlightControl flight;
@@ -214,7 +214,7 @@ void height_adjust_timeout_stops_temporary_mission() {
     config.bt_update_rate_hz = 20;
     config.bt_node_timeout_ms = 1000;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Route;
+    context.type = plane::common::CommandType::Route;
     context.waypoints.resize(1);
     context.waypoints.front().height = 20.0F;
     FakeFlightControl flight;
@@ -242,7 +242,7 @@ void height_adjust_reports_in_air_loss(std::ostringstream& output) {
     plane::core::AppConfig config;
     config.bt_update_rate_hz = 20;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Route;
+    context.type = plane::common::CommandType::Route;
     context.waypoints.resize(1);
     context.waypoints.front().height = 20.0F;
     FakeFlightControl flight;
@@ -274,7 +274,7 @@ void height_adjust_detects_mission_anomalies() {
     config.bt_update_rate_hz = 20;
     config.bt_mission_start_timeout_ms = 3000;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Route;
+    context.type = plane::common::CommandType::Route;
     context.waypoints.resize(1);
     context.waypoints.front().height = 20.0F;
 
@@ -417,7 +417,7 @@ void takeoff_logs_current_altitudes(std::ostringstream& output) {
     plane::core::AppConfig config;
     config.bt_update_rate_hz = 20;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Takeoff;
+    context.type = plane::common::CommandType::Takeoff;
     context.takeoffHeight_m = 20.0F;
     FakeFlightControl flight;
     flight.status.connected = true;
@@ -425,7 +425,7 @@ void takeoff_logs_current_altitudes(std::ostringstream& output) {
     flight.status.in_air = true;
     FakeStateStore states;
     states.state.fcLinkState = "connected";
-    states.state.geoPos = plane::model::GeoPoint{0.0, 0.0, 12.34F, 56.74F};
+    states.state.geoPos = plane::common::GeoPoint{0.0, 0.0, 56.74F, 12.34F};
     FakeSystemParam params;
     plane::task::TakeoffNode node("Takeoff", BT::NodeConfig{}, &flight, &states, &config, &params, &context,
                                  /*log_position_progress=*/true);
@@ -439,7 +439,7 @@ void takeoff_logs_current_altitudes(std::ostringstream& output) {
     run_ticks(node, 99);
     require(output.str() == first_progress, "第 200 次 tick 前不应重复输出起飞进度");
 
-    states.state.geoPos = plane::model::GeoPoint{};
+    states.state.geoPos = plane::common::GeoPoint{};
     run_ticks(node, 1);
     require(output.str().find("geoPos.height=0.0 geoPos.altitude=0.0") != std::string::npos,
             "下一周期应输出更新后的遥测，并接受有效的零高度");
@@ -450,7 +450,7 @@ void takeoff_logs_current_altitudes(std::ostringstream& output) {
             "本机状态显示飞控断连时应提示位置遥测不可用");
 
     states.state.fcLinkState = "connected";
-    states.state.geoPos = plane::model::GeoPoint{0.0, 0.0, 20.24F, 64.64F};
+    states.state.geoPos = plane::common::GeoPoint{0.0, 0.0, 64.64F, 20.24F};
     flight.status.flight_mode = "Hold";
     flight.status.landed_in_air = true;
     require(node.executeTick() == BT::NodeStatus::SUCCESS, "通常的起飞完成条件应保持不变");

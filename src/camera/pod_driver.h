@@ -9,7 +9,7 @@
 #include <string_view>
 
 #include "camera/pod_transport.h"
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::camera {
 
@@ -23,10 +23,10 @@ struct PodGimbalTelemetry {
 };
 
 using PodFieldsDecoder = void (*)(const PodFrame& frame,
-                                  std::map<std::string, plane::model::PodStateField>& fields);
+                                  std::map<std::string, plane::common::PodStateField>& fields);
 
 struct PodTelemetry {
-    std::map<std::string, plane::model::PodStateField> fields;
+    std::map<std::string, plane::common::PodStateField> fields;
     PodFrame raw_frame;
     PodFieldsDecoder fields_decoder = nullptr;
     std::optional<bool> auto_lock_enabled;
@@ -48,13 +48,13 @@ class PodDriver {
         return tick(now);
     }
     /// 返回是否提交给驱动。设备实际执行情况由遥测确认。
-    virtual bool apply(const plane::model::PodCommand& command, std::chrono::steady_clock::time_point now,
+    virtual bool apply(const plane::common::PodCommand& command, std::chrono::steady_clock::time_point now,
                        std::string& error) = 0;
     /// 应用任务中制导生成的两轴绝对角度；与自动锁定并行，不退出已启用的自动锁定模式。
     virtual bool apply_task_angles(double yaw_deg, double pitch_deg, std::chrono::steady_clock::time_point now,
                                    std::string& error) {
-        plane::model::PodCommand command;
-        command.type = plane::model::PodCommandType::SetAngles;
+        plane::common::PodCommand command;
+        command.type = plane::common::PodCommandType::SetAngles;
         command.yaw_deg = yaw_deg;
         command.pitch_deg = pitch_deg;
         return apply(command, now, error);

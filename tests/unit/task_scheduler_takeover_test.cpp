@@ -73,7 +73,7 @@ class CapturedLogs {
 
 class TestEngine final : public task::TaskExecutionEngineApi {
    public:
-    bool start(std::uint64_t execution_id, const model::TaskInfo&, std::string& error) override {
+    bool start(std::uint64_t execution_id, const common::TaskInfo&, std::string& error) override {
         if (!task_start_error.empty()) {
             error = task_start_error;
             return false;
@@ -83,8 +83,8 @@ class TestEngine final : public task::TaskExecutionEngineApi {
         return true;
     }
 
-    bool start_command(std::uint64_t execution_id, const model::Command& command, std::string& error) override {
-        if (command.type == model::CommandType::SelfCheck && !self_check_start_error.empty()) {
+    bool start_command(std::uint64_t execution_id, const common::Command& command, std::string& error) override {
+        if (command.type == common::CommandType::SelfCheck && !self_check_start_error.empty()) {
             error = self_check_start_error;
             return false;
         }
@@ -120,7 +120,7 @@ class TestEngine final : public task::TaskExecutionEngineApi {
     bool control_can_advance() const override { return gate_open; }
 
     std::vector<std::uint64_t> starts;
-    std::vector<model::CommandType> commands;
+    std::vector<common::CommandType> commands;
     std::string task_start_error;
     std::string self_check_start_error;
     std::string command_start_error;
@@ -136,13 +136,13 @@ class TestEngine final : public task::TaskExecutionEngineApi {
 class TestCommunication final : public communication::CommunicationApi {
    public:
     bool sendToStation(const communication::OutgoingMessage& message) override {
-        if (const auto* alert = std::get_if<model::Alert>(&message)) {
+        if (const auto* alert = std::get_if<common::Alert>(&message)) {
             alerts.push_back(*alert);
         }
-        if (const auto* state = std::get_if<model::TaskState>(&message)) {
+        if (const auto* state = std::get_if<common::TaskState>(&message)) {
             states.push_back(*state);
         }
-        if (const auto* result = std::get_if<model::SelfCheckResult>(&message)) {
+        if (const auto* result = std::get_if<common::SelfCheckResult>(&message)) {
             self_check_results.push_back(*result);
         }
         return true;
@@ -150,19 +150,19 @@ class TestCommunication final : public communication::CommunicationApi {
 
     bool sendToPlane(const std::string&, const communication::OutgoingMessage&) override { return false; }
     bool sendToAll(const communication::OutgoingMessage&) override { return false; }
-    bool queryAgent(const std::string&, model::Message&, std::string&, int) override { return false; }
+    bool queryAgent(const std::string&, common::Message&, std::string&, int) override { return false; }
 
-    std::vector<model::Alert> alerts_of(const std::string& type) const {
-        std::vector<model::Alert> selected;
+    std::vector<common::Alert> alerts_of(const std::string& type) const {
+        std::vector<common::Alert> selected;
         for (const auto& alert : alerts) {
             if (alert.type == type) selected.push_back(alert);
         }
         return selected;
     }
 
-    std::vector<model::Alert> alerts;
-    std::vector<model::TaskState> states;
-    std::vector<model::SelfCheckResult> self_check_results;
+    std::vector<common::Alert> alerts;
+    std::vector<common::TaskState> states;
+    std::vector<common::SelfCheckResult> self_check_results;
 };
 
 
@@ -172,7 +172,7 @@ std::string expect_lifecycle(const TestCommunication& communication, bool task, 
     const std::string start_prefix = task ? "开始执行任务：taskId=" + id + " "
                                          : "开始执行指令：commandId=" + id + " ";
     const std::string end_prefix = task ? "任务结束：taskId=" + id + " " : "指令结束：commandId=" + id + " ";
-    std::vector<model::Alert> lifecycle;
+    std::vector<common::Alert> lifecycle;
     for (const auto& alert : communication.alerts) {
         if ((alert.type == kind + "_started" && alert.detail.rfind(start_prefix, 0) == 0) ||
             (alert.type == kind + "_finished" && alert.detail.rfind(end_prefix, 0) == 0)) {
@@ -197,18 +197,18 @@ void task_scheduler_reports_takeover_once() {
     require(scheduler.start(), "任务调度器启动失败");
 
     auto send_task = [&](const std::string& id) {
-        model::TaskInfo task;
+        common::TaskInfo task;
         task.taskId = id;
-        task.taskCode = model::TaskCode::AntiUav;
-        task.taskAction = model::TaskAction::Start;
-        bus.publish(communication::events::kTaskInfoReceived, communication::ReceivedControl<model::TaskInfo>{
+        task.taskCode = common::TaskCode::AntiUav;
+        task.taskAction = common::TaskAction::Start;
+        bus.publish(communication::events::kTaskInfoReceived, communication::ReceivedControl<common::TaskInfo>{
                                                                task, Clock::now()});
     };
     auto send_command = [&](const std::string& id, Clock::time_point received_at) {
-        model::Command command;
+        common::Command command;
         command.commandId = id;
-        command.type = model::CommandType::Route;
-        bus.publish(communication::events::kCommandReceived, communication::ReceivedControl<model::Command>{
+        command.type = common::CommandType::Route;
+        bus.publish(communication::events::kCommandReceived, communication::ReceivedControl<common::Command>{
                                                               command, received_at});
     };
     auto takeover = [&](std::uint64_t execution_id, const std::string& mode, const std::string& previous) {
@@ -240,10 +240,10 @@ void task_scheduler_reports_takeover_once() {
     require(logs.takeover_count() == 1 &&
                 logs.text().find(first_takeovers.front().detail) != std::string::npos,
             "接管操作日志应与告警内容一致，快速切档不得重复记录");
-    require(communication.states.size() == 1 && communication.states.front().status == model::TaskStatus::Aborted &&
+    require(communication.states.size() == 1 && communication.states.front().status == common::TaskStatus::Aborted &&
                 communication.states.front().taskId == "task-1" &&
                 communication.states.front().currentNode == "Midcourse" &&
-                scheduler.current_task_state().status == model::TaskStatus::None,
+                scheduler.current_task_state().status == common::TaskStatus::None,
             "任务没有恰好上报一次 Aborted 并恢复到无任务状态");
 
     expect_lifecycle(communication, true, "task-1", "Aborted", "currentNode=Midcourse");
@@ -252,7 +252,7 @@ void task_scheduler_reports_takeover_once() {
     send_command("new-command", Clock::now());
     require(engine.starts.size() == 2, "清理后未启动新指令");
     const auto current_execution = engine.starts.back();
-    bus.publish(task::events::kEngineResult, task::TaskEngineResult{old_execution, model::TaskStatus::Failed, "迟到"});
+    bus.publish(task::events::kEngineResult, task::TaskEngineResult{old_execution, common::TaskStatus::Failed, "迟到"});
     takeover(old_execution, "Hold", "Offboard");
 
     // 新指令替换与飞控接管同时发生时，飞控先取得旧执行的中止权。
@@ -279,8 +279,8 @@ void task_scheduler_reports_takeover_once() {
 }
 
 void task_scheduler_arbitrates_self_check() {
-    using model::CommandType;
-    using model::TaskStatus;
+    using common::CommandType;
+    using common::TaskStatus;
     core::AppConfig config;
     core::EventBus bus;
     TestEngine engine;
@@ -290,19 +290,19 @@ void task_scheduler_arbitrates_self_check() {
     require(scheduler.start(), "任务调度器启动失败");
 
     auto send_task = [&](const std::string& id) {
-        model::TaskInfo request;
+        common::TaskInfo request;
         request.taskId = id;
-        request.taskCode = model::TaskCode::AntiUav;
-        request.taskAction = model::TaskAction::Start;
+        request.taskCode = common::TaskCode::AntiUav;
+        request.taskAction = common::TaskAction::Start;
         bus.publish(communication::events::kTaskInfoReceived,
-                    communication::ReceivedControl<model::TaskInfo>{request, Clock::now()});
+                    communication::ReceivedControl<common::TaskInfo>{request, Clock::now()});
     };
     auto send_command = [&](const std::string& id, CommandType type) {
-        model::Command request;
+        common::Command request;
         request.commandId = id;
         request.type = type;
         bus.publish(communication::events::kCommandReceived,
-                    communication::ReceivedControl<model::Command>{request, Clock::now()});
+                    communication::ReceivedControl<common::Command>{request, Clock::now()});
     };
     auto finish = [&](std::uint64_t id, TaskStatus status, const std::string& detail = {}) {
         bus.publish(task::events::kEngineResult, task::TaskEngineResult{id, status, detail});
@@ -416,45 +416,45 @@ void task_scheduler_reports_task_failure_once() {
     require(scheduler.start(), "任务调度器启动失败");
 
     auto send_task = [&](const std::string& task_id) {
-        const model::TaskInfo request{task_id, model::TaskCode::AntiUav, "target", model::TaskAction::Start};
+        const common::TaskInfo request{task_id, common::TaskCode::AntiUav, "target", common::TaskAction::Start};
         bus.publish(communication::events::kTaskInfoReceived,
-                    communication::ReceivedControl<model::TaskInfo>{request, Clock::now()});
+                    communication::ReceivedControl<common::TaskInfo>{request, Clock::now()});
     };
 
     send_task("task-failed");
     require(engine.starts.size() == 1, "未启动待验证的任务");
     const auto failed_execution = engine.starts.back();
     bus.publish(task::events::kExecutionProgress, task::TaskProgress{failed_execution, "AntiUav", "Midcourse"});
-    const task::TaskEngineResult failure{failed_execution, model::TaskStatus::Failed, "中制导配置校验失败"};
+    const task::TaskEngineResult failure{failed_execution, common::TaskStatus::Failed, "中制导配置校验失败"};
     bus.publish(task::events::kEngineResult, failure);
     bus.publish(task::events::kEngineResult, failure);
     require(communication.states.size() == 1 && communication.states.back().taskId == "task-failed" &&
-                communication.states.back().status == model::TaskStatus::Failed &&
+                communication.states.back().status == common::TaskStatus::Failed &&
                 communication.states.back().currentBehaviorTree == "AntiUav" &&
                 communication.states.back().currentNode == "Midcourse" &&
-                scheduler.current_task_state().status == model::TaskStatus::None,
+                scheduler.current_task_state().status == common::TaskStatus::None,
             "中制导失败后应上报一次完整的任务失败状态并恢复空闲");
 
     send_task("task-next");
     bus.publish(task::events::kEngineResult, failure);
     require(communication.states.size() == 1 && scheduler.current_task_state().taskId == "task-next" &&
-                scheduler.current_task_state().status == model::TaskStatus::InProgress,
+                scheduler.current_task_state().status == common::TaskStatus::InProgress,
             "迟到的任务失败结果影响了新任务");
 
     engine.task_start_error = "AntiUav 行为树创建失败";
     send_task("task-not-started");
     require(communication.states.size() == 3 && communication.states[1].taskId == "task-next" &&
-                communication.states[1].status == model::TaskStatus::Aborted &&
+                communication.states[1].status == common::TaskStatus::Aborted &&
                 communication.states.back().taskId == "task-not-started" &&
-                communication.states.back().status == model::TaskStatus::Failed &&
-                scheduler.current_task_state().status == model::TaskStatus::None,
+                communication.states.back().status == common::TaskStatus::Failed &&
+                scheduler.current_task_state().status == common::TaskStatus::None,
             "任务启动失败时未上报任务失败状态并恢复空闲");
 }
 
 
 void task_scheduler_reports_complete_lifecycles() {
-    using model::CommandType;
-    using model::TaskStatus;
+    using common::CommandType;
+    using common::TaskStatus;
     core::AppConfig config;
     core::EventBus bus;
     TestEngine engine;
@@ -462,17 +462,17 @@ void task_scheduler_reports_complete_lifecycles() {
     task::TaskScheduler scheduler(bus, config, &engine);
     scheduler.set_communication(communication);
     require(scheduler.start(), "任务调度器启动失败");
-    auto send_task = [&](const std::string& id, model::TaskAction action = model::TaskAction::Start) {
-        const model::TaskInfo request{id, model::TaskCode::AntiUav, "target-1", action};
+    auto send_task = [&](const std::string& id, common::TaskAction action = common::TaskAction::Start) {
+        const common::TaskInfo request{id, common::TaskCode::AntiUav, "target-1", action};
         bus.publish(communication::events::kTaskInfoReceived,
-                    communication::ReceivedControl<model::TaskInfo>{request, Clock::now()});
+                    communication::ReceivedControl<common::TaskInfo>{request, Clock::now()});
     };
     auto send_command = [&](const std::string& id, CommandType type) {
-        model::Command command;
+        common::Command command;
         command.commandId = id;
         command.type = type;
         bus.publish(communication::events::kCommandReceived,
-                    communication::ReceivedControl<model::Command>{command, Clock::now()});
+                    communication::ReceivedControl<common::Command>{command, Clock::now()});
     };
     auto finish = [&](std::uint64_t execution, TaskStatus status, const std::string& detail = {}) {
         bus.publish(task::events::kEngineResult, task::TaskEngineResult{execution, status, detail});
@@ -501,7 +501,7 @@ void task_scheduler_reports_complete_lifecycles() {
 
     send_task("task-stopped");
     const auto stopped_execution = engine.starts.back();
-    send_task("task-stopped", model::TaskAction::Stop);
+    send_task("task-stopped", common::TaskAction::Stop);
     finish(stopped_execution, TaskStatus::Completed);
     expect_lifecycle(communication, true, "task-stopped", "Aborted", "收到任务停止请求");
     send_task("task-replaced");
@@ -527,8 +527,8 @@ void task_scheduler_reports_complete_lifecycles() {
 }
 
 void task_scheduler_handles_synchronous_results_and_abort_races() {
-    using model::CommandType;
-    using model::TaskStatus;
+    using common::CommandType;
+    using common::TaskStatus;
     core::AppConfig config;
     core::EventBus bus;
     TestEngine engine;
@@ -539,10 +539,10 @@ void task_scheduler_handles_synchronous_results_and_abort_races() {
     auto finish = [&](std::uint64_t id, TaskStatus status) {
         bus.publish(task::events::kEngineResult, task::TaskEngineResult{id, status, "同步执行结果"});
     };
-    auto send_task = [&](const std::string& id, model::TaskAction action = model::TaskAction::Start) {
-        const model::TaskInfo request{id, model::TaskCode::AntiUav, "target-1", action};
+    auto send_task = [&](const std::string& id, common::TaskAction action = common::TaskAction::Start) {
+        const common::TaskInfo request{id, common::TaskCode::AntiUav, "target-1", action};
         bus.publish(communication::events::kTaskInfoReceived,
-                    communication::ReceivedControl<model::TaskInfo>{request, Clock::now()});
+                    communication::ReceivedControl<common::TaskInfo>{request, Clock::now()});
     };
     engine.task_start_hook = [&](std::uint64_t id) { finish(id, TaskStatus::Completed); };
     send_task("task-immediate");
@@ -550,11 +550,11 @@ void task_scheduler_handles_synchronous_results_and_abort_races() {
     expect_lifecycle(communication, true, "task-immediate", "Completed", "同步执行结果");
     require(scheduler.current_task_state().status == TaskStatus::None, "同步任务终态后残留 Pending/InProgress");
     engine.command_start_hook = [&](std::uint64_t id) { finish(id, TaskStatus::Failed); };
-    model::Command command;
+    common::Command command;
     command.commandId = "command-immediate";
     command.type = CommandType::Arm;
     bus.publish(communication::events::kCommandReceived,
-                communication::ReceivedControl<model::Command>{command, Clock::now()});
+                communication::ReceivedControl<common::Command>{command, Clock::now()});
     engine.command_start_hook = {};
     expect_lifecycle(communication, false, "command-immediate", "Failed", "同步执行结果");
 
@@ -565,7 +565,7 @@ void task_scheduler_handles_synchronous_results_and_abort_races() {
     expect_lifecycle(communication, true, "task-finish-before-replace", "Completed", "同步执行结果");
     previous = engine.starts.back();
     engine.abort_hook = [&]() { finish(previous, TaskStatus::Failed); };
-    send_task("task-finish-before-stop", model::TaskAction::Stop);
+    send_task("task-finish-before-stop", common::TaskAction::Stop);
     expect_lifecycle(communication, true, "task-finish-before-stop", "Failed", "同步执行结果");
     require(scheduler.current_task_state().status == TaskStatus::None, "停止与自然结果竞争后没有恢复空闲");
 }
@@ -581,25 +581,25 @@ void task_scheduler_flushes_terminal_summaries() {
     require(scheduler.start(), "任务调度器启动失败");
 
     struct Outcome {
-        model::TaskStatus value;
+        common::TaskStatus value;
         const char* text;
     };
-    const Outcome outcomes[] = {{model::TaskStatus::Completed, "Completed"},
-                                {model::TaskStatus::Failed, "Failed"},
-                                {model::TaskStatus::Aborted, "Aborted"}};
+    const Outcome outcomes[] = {{common::TaskStatus::Completed, "Completed"},
+                                {common::TaskStatus::Failed, "Failed"},
+                                {common::TaskStatus::Aborted, "Aborted"}};
     for (const std::string kind : {"task", "command", "self-check"}) {
         for (const auto& outcome : outcomes) {
             const auto id = kind + "-flush-" + outcome.text;
             if (kind == "task") {
-                const model::TaskInfo request{id, model::TaskCode::AntiUav, "target", model::TaskAction::Start};
+                const common::TaskInfo request{id, common::TaskCode::AntiUav, "target", common::TaskAction::Start};
                 bus.publish(communication::events::kTaskInfoReceived,
-                            communication::ReceivedControl<model::TaskInfo>{request, Clock::now()});
+                            communication::ReceivedControl<common::TaskInfo>{request, Clock::now()});
             } else {
-                model::Command request;
+                common::Command request;
                 request.commandId = id;
-                request.type = kind == "self-check" ? model::CommandType::SelfCheck : model::CommandType::Route;
+                request.type = kind == "self-check" ? common::CommandType::SelfCheck : common::CommandType::Route;
                 bus.publish(communication::events::kCommandReceived,
-                            communication::ReceivedControl<model::Command>{request, Clock::now()});
+                            communication::ReceivedControl<common::Command>{request, Clock::now()});
             }
             const auto flushes_before = logs.flush_count();
             const task::TaskEngineResult result{engine.starts.back(), outcome.value, "结束摘要即时刷新测试",

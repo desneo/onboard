@@ -177,13 +177,13 @@ class BlockedFlightControl final : public plane::flight_control::FlightControlAp
     bool return_to_launch(std::string&) override { return true; }
     bool hold(std::string&) override { return true; }
     bool stop_motor(std::string&) override { return true; }
-    bool goto_waypoint(const plane::model::GeoPoint&, std::string&) override { return true; }
-    bool execute_route(const std::vector<plane::model::GeoPoint>&, std::string&) override { return true; }
-    bool set_ned_velocity(const plane::model::NedVelocity&, std::string&) override {
+    bool goto_waypoint(const plane::common::GeoPoint&, std::string&) override { return true; }
+    bool execute_route(const std::vector<plane::common::GeoPoint>&, std::string&) override { return true; }
+    bool set_ned_velocity(const plane::common::NedVelocity&, std::string&) override {
         ++setpoint_calls;
         return true;
     }
-    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
+    bool set_ned_velocity_acceleration(const plane::common::VelocityCommand&, double,
                                        std::string&) override {
         ++setpoint_calls;
         return true;
@@ -250,21 +250,21 @@ class FakeStateStore final : public plane::state::StateStoreApi {
         value.yaw_deg = 0.0F;
     }
 
-    plane::model::VehicleState own_state() const override { return value; }
-    std::vector<plane::model::VehicleState> peer_states() const override { return {}; }
-    bool peer_state(const std::string&, plane::model::VehicleState&) const override { return false; }
+    plane::common::VehicleState own_state() const override { return value; }
+    std::vector<plane::common::VehicleState> peer_states() const override { return {}; }
+    bool peer_state(const std::string&, plane::common::VehicleState&) const override { return false; }
     plane::state::GcsLinkState gcs_link() const override { return {}; }
-    void update_own_state(const plane::model::VehicleState& state) override { value = state; }
-    void update_peer_state(const plane::model::VehicleState&) override {}
+    void update_own_state(const plane::common::VehicleState& state) override { value = state; }
+    void update_peer_state(const plane::common::VehicleState&) override {}
     void set_gcs_link_connected(bool) override {}
 
-    plane::model::VehicleState value;
+    plane::common::VehicleState value;
 };
 
 class FakeSystemParam final : public plane::core::SystemParamApi {
    public:
-    plane::model::SystemParam current() const override {
-        plane::model::SystemParam result;
+    plane::common::SystemParam current() const override {
+        plane::common::SystemParam result;
         result.safeHeight_m = 20.0;
         return result;
     }
@@ -274,8 +274,8 @@ class FakeCamera final : public plane::camera::CameraControlApi {
    public:
     explicit FakeCamera(const BlockedFlightControl* flight) : flight_(flight) {}
 
-    void submit_command(const plane::model::PodCommand&, std::chrono::steady_clock::time_point) override {}
-    std::optional<plane::model::PodState> pod_state() const override { return std::nullopt; }
+    void submit_command(const plane::common::PodCommand&, std::chrono::steady_clock::time_point) override {}
+    std::optional<plane::common::PodState> pod_state() const override { return std::nullopt; }
     void set_task_auto_lock_enabled(bool enabled) override {
         if (enabled) {
             ++enable_calls;
@@ -374,9 +374,9 @@ struct Fixture {
     }
 
     void start_task(std::uint64_t execution_id, const std::string& track_id) {
-        plane::model::TaskInfo task;
+        plane::common::TaskInfo task;
         task.taskId = "test-task-" + std::to_string(execution_id);
-        task.taskCode = plane::model::TaskCode::AntiUav;
+        task.taskCode = plane::common::TaskCode::AntiUav;
         task.targetTrackId = track_id;
         std::string error;
         require(engine.start(execution_id, task, error), "任务创建失败: " + error);
@@ -385,10 +385,10 @@ struct Fixture {
 
     bool wait_for_result() const {
         const auto deadline = Clock::now() + 2s;
-        while (last_result.load() == plane::model::TaskStatus::None && Clock::now() < deadline) {
+        while (last_result.load() == plane::common::TaskStatus::None && Clock::now() < deadline) {
             std::this_thread::sleep_for(5ms);
         }
-        return last_result.load() != plane::model::TaskStatus::None;
+        return last_result.load() != plane::common::TaskStatus::None;
     }
 
     bool wait_for_results(std::size_t count) {
@@ -410,7 +410,7 @@ struct Fixture {
     plane::target::TargetStore targets;
     FakeCamera camera;
     plane::task::TaskExecutionEngine engine;
-    std::atomic<plane::model::TaskStatus> last_result{plane::model::TaskStatus::None};
+    std::atomic<plane::common::TaskStatus> last_result{plane::common::TaskStatus::None};
     std::mutex results_mutex;
     std::condition_variable results_changed;
     std::vector<plane::task::TaskEngineResult> results;
@@ -464,7 +464,7 @@ void arm_wait_and_failure(CapturedLogs& logs) {
     require(Clock::now() - started_at >= 3900ms, "解锁等待未覆盖两个完整提示周期");
     fixture.flight.release();
     require(fixture.wait_for_result(), "模拟解锁失败未结束任务");
-    require(fixture.last_result.load() == plane::model::TaskStatus::Failed, "解锁失败未上报任务失败");
+    require(fixture.last_result.load() == plane::common::TaskStatus::Failed, "解锁失败未上报任务失败");
     require(fixture.flight.stop_terminal_calls.load() > 0 && fixture.camera.disable_calls.load() > 0 &&
                 fixture.camera.disable_before_first_stop.load() == 0,
             "AntiUav 清理应先首次下发末制导 Stop，再关闭任务自动锁定");
@@ -503,9 +503,9 @@ void takeoff_wait_abort_and_replacement(CapturedLogs& logs) {
 
     fixture.flight.prepare();
     const int auto_lock_disable_before_command = fixture.camera.disable_calls.load();
-    plane::model::Command command;
+    plane::common::Command command;
     command.commandId = "independent-takeoff";
-    command.type = plane::model::CommandType::Takeoff;
+    command.type = plane::common::CommandType::Takeoff;
     command.takeoffHeight_m = 20.0F;
     std::string error;
     require(fixture.engine.start_command(4, command, error), "独立指令创建失败: " + error);
@@ -524,7 +524,7 @@ void takeoff_history_is_ready_on_midcourse_entry() {
     const std::string track_id = "takeoff-history-target";
     fixture.start_task(5, track_id);
     for (int index = 0; index < 20; ++index) {
-        plane::model::GcsTarget target;
+        plane::common::GcsTarget target;
         target.trackId = track_id;
         target.timestamp_ms = 2000 + index;
         target.geoPos.latitude = 30.01 + static_cast<double>(index) * 0.00001;
@@ -550,7 +550,7 @@ void first_target_gates_midcourse(CapturedLogs& logs) {
     Fixture fixture(true, true);
     const std::string track_id = "gated-target";
     auto publish_target = [&](const std::string& id, std::int64_t timestamp_ms) {
-        plane::model::GcsTarget target;
+        plane::common::GcsTarget target;
         target.trackId = id;
         target.timestamp_ms = timestamp_ms;
         target.geoPos.latitude = 30.0;
@@ -560,9 +560,9 @@ void first_target_gates_midcourse(CapturedLogs& logs) {
     };
 
     publish_target(track_id, 999);
-    plane::model::TaskInfo task;
+    plane::common::TaskInfo task;
     task.taskId = "first-target-gate";
-    task.taskCode = plane::model::TaskCode::AntiUav;
+    task.taskCode = plane::common::TaskCode::AntiUav;
     task.targetTrackId = track_id;
     std::string error;
     const auto wait_progress_count = logs.count_containing("currentNode=WaitTarget");
@@ -593,7 +593,7 @@ void stale_first_target_waits_for_fresh_update(CapturedLogs& logs) {
     const std::string track_id = "stale-first-target";
     fixture.start_task(9, track_id);
 
-    plane::model::GcsTarget target;
+    plane::common::GcsTarget target;
     target.trackId = track_id;
     target.timestamp_ms = 1000;
     target.geoPos.latitude = 30.0;
@@ -622,7 +622,7 @@ void stale_first_target_waits_for_fresh_update(CapturedLogs& logs) {
 
 void automatic_target_requires_unique_candidate(CapturedLogs& logs) {
     auto publish_target = [](Fixture& fixture, const std::string& id, std::int64_t timestamp_ms) {
-        plane::model::GcsTarget target;
+        plane::common::GcsTarget target;
         target.trackId = id;
         target.timestamp_ms = timestamp_ms;
         target.geoPos.latitude = 30.0;
@@ -633,9 +633,9 @@ void automatic_target_requires_unique_candidate(CapturedLogs& logs) {
     {
         Fixture fixture(true, true);
         publish_target(fixture, "old-target", 999);
-        plane::model::TaskInfo task;
+        plane::common::TaskInfo task;
         task.taskId = "automatic-unique-target";
-        task.taskCode = plane::model::TaskCode::AntiUav;
+        task.taskCode = plane::common::TaskCode::AntiUav;
         std::string error;
         const auto session_count = logs.count_containing("中制导会话启动:");
         require(fixture.engine.start(7, task, error), "自动目标任务创建失败: " + error);
@@ -670,9 +670,9 @@ void wait_target_missing_failure_and_restart(CapturedLogs& logs) {
     Fixture fixture(true, true);
     fixture.config.midcourse_target_timeout_ms = 100;
     const std::string track_id = "missing-midcourse-target";
-    plane::model::TaskInfo task;
+    plane::common::TaskInfo task;
     task.taskId = "midcourse-timeout-task";
-    task.taskCode = plane::model::TaskCode::AntiUav;
+    task.taskCode = plane::common::TaskCode::AntiUav;
     task.targetTrackId = track_id;
 
     std::string error;
@@ -684,7 +684,7 @@ void wait_target_missing_failure_and_restart(CapturedLogs& logs) {
     require(Clock::now() - started_at >= 100ms, "WaitTarget 首帧超时早于配置阈值");
     const auto results = fixture.result_snapshot();
     require(results.size() == 1 && results[0].execution_id == 10 &&
-                results[0].status == plane::model::TaskStatus::Failed &&
+                results[0].status == plane::common::TaskStatus::Failed &&
                 results[0].currentBehaviorTree == "AntiUav" && results[0].currentNode == "WaitTarget",
             "首帧超时未上报一次关联当前执行和 WaitTarget 的任务失败");
     require(results[0].detail.find("等待中制导首帧雷达信息超时") != std::string::npos &&
@@ -702,7 +702,7 @@ void wait_target_missing_failure_and_restart(CapturedLogs& logs) {
     require(!logs.wait_for_prompts(track_id, prompt_count + 1, 2200ms),
             "目标超时失败后未取消目标需求，仍输出缺失提示");
     for (int index = 0; index < 20; ++index) {
-        plane::model::GcsTarget target;
+        plane::common::GcsTarget target;
         target.trackId = track_id;
         target.timestamp_ms = 1000 + index;
         target.geoPos.latitude = 30.0;
@@ -726,7 +726,7 @@ void wait_target_missing_failure_and_restart(CapturedLogs& logs) {
     const auto restarted_results = fixture.result_snapshot();
     require(Clock::now() - restarted_at >= 100ms && restarted_results.size() == 2 &&
                 restarted_results[1].execution_id == 11 &&
-                restarted_results[1].status == plane::model::TaskStatus::Failed &&
+                restarted_results[1].status == plane::common::TaskStatus::Failed &&
                 restarted_results[1].currentBehaviorTree == "AntiUav" &&
                 restarted_results[1].currentNode == "WaitTarget" &&
                 restarted_results[1].detail.find("trackId=new-midcourse-target") != std::string::npos,

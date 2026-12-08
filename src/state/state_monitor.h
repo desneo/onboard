@@ -24,7 +24,7 @@ class StateMonitor final : public plane::core::IModule {
     void release() override;
 
    private:
-    void on_own_state(const plane::model::VehicleState& state);
+    void on_own_state(const plane::common::VehicleState& state);
 
     plane::core::EventBus& event_bus_;
     const plane::core::AppConfig& config_;

@@ -11,7 +11,7 @@
 namespace {
 
 using plane::flight_control::FlightControlDiagnostics;
-using plane::model::Alert;
+using plane::common::Alert;
 using Clock = FlightControlDiagnostics::Clock;
 using namespace std::chrono_literals;
 

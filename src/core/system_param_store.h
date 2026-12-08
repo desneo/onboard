@@ -22,14 +22,14 @@ class SystemParamStore final : public IModule, public SystemParamApi {
     void stop() override;
     void release() override;
 
-    plane::model::SystemParam current() const override;
+    plane::common::SystemParam current() const override;
 
    private:
-    void on_system_param(const plane::model::SystemParam& param);
+    void on_system_param(const plane::common::SystemParam& param);
 
     EventBus& event_bus_;
     mutable std::mutex mutex_;
-    plane::model::SystemParam param_;
+    plane::common::SystemParam param_;
 };
 
 }  // namespace plane::core

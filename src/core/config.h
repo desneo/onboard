@@ -7,7 +7,7 @@
 
 #include "algorithm/midcourse_alg.h"
 #include "core/log.h"
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::core {
 
@@ -26,7 +26,7 @@ inline constexpr std::string_view midcourse_handover_signal_name(MidcourseHandov
 
 /// 运行配置；第一版系统参数与 SystemParam 对齐（ARCHITECTURE §7）。
 struct AppConfig {
-    plane::model::SystemParam system_param;
+    plane::common::SystemParam system_param;
     std::string log_dir = "logs";
     int log_flush_interval_ms = kDefaultLogFlushIntervalMs;
     spdlog::level::level_enum log_level = spdlog::level::info;

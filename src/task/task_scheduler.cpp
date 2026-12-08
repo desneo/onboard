@@ -24,8 +24,8 @@ bool TaskScheduler::init() {
 
 bool TaskScheduler::start() {
     using plane::communication::ReceivedControl;
-    using ReceivedTask = ReceivedControl<plane::model::TaskInfo>;
-    using ReceivedCommand = ReceivedControl<plane::model::Command>;
+    using ReceivedTask = ReceivedControl<plane::common::TaskInfo>;
+    using ReceivedCommand = ReceivedControl<plane::common::Command>;
     {
         std::lock_guard<std::mutex> lock(dispatch_mutex_);
         running_ = true;
@@ -60,7 +60,7 @@ void TaskScheduler::set_communication(plane::communication::CommunicationApi& co
     communication_ = &communication;
 }
 
-plane::model::TaskState TaskScheduler::current_task_state() const {
+plane::common::TaskState TaskScheduler::current_task_state() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return task_state_;
 }
@@ -78,7 +78,7 @@ bool TaskScheduler::prepare_control(ControlTime received_at, const std::string& 
     if (engine_ != nullptr && (!engine_->control_can_advance() || !engine_->abort())) {
         return false;
     }
-    finish_control({previous_execution, plane::model::TaskStatus::Aborted, interruption, {}, {}});
+    finish_control({previous_execution, plane::common::TaskStatus::Aborted, interruption, {}, {}});
     return true;
 }
 
@@ -89,7 +89,7 @@ void TaskScheduler::clear_control_locked() {
     control_type_.clear();
     current_tree_.clear();
     current_node_.clear();
-    task_state_ = plane::model::TaskState{};
+    task_state_ = plane::common::TaskState{};
 }
 
 bool TaskScheduler::claim_control_locked(std::uint64_t execution_id, ControlSnapshot& snapshot) {
@@ -115,9 +115,9 @@ bool TaskScheduler::finish_control(const TaskEngineResult& result) {
     return true;
 }
 
-void TaskScheduler::report_finished(ControlSnapshot snapshot, plane::model::TaskStatus status,
+void TaskScheduler::report_finished(ControlSnapshot snapshot, plane::common::TaskStatus status,
                                     const std::string& result_detail) {
-    using plane::model::TaskStatus;
+    using plane::common::TaskStatus;
     const bool task = snapshot.kind == ControlKind::Task;
     const bool self_check = snapshot.kind == ControlKind::SelfCheck;
     std::string reason = result_detail;
@@ -154,8 +154,8 @@ void TaskScheduler::report_finished(ControlSnapshot snapshot, plane::model::Task
     }
 }
 
-void TaskScheduler::report_rejected_command(const plane::model::Command& command, const std::string& reason) {
-    if (command.type == plane::model::CommandType::SelfCheck) {
+void TaskScheduler::report_rejected_command(const plane::common::Command& command, const std::string& reason) {
+    if (command.type == plane::common::CommandType::SelfCheck) {
         report_self_check_result({command.commandId, false, reason});
     }
     const std::string detail = "指令未开始：commandId=" + command.commandId + " type=" +
@@ -163,7 +163,7 @@ void TaskScheduler::report_rejected_command(const plane::model::Command& command
     send_alert(detail, "command_finished");
 }
 
-void TaskScheduler::on_task_info(const plane::model::TaskInfo& task, ControlTime received_at) {
+void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTime received_at) {
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -172,7 +172,7 @@ void TaskScheduler::on_task_info(const plane::model::TaskInfo& task, ControlTime
             return;
         }
     }
-    if (task.taskAction == plane::model::TaskAction::Stop) {
+    if (task.taskAction == plane::common::TaskAction::Stop) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (control_ != ControlKind::Task || task_state_.taskId != task.taskId) {
@@ -198,7 +198,7 @@ void TaskScheduler::on_task_info(const plane::model::TaskInfo& task, ControlTime
         execution_id_ = execution_id;
         control_type_ = type;
         task_state_.taskId = task.taskId;
-        task_state_.status = plane::model::TaskStatus::Pending;
+        task_state_.status = plane::common::TaskStatus::Pending;
     }
     // 引擎可在 start 返回前同步发布结果，开始事件必须先入队。
     send_alert("开始执行任务：taskId=" + task.taskId + " taskCode=" + type +
@@ -207,19 +207,19 @@ void TaskScheduler::on_task_info(const plane::model::TaskInfo& task, ControlTime
     if (engine_ != nullptr && engine_->start(execution_id, task, error)) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (execution_id_ == execution_id) {
-            task_state_.status = plane::model::TaskStatus::InProgress;
+            task_state_.status = plane::common::TaskStatus::InProgress;
         }
         SPDLOG_INFO("任务接收并启动: taskId={}", task.taskId);
         return;
     }
     if (engine_ == nullptr) error = "执行引擎未接入";
     const std::string detail = "任务启动失败: " + error;
-    on_engine_result({execution_id, plane::model::TaskStatus::Failed, detail, {}, {}});
+    on_engine_result({execution_id, plane::common::TaskStatus::Failed, detail, {}, {}});
     report_error(detail);
 }
 
-void TaskScheduler::on_command(const plane::model::Command& command, ControlTime received_at) {
-    using plane::model::CommandType;
+void TaskScheduler::on_command(const plane::common::Command& command, ControlTime received_at) {
+    using plane::common::CommandType;
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
     if (!running_) return;
     const bool self_check = command.type == CommandType::SelfCheck;
@@ -268,7 +268,7 @@ void TaskScheduler::on_command(const plane::model::Command& command, ControlTime
     }
     if (engine_ == nullptr) error = "执行引擎未接入";
     const std::string detail = self_check ? "自检派发失败：" + error : "指令派发失败：" + error;
-    on_engine_result({execution_id, plane::model::TaskStatus::Failed, detail, {}, {}});
+    on_engine_result({execution_id, plane::common::TaskStatus::Failed, detail, {}, {}});
 }
 
 void TaskScheduler::on_manual_takeover(const plane::flight_control::ManualTakeoverEvent& event) {
@@ -294,7 +294,7 @@ void TaskScheduler::on_manual_takeover(const plane::flight_control::ManualTakeov
     const std::string reason = snapshot.kind == ControlKind::SelfCheck
         ? "飞控切入接管模式 " + event.flight_mode + "，自检中止，未确认恢复上锁"
         : "人工接管（previous=" + event.previous_flight_mode + " value=" + event.flight_mode + "），停止自动控制";
-    report_finished(std::move(snapshot), plane::model::TaskStatus::Aborted, reason);
+    report_finished(std::move(snapshot), plane::common::TaskStatus::Aborted, reason);
 }
 
 void TaskScheduler::on_engine_result(const TaskEngineResult& result) { finish_control(result); }
@@ -310,13 +310,13 @@ void TaskScheduler::on_execution_progress(const TaskProgress& progress) {
     }
 }
 
-void TaskScheduler::report_task_state(const plane::model::TaskState& state) {
+void TaskScheduler::report_task_state(const plane::common::TaskState& state) {
     if (communication_ == nullptr || !communication_->sendToStation(state)) {
         SPDLOG_ERROR("任务状态发送失败: taskId={} status={}", state.taskId, magic_enum::enum_name(state.status));
     }
 }
 
-void TaskScheduler::report_self_check_result(const plane::model::SelfCheckResult& result) {
+void TaskScheduler::report_self_check_result(const plane::common::SelfCheckResult& result) {
     if (result.success) {
         SPDLOG_INFO("自检通过: commandId={} detail={}", result.commandId, result.detail);
     } else {
@@ -332,7 +332,7 @@ void TaskScheduler::send_alert(const std::string& detail, const std::string& typ
         SPDLOG_ERROR("通信模块未接入，告警未发送: {}", detail);
         return;
     }
-    plane::model::Alert alert{type, detail};
+    plane::common::Alert alert{type, detail};
     if (!communication_->sendToStation(alert)) {
         SPDLOG_ERROR("告警发送失败: {}", detail);
     }

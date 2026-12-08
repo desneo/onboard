@@ -78,7 +78,7 @@ void TaskExecutionEngine::stop() { stop_control(true, true); }
 
 void TaskExecutionEngine::release() {}
 
-std::optional<plane::model::MidcourseState> TaskExecutionEngine::midcourse_state() const {
+std::optional<plane::common::MidcourseState> TaskExecutionEngine::midcourse_state() const {
     return midcourse_controller_.latest_state();
 }
 
@@ -95,8 +95,8 @@ void TaskExecutionEngine::launch_tree(std::uint64_t execution_id, BT::Tree tree,
     tick_thread_ = std::thread([this]() { tick_loop(); });
 }
 
-bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::model::TaskInfo& task, std::string& error) {
-    if (task.taskCode != plane::model::TaskCode::AntiUav) {
+bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common::TaskInfo& task, std::string& error) {
+    if (task.taskCode != plane::common::TaskCode::AntiUav) {
         error = "不支持的任务类型";
         return false;
     }
@@ -124,17 +124,17 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::model::
     return true;
 }
 
-bool TaskExecutionEngine::start_command(std::uint64_t execution_id, const plane::model::Command& command,
+bool TaskExecutionEngine::start_command(std::uint64_t execution_id, const plane::common::Command& command,
                                         std::string& error) {
     cancel_target_requirement();
     std::lock_guard<std::mutex> lock(mutex_);
     command_context_.commandId = command.commandId;
     command_context_.type = command.type;
     command_context_.waypoints = command.waypoints;
-    float height = command.type == plane::model::CommandType::Takeoff ? command.takeoffHeight_m : 0.0F;
+    float height = command.type == plane::common::CommandType::Takeoff ? command.takeoffHeight_m : 0.0F;
     if (height <= 0.0F) {
         height = static_cast<float>(system_param_.current().safeHeight_m);
-        if (command.type == plane::model::CommandType::Takeoff) {
+        if (command.type == plane::common::CommandType::Takeoff) {
             SPDLOG_INFO("起飞指令未指定高度，使用安全高度: {:.1f} 米", height);
         }
     }
@@ -251,7 +251,7 @@ bool TaskExecutionEngine::stop_control(bool acknowledge_takeover, bool restore_s
 bool TaskExecutionEngine::control_can_advance() const { return flight_control_.control_can_advance(); }
 
 bool TaskExecutionEngine::is_self_check_tree() const {
-    return !is_task_tree_ && command_context_.type == plane::model::CommandType::SelfCheck;
+    return !is_task_tree_ && command_context_.type == plane::common::CommandType::SelfCheck;
 }
 
 void TaskExecutionEngine::halt_tree(bool restore_self_check) {
@@ -336,15 +336,15 @@ void TaskExecutionEngine::tick_loop() {
             if (is_self_check) {
                 exception_text += "，未确认恢复上锁";
             }
-            finish(plane::model::TaskStatus::Failed, "行为树异常: " + exception_text);
+            finish(plane::common::TaskStatus::Failed, "行为树异常: " + exception_text);
             return;
         }
         if (status == BT::NodeStatus::SUCCESS) {
-            finish(plane::model::TaskStatus::Completed, result_detail);
+            finish(plane::common::TaskStatus::Completed, result_detail);
             return;
         }
         if (status == BT::NodeStatus::FAILURE) {
-            finish(plane::model::TaskStatus::Failed,
+            finish(plane::common::TaskStatus::Failed,
                    result_detail.empty() ? "节点执行失败: " + node : result_detail);
             return;
         }
@@ -361,7 +361,7 @@ void TaskExecutionEngine::publish_progress(const std::string& node) {
     SPDLOG_INFO("任务执行进度: currentBehaviorTree={} currentNode={}", current_tree_name_, node);
 }
 
-void TaskExecutionEngine::finish(plane::model::TaskStatus status, const std::string& detail) {
+void TaskExecutionEngine::finish(plane::common::TaskStatus status, const std::string& detail) {
     ticking_ = false;
     cancel_target_requirement();
     if (!is_self_check_tree()) {

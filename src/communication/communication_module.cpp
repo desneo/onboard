@@ -29,54 +29,54 @@ constexpr std::size_t kRecentPodCommandLimit = 1024;
 constexpr std::size_t kRecentFlightControlLimit = 1024;
 constexpr std::size_t kAlertQueueLimit = 256;
 
-bool is_reliable(plane::model::MessageType type) {
-    return type == plane::model::MessageType::Alert || type == plane::model::MessageType::Ack;
+bool is_reliable(plane::common::MessageType type) {
+    return type == plane::common::MessageType::Alert || type == plane::common::MessageType::Ack;
 }
 
 template <typename T>
 struct MessageTypeOf;
 
 template <>
-struct MessageTypeOf<plane::model::Alert> {
-    static constexpr auto value = plane::model::MessageType::Alert;
+struct MessageTypeOf<plane::common::Alert> {
+    static constexpr auto value = plane::common::MessageType::Alert;
 };
 
 template <>
-struct MessageTypeOf<plane::model::Ack> {
-    static constexpr auto value = plane::model::MessageType::Ack;
+struct MessageTypeOf<plane::common::Ack> {
+    static constexpr auto value = plane::common::MessageType::Ack;
 };
 
 template <>
-struct MessageTypeOf<plane::model::AgentInfo> {
-    static constexpr auto value = plane::model::MessageType::AgentInfo;
+struct MessageTypeOf<plane::common::AgentInfo> {
+    static constexpr auto value = plane::common::MessageType::AgentInfo;
 };
 
 template <>
-struct MessageTypeOf<plane::model::VehicleState> {
-    static constexpr auto value = plane::model::MessageType::VehicleState;
+struct MessageTypeOf<plane::common::VehicleState> {
+    static constexpr auto value = plane::common::MessageType::VehicleState;
 };
 
 template <>
-struct MessageTypeOf<plane::model::TaskState> {
-    static constexpr auto value = plane::model::MessageType::TaskState;
+struct MessageTypeOf<plane::common::TaskState> {
+    static constexpr auto value = plane::common::MessageType::TaskState;
 };
 
 template <>
-struct MessageTypeOf<plane::model::PodState> {
-    static constexpr auto value = plane::model::MessageType::PodState;
+struct MessageTypeOf<plane::common::PodState> {
+    static constexpr auto value = plane::common::MessageType::PodState;
 };
 
 template <>
-struct MessageTypeOf<plane::model::SelfCheckResult> {
-    static constexpr auto value = plane::model::MessageType::SelfCheckResult;
+struct MessageTypeOf<plane::common::SelfCheckResult> {
+    static constexpr auto value = plane::common::MessageType::SelfCheckResult;
 };
 
 template <>
-struct MessageTypeOf<plane::model::MidcourseState> {
-    static constexpr auto value = plane::model::MessageType::MidcourseState;
+struct MessageTypeOf<plane::common::MidcourseState> {
+    static constexpr auto value = plane::common::MessageType::MidcourseState;
 };
 
-bool make_message(const std::string& sender_id, const OutgoingMessage& value, plane::model::Message& out,
+bool make_message(const std::string& sender_id, const OutgoingMessage& value, plane::common::Message& out,
                   std::string& error) {
     static std::atomic<std::uint64_t> counter{0};
     static const std::string session_id = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
@@ -115,9 +115,9 @@ bool CommunicationModule::init() {
         accepting_alerts_ = true;
     }
     if (!diagnostic_subscribed_) {
-        event_bus_.subscribe<plane::model::Alert>(
+        event_bus_.subscribe<plane::common::Alert>(
             plane::flight_control::events::kDiagnostic,
-            [this](const plane::model::Alert& alert) { enqueue_alert(alert); });
+            [this](const plane::common::Alert& alert) { enqueue_alert(alert); });
         diagnostic_subscribed_ = true;
     }
     SPDLOG_INFO("模块初始化完成: {}", name());
@@ -146,7 +146,7 @@ bool CommunicationModule::start() {
         report_error("订阅 sendToPlane 失败: " + error);
         return false;
     }
-    if (!transport_.subscribe(std::string(plane::model::topic_sendToAll),
+    if (!transport_.subscribe(std::string(plane::common::topic_sendToAll),
                               [this](const std::string& payload) { enqueue_wire(payload, false); }, error)) {
         report_error("订阅 sendToAll 失败: " + error);
         return false;
@@ -174,7 +174,7 @@ bool CommunicationModule::start() {
                     error = "AgentInfo 查询必须指定精确的 agentId";
                     return false;
                 }
-                plane::model::Message message;
+                plane::common::Message message;
                 if (!make_message(config_.plane_id, agent_info(), message, error)) return false;
                 reply = encode_envelope(message);
                 return true;
@@ -225,10 +225,10 @@ void CommunicationModule::stop() {
 void CommunicationModule::release() {}
 
 bool CommunicationModule::sendToStation(const OutgoingMessage& message) {
-    if (const auto* alert = std::get_if<plane::model::Alert>(&message)) {
+    if (const auto* alert = std::get_if<plane::common::Alert>(&message)) {
         return enqueue_alert(*alert);
     }
-    return send_message(std::string(plane::model::topic_sendToStation), message);
+    return send_message(std::string(plane::common::topic_sendToStation), message);
 }
 
 bool CommunicationModule::sendToPlane(const std::string& plane_id, const OutgoingMessage& message) {
@@ -236,16 +236,16 @@ bool CommunicationModule::sendToPlane(const std::string& plane_id, const Outgoin
 }
 
 bool CommunicationModule::sendToAll(const OutgoingMessage& message) {
-    return send_message(std::string(plane::model::topic_sendToAll), message);
+    return send_message(std::string(plane::common::topic_sendToAll), message);
 }
 
-bool CommunicationModule::queryAgent(const std::string& agent_id, plane::model::Message& reply,
+bool CommunicationModule::queryAgent(const std::string& agent_id, plane::common::Message& reply,
                                      std::string& error, int timeout_ms) {
     return plane::communication::queryAgent(transport_, agent_id, reply, error, timeout_ms);
 }
 
-plane::model::AgentInfo CommunicationModule::agent_info() const {
-    return {config_.plane_id, plane::model::AgentType::Vehicle, config_.board_ip, config_.pod_video_url, config_.is_sim};
+plane::common::AgentInfo CommunicationModule::agent_info() const {
+    return {config_.plane_id, plane::common::AgentType::Vehicle, config_.board_ip, config_.pod_video_url, config_.is_sim};
 }
 
 void CommunicationModule::enqueue_wire(std::string raw, bool unicast) {
@@ -262,7 +262,7 @@ void CommunicationModule::enqueue_wire(std::string raw, bool unicast) {
     rx_cv_.notify_one();
 }
 
-bool CommunicationModule::enqueue_alert(const plane::model::Alert& alert) {
+bool CommunicationModule::enqueue_alert(const plane::common::Alert& alert) {
     bool dropped = false;
     {
         std::lock_guard<std::mutex> lock(rx_mutex_);
@@ -340,7 +340,7 @@ void CommunicationModule::worker_loop() {
     auto next_pod_report = Clock::now();
     while (running_) {
         std::deque<IncomingMessage> batch;
-        std::deque<plane::model::Alert> alerts;
+        std::deque<plane::common::Alert> alerts;
         {
             std::unique_lock<std::mutex> lock(rx_mutex_);
             const auto worker_deadline = Clock::now() + worker_period;
@@ -361,7 +361,7 @@ void CommunicationModule::worker_loop() {
                 break;
             }
             // 直接使用发送入口，避免 Alert 经 sendToStation 再次进入队列。
-            if (!send_message(std::string(plane::model::topic_sendToStation), alert)) {
+            if (!send_message(std::string(plane::common::topic_sendToStation), alert)) {
                 SPDLOG_ERROR("告警发送失败: type={} detail={}", alert.type, alert.detail);
             }
         }
@@ -399,24 +399,24 @@ void CommunicationModule::worker_loop() {
 }
 
 void CommunicationModule::on_wire_message(const IncomingMessage& incoming) {
-    plane::model::Message envelope;
+    plane::common::Message envelope;
     std::string error;
     if (!decode_envelope(incoming.wire, envelope, error)) {
         report_error("报文解析失败: " + error);
         return;
     }
-    if (envelope.senderId == config_.plane_id && envelope.type != plane::model::MessageType::TaskInfo &&
-        envelope.type != plane::model::MessageType::Command) {
+    if (envelope.senderId == config_.plane_id && envelope.type != plane::common::MessageType::TaskInfo &&
+        envelope.type != plane::common::MessageType::Command) {
         return;
     }
-    if (envelope.type == plane::model::MessageType::PodCommand) {
+    if (envelope.type == plane::common::MessageType::PodCommand) {
         handle_pod_command(envelope, incoming);
         return;
     }
     handle_envelope(envelope, incoming);
 }
 
-void CommunicationModule::handle_pod_command(const plane::model::Message& envelope, const IncomingMessage& incoming) {
+void CommunicationModule::handle_pod_command(const plane::common::Message& envelope, const IncomingMessage& incoming) {
     if (!incoming.unicast || !running_) {
         return;
     }
@@ -424,13 +424,13 @@ void CommunicationModule::handle_pod_command(const plane::model::Message& envelo
         report_error("PodCommand 的 senderId 或 messageId 无效");
         return;
     }
-    plane::model::PodCommand command;
+    plane::common::PodCommand command;
     std::string error;
     if (!from_payload(envelope.payload, command, error)) {
         report_error("PodCommand 解码失败: " + error);
         return;
     }
-    if (command.type == plane::model::PodCommandType::SetRate) {
+    if (command.type == plane::common::PodCommandType::SetRate) {
         if (camera_) {
             camera_->submit_command(command, incoming.received_at);
         }
@@ -449,7 +449,7 @@ void CommunicationModule::handle_pod_command(const plane::model::Message& envelo
     send_ack(envelope.messageId);
 }
 
-bool CommunicationModule::remember_flight_control(const plane::model::Message& envelope) {
+bool CommunicationModule::remember_flight_control(const plane::common::Message& envelope) {
     const auto id = std::make_pair(envelope.senderId, envelope.messageId);
     if (std::find(recent_flight_controls_.begin(), recent_flight_controls_.end(), id) != recent_flight_controls_.end()) {
         return false;
@@ -461,41 +461,41 @@ bool CommunicationModule::remember_flight_control(const plane::model::Message& e
     return true;
 }
 
-void CommunicationModule::handle_envelope(const plane::model::Message& envelope, const IncomingMessage& incoming) {
+void CommunicationModule::handle_envelope(const plane::common::Message& envelope, const IncomingMessage& incoming) {
     std::string error;
     switch (envelope.type) {
-        case plane::model::MessageType::TaskInfo: {
-            plane::model::TaskInfo value;
+        case plane::common::MessageType::TaskInfo: {
+            plane::common::TaskInfo value;
             if (!from_payload(envelope.payload, value, error)) {
                 report_error("TaskInfo 解码失败: " + error);
                 return;
             }
             if (remember_flight_control(envelope)) {
                 event_bus_.publish(events::kTaskInfoReceived,
-                                   ReceivedControl<plane::model::TaskInfo>{std::move(value), incoming.received_at});
+                                   ReceivedControl<plane::common::TaskInfo>{std::move(value), incoming.received_at});
             }
             send_ack(envelope.messageId);
             break;
         }
-        case plane::model::MessageType::Command: {
-            plane::model::Command value;
+        case plane::common::MessageType::Command: {
+            plane::common::Command value;
             if (!from_payload(envelope.payload, value, error)) {
                 report_error("Command 解码失败: " + error);
                 return;
             }
-            if (value.type == plane::model::CommandType::SelfCheck &&
+            if (value.type == plane::common::CommandType::SelfCheck &&
                 (!incoming.unicast || !is_valid_agent_id(envelope.senderId) || envelope.messageId.empty())) {
                 return;
             }
             if (remember_flight_control(envelope)) {
                 event_bus_.publish(events::kCommandReceived,
-                                   ReceivedControl<plane::model::Command>{std::move(value), incoming.received_at});
+                                   ReceivedControl<plane::common::Command>{std::move(value), incoming.received_at});
             }
             send_ack(envelope.messageId);
             break;
         }
-        case plane::model::MessageType::SystemParam: {
-            plane::model::SystemParam value;
+        case plane::common::MessageType::SystemParam: {
+            plane::common::SystemParam value;
             if (!from_payload(envelope.payload, value, error)) {
                 report_error("SystemParam 解码失败: " + error);
                 return;
@@ -503,8 +503,8 @@ void CommunicationModule::handle_envelope(const plane::model::Message& envelope,
             event_bus_.publish(events::kSystemParamReceived, value);
             break;
         }
-        case plane::model::MessageType::GcsTarget: {
-            plane::model::GcsTarget value;
+        case plane::common::MessageType::GcsTarget: {
+            plane::common::GcsTarget value;
             if (!from_payload(envelope.payload, value, error)) {
                 report_error("GcsTarget 解码失败: " + error);
                 return;
@@ -512,8 +512,8 @@ void CommunicationModule::handle_envelope(const plane::model::Message& envelope,
             event_bus_.publish(events::kGcsTargetReceived, value);
             break;
         }
-        case plane::model::MessageType::VehicleState: {
-            plane::model::VehicleState value;
+        case plane::common::MessageType::VehicleState: {
+            plane::common::VehicleState value;
             if (!from_payload(envelope.payload, value, error)) {
                 report_error("VehicleState 解码失败: " + error);
                 return;
@@ -521,8 +521,8 @@ void CommunicationModule::handle_envelope(const plane::model::Message& envelope,
             state_store_.update_peer_state(value);
             break;
         }
-        case plane::model::MessageType::AgentInfo: {
-            plane::model::AgentInfo value;
+        case plane::common::MessageType::AgentInfo: {
+            plane::common::AgentInfo value;
             if (!from_payload(envelope.payload, value, error)) {
                 report_error("AgentInfo 解码失败: " + error);
                 return;
@@ -532,11 +532,11 @@ void CommunicationModule::handle_envelope(const plane::model::Message& envelope,
                 return;
             }
             SPDLOG_INFO("收到 AgentInfo: agentId={} agentType={}", value.agentId,
-                        value.agentType == plane::model::AgentType::Vehicle ? "Vehicle" : "GroundStation");
+                        value.agentType == plane::common::AgentType::Vehicle ? "Vehicle" : "GroundStation");
             event_bus_.publish(events::kAgentInfoReceived, value);
             break;
         }
-        case plane::model::MessageType::Ack: {
+        case plane::common::MessageType::Ack: {
             handle_ack(envelope);
             break;
         }
@@ -547,8 +547,8 @@ void CommunicationModule::handle_envelope(const plane::model::Message& envelope,
     }
 }
 
-void CommunicationModule::handle_ack(const plane::model::Message& envelope) {
-    plane::model::Ack ack;
+void CommunicationModule::handle_ack(const plane::common::Message& envelope) {
+    plane::common::Ack ack;
     std::string error;
     if (!from_payload(envelope.payload, ack, error)) {
         report_error("Ack 解码失败: " + error);
@@ -561,7 +561,7 @@ void CommunicationModule::handle_ack(const plane::model::Message& envelope) {
 }
 
 bool CommunicationModule::send_message(const std::string& topic, const OutgoingMessage& message) {
-    plane::model::Message envelope;
+    plane::common::Message envelope;
     std::string error;
     if (!make_message(config_.plane_id, message, envelope, error)) {
         report_error("消息编码失败: " + error);
@@ -572,11 +572,11 @@ bool CommunicationModule::send_message(const std::string& topic, const OutgoingM
         report_error("发送失败: " + error);
         return false;
     }
-    if (envelope.type == plane::model::MessageType::PodState) {
+    if (envelope.type == plane::common::MessageType::PodState) {
         SPDLOG_DEBUG("已上报 PodState: payload={}", envelope.payload);
     }
     // 发往地面站的消息一律尽力发送，不做可靠重试；其余链路按消息类型决定。
-    const bool reliable = topic != std::string(plane::model::topic_sendToStation) && is_reliable(envelope.type);
+    const bool reliable = topic != std::string(plane::common::topic_sendToStation) && is_reliable(envelope.type);
     if (reliable) {
         PendingMessage pending;
         pending.wire = wire;
@@ -589,7 +589,7 @@ bool CommunicationModule::send_message(const std::string& topic, const OutgoingM
 }
 
 bool CommunicationModule::send_ack(const std::string& message_id) {
-    return sendToStation(plane::model::Ack{message_id});
+    return sendToStation(plane::common::Ack{message_id});
 }
 
 void CommunicationModule::report_states() {

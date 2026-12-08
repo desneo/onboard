@@ -45,12 +45,12 @@ class TaskExecutionEngine final : public plane::core::IModule,
     void stop() override;
     void release() override;
 
-    bool start(std::uint64_t execution_id, const plane::model::TaskInfo& task, std::string& error) override;
-    bool start_command(std::uint64_t execution_id, const plane::model::Command& command,
+    bool start(std::uint64_t execution_id, const plane::common::TaskInfo& task, std::string& error) override;
+    bool start_command(std::uint64_t execution_id, const plane::common::Command& command,
                        std::string& error) override;
     bool abort(bool acknowledge_takeover = false) override;
     bool control_can_advance() const override;
-    std::optional<plane::model::MidcourseState> midcourse_state() const override;
+    std::optional<plane::common::MidcourseState> midcourse_state() const override;
 
    private:
     BT::Tree build_command_tree(const std::vector<std::string>& node_names);
@@ -60,7 +60,7 @@ class TaskExecutionEngine final : public plane::core::IModule,
                      const std::string& tree_structure);
     void tick_loop();
     void publish_progress(const std::string& node);
-    void finish(plane::model::TaskStatus status, const std::string& detail);
+    void finish(plane::common::TaskStatus status, const std::string& detail);
     bool is_self_check_tree() const;
     bool stop_control(bool acknowledge_takeover, bool restore_self_check);
     void halt_tree(bool restore_self_check = false);

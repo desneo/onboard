@@ -2,28 +2,28 @@
 
 namespace plane::task {
 
-std::vector<std::string> command_node_names(plane::model::CommandType type,
+std::vector<std::string> command_node_names(plane::common::CommandType type,
                                             const plane::flight_control::FlightStatus& flight_status) {
     switch (type) {
-        case plane::model::CommandType::Takeoff:
+        case plane::common::CommandType::Takeoff:
             return {"Arm", "Takeoff"};
-        case plane::model::CommandType::Arm:
+        case plane::common::CommandType::Arm:
             return {"Arm"};
-        case plane::model::CommandType::Disarm:
+        case plane::common::CommandType::Disarm:
             return {"Disarm"};
-        case plane::model::CommandType::SelfCheck:
+        case plane::common::CommandType::SelfCheck:
             return {"SelfCheck"};
-        case plane::model::CommandType::Land:
+        case plane::common::CommandType::Land:
             return {"Land"};
-        case plane::model::CommandType::RTL:
+        case plane::common::CommandType::RTL:
             return {"RTL"};
-        case plane::model::CommandType::Hover:
+        case plane::common::CommandType::Hover:
             return {"Hover"};
-        case plane::model::CommandType::StopMotor:
+        case plane::common::CommandType::StopMotor:
             return {"StopMotor"};
-        case plane::model::CommandType::Waypoint:
+        case plane::common::CommandType::Waypoint:
             return {"Mission"};
-        case plane::model::CommandType::Route: {
+        case plane::common::CommandType::Route: {
             std::vector<std::string> nodes;
             if (!flight_status.in_air) {
                 if (!flight_status.armed) {

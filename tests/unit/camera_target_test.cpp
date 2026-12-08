@@ -38,7 +38,7 @@ class FakePod final : public plane::camera::PodDriver {
         telemetry.gimbal = plane::camera::PodGimbalTelemetry{7.0, 5.0, 1.5, -2.5};
         return telemetry;
     }
-    bool apply(const plane::model::PodCommand& command, Clock::time_point, std::string& error) override {
+    bool apply(const plane::common::PodCommand& command, Clock::time_point, std::string& error) override {
         std::lock_guard<std::mutex> lock(mutex);
         applied.push_back(command.type);
         applied_commands.push_back(command);
@@ -46,10 +46,10 @@ class FakePod final : public plane::camera::PodDriver {
             error = failure;
             return false;
         }
-        if (command.type == plane::model::PodCommandType::UnlockTarget && unlock_needs_flush) {
+        if (command.type == plane::common::PodCommandType::UnlockTarget && unlock_needs_flush) {
             pending_ticks = 2;
         }
-        if (command.type == plane::model::PodCommandType::SetRate) {
+        if (command.type == plane::common::PodCommandType::SetRate) {
             if (command.pitchRate_deg_s != 0.0 || command.yawRate_deg_s != 0.0) {
                 ++moving;
             } else {
@@ -63,8 +63,8 @@ class FakePod final : public plane::camera::PodDriver {
             std::lock_guard<std::mutex> lock(mutex);
             ++task_angle_calls;
         }
-        plane::model::PodCommand command;
-        command.type = plane::model::PodCommandType::SetAngles;
+        plane::common::PodCommand command;
+        command.type = plane::common::PodCommandType::SetAngles;
         command.yaw_deg = yaw_deg;
         command.pitch_deg = pitch_deg;
         return apply(command, now, error);
@@ -86,13 +86,13 @@ class FakePod final : public plane::camera::PodDriver {
     int moving = 0;
     int stops = 0;
     int task_angle_calls = 0;
-    std::vector<plane::model::PodCommandType> applied;
-    std::vector<plane::model::PodCommand> applied_commands;
-    std::set<plane::model::PodCommandType> failed;
+    std::vector<plane::common::PodCommandType> applied;
+    std::vector<plane::common::PodCommand> applied_commands;
+    std::set<plane::common::PodCommandType> failed;
     std::string failure = "模拟吊舱拒绝指令";
 };
 
-int count_applied(FakePod& pod, plane::model::PodCommandType type) {
+int count_applied(FakePod& pod, plane::common::PodCommandType type) {
     std::lock_guard<std::mutex> lock(pod.mutex);
     return static_cast<int>(std::count(pod.applied.begin(), pod.applied.end(), type));
 }
@@ -122,14 +122,14 @@ int main() {
     plane::target::TargetStore targets(event_bus, config);
     if (!targets.init() || !targets.start()) return 1;
 
-    plane::model::GcsTarget target;
+    plane::common::GcsTarget target;
     target.trackId = "test-target";
     for (int index = 0; index < 21; ++index) {
         target.timestamp_ms = 1000 + index * 1000;
         target.geoPos.altitude = static_cast<float>(index);
         event_bus.publish(plane::communication::events::kGcsTargetReceived, target);
     }
-    plane::model::GcsTarget latest;
+    plane::common::GcsTarget latest;
     if (!targets.gcs_target(target.trackId, latest) || latest.geoPos.altitude != 20.0F) return 2;
     const auto history = targets.gcs_target_history(target.trackId);
     if (history.size() != 20 || history.front().geoPos.altitude != 1.0F ||
@@ -174,7 +174,7 @@ int main() {
         !wait_for([&] {
             std::lock_guard<std::mutex> lock(pod->mutex);
             return pod->task_angle_calls >= 1 && !pod->applied_commands.empty() &&
-                   pod->applied_commands.back().type == plane::model::PodCommandType::SetAngles &&
+                   pod->applied_commands.back().type == plane::common::PodCommandType::SetAngles &&
                    pod->applied_commands.back().yaw_deg == 12.0 && pod->applied_commands.back().pitch_deg == -8.0;
         })) {
         return 61;
@@ -199,7 +199,7 @@ int main() {
         !wait_for([&] {
             std::lock_guard<std::mutex> lock(pod->mutex);
             return pod->task_angle_calls > task_angles_while_tracking &&
-                   pod->applied_commands.back().type == plane::model::PodCommandType::SetAngles &&
+                   pod->applied_commands.back().type == plane::common::PodCommandType::SetAngles &&
                    pod->applied_commands.back().yaw_deg == 13.5 && pod->applied_commands.back().pitch_deg == -7.5;
         })) {
         return 71;
@@ -207,15 +207,15 @@ int main() {
     set_auto_lock_feedback(*pod, false, false);
     camera.set_task_gimbal_angles(std::nullopt);
 
-    plane::model::PodCommand manual_angles;
-    manual_angles.type = plane::model::PodCommandType::SetAngles;
+    plane::common::PodCommand manual_angles;
+    manual_angles.type = plane::common::PodCommandType::SetAngles;
     manual_angles.yaw_deg = 2.0;
     manual_angles.pitch_deg = 3.0;
-    const auto before_manual_angles = count_applied(*pod, plane::model::PodCommandType::SetAngles);
+    const auto before_manual_angles = count_applied(*pod, plane::common::PodCommandType::SetAngles);
     camera.submit_command(manual_angles, Clock::now());
     if (camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{14.0, -9.0}) ||
         !wait_for([&] {
-            return count_applied(*pod, plane::model::PodCommandType::SetAngles) > before_manual_angles;
+            return count_applied(*pod, plane::common::PodCommandType::SetAngles) > before_manual_angles;
         })) {
         return 63;
     }
@@ -223,19 +223,19 @@ int main() {
     if (camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{14.0, -9.0})) return 64;
 
     camera.begin_task_gimbal_control();
-    plane::model::PodCommand detection_during_task;
-    detection_during_task.type = plane::model::PodCommandType::EnableDetection;
+    plane::common::PodCommand detection_during_task;
+    detection_during_task.type = plane::common::PodCommandType::EnableDetection;
     camera.submit_command(detection_during_task, Clock::now());
-    const auto before_resumed_task_angles = count_applied(*pod, plane::model::PodCommandType::SetAngles);
+    const auto before_resumed_task_angles = count_applied(*pod, plane::common::PodCommandType::SetAngles);
     if (!camera.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{15.0, -10.0}) ||
         !wait_for([&] {
-            return count_applied(*pod, plane::model::PodCommandType::SetAngles) > before_resumed_task_angles;
+            return count_applied(*pod, plane::common::PodCommandType::SetAngles) > before_resumed_task_angles;
         })) {
         return 65;
     }
     camera.end_task_gimbal_control();
 
-    plane::model::PodCommand rate;
+    plane::common::PodCommand rate;
     rate.pitchRate_deg_s = 5.0;
     rate.yawRate_deg_s = -4.0;
     camera.submit_command(rate, Clock::now() - 1s);
@@ -292,8 +292,8 @@ int main() {
         })) {
         return 22;
     }
-    plane::model::PodCommand detection;
-    detection.type = plane::model::PodCommandType::EnableDetection;
+    plane::common::PodCommand detection;
+    detection.type = plane::common::PodCommandType::EnableDetection;
     const auto enabled_detection_count = count_applied(*pod, detection.type);
     camera.submit_command(detection, Clock::now());
     if (!wait_for([&] { return count_applied(*pod, detection.type) > enabled_detection_count; })) return 23;
@@ -309,7 +309,7 @@ int main() {
         return 24;
     }
 
-    detection.type = plane::model::PodCommandType::DisableDetection;
+    detection.type = plane::common::PodCommandType::DisableDetection;
     camera.submit_command(detection, Clock::now());
     if (!wait_for([&] { return count_applied(*pod, detection.type) == 1; })) return 25;
     int after_detection_disabled = 0;
@@ -324,11 +324,11 @@ int main() {
         return 26;
     }
 
-    plane::model::PodCommand lock_target;
-    lock_target.type = plane::model::PodCommandType::LockClickTarget;
+    plane::common::PodCommand lock_target;
+    lock_target.type = plane::common::PodCommandType::LockClickTarget;
     lock_target.targetX = 0.5;
     lock_target.targetY = 0.5;
-    const auto stops_rate = [&](const plane::model::PodCommand& command) {
+    const auto stops_rate = [&](const plane::common::PodCommand& command) {
         int before_rate = 0;
         {
             std::lock_guard<std::mutex> lock(pod->mutex);
@@ -353,73 +353,73 @@ int main() {
         return pod->moving == after_command;
     };
     if (!stops_rate(lock_target)) return 27;
-    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::AutoLockTarget})) return 28;
-    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::UnlockTarget})) return 29;
-    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::EnableElectricLock})) return 30;
-    if (!stops_rate(plane::model::PodCommand{plane::model::PodCommandType::DisableElectricLock})) return 31;
+    if (!stops_rate(plane::common::PodCommand{plane::common::PodCommandType::AutoLockTarget})) return 28;
+    if (!stops_rate(plane::common::PodCommand{plane::common::PodCommandType::UnlockTarget})) return 29;
+    if (!stops_rate(plane::common::PodCommand{plane::common::PodCommandType::EnableElectricLock})) return 30;
+    if (!stops_rate(plane::common::PodCommand{plane::common::PodCommandType::DisableElectricLock})) return 31;
 
     set_auto_lock_feedback(*pod, false, true);
-    auto auto_lock_count = count_applied(*pod, plane::model::PodCommandType::AutoLockTarget);
+    auto auto_lock_count = count_applied(*pod, plane::common::PodCommandType::AutoLockTarget);
     camera.set_task_auto_lock_enabled(true);
     if (!wait_for([&] {
-            return count_applied(*pod, plane::model::PodCommandType::AutoLockTarget) > auto_lock_count;
+            return count_applied(*pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
         })) {
         return 39;
     }
-    auto_lock_count = count_applied(*pod, plane::model::PodCommandType::AutoLockTarget);
+    auto_lock_count = count_applied(*pod, plane::common::PodCommandType::AutoLockTarget);
     if (!wait_for([&] {
-            return count_applied(*pod, plane::model::PodCommandType::AutoLockTarget) > auto_lock_count;
+            return count_applied(*pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
         }, 600ms)) {
         return 40;
     }
     set_auto_lock_feedback(*pod, true, true);
     std::this_thread::sleep_for(80ms);
-    auto_lock_count = count_applied(*pod, plane::model::PodCommandType::AutoLockTarget);
+    auto_lock_count = count_applied(*pod, plane::common::PodCommandType::AutoLockTarget);
     std::this_thread::sleep_for(320ms);
-    if (count_applied(*pod, plane::model::PodCommandType::AutoLockTarget) != auto_lock_count) return 41;
+    if (count_applied(*pod, plane::common::PodCommandType::AutoLockTarget) != auto_lock_count) return 41;
 
-    auto unlock_count = count_applied(*pod, plane::model::PodCommandType::UnlockTarget);
+    auto unlock_count = count_applied(*pod, plane::common::PodCommandType::UnlockTarget);
     camera.set_task_auto_lock_enabled(false);
-    if (!wait_for([&] { return count_applied(*pod, plane::model::PodCommandType::UnlockTarget) > unlock_count; })) {
+    if (!wait_for([&] { return count_applied(*pod, plane::common::PodCommandType::UnlockTarget) > unlock_count; })) {
         return 42;
     }
     set_auto_lock_feedback(*pod, false, true);
     std::this_thread::sleep_for(80ms);
-    unlock_count = count_applied(*pod, plane::model::PodCommandType::UnlockTarget);
+    unlock_count = count_applied(*pod, plane::common::PodCommandType::UnlockTarget);
     std::this_thread::sleep_for(320ms);
-    if (count_applied(*pod, plane::model::PodCommandType::UnlockTarget) != unlock_count) return 43;
+    if (count_applied(*pod, plane::common::PodCommandType::UnlockTarget) != unlock_count) return 43;
 
     camera.set_task_auto_lock_enabled(true);
     if (!wait_for([&] {
-            return count_applied(*pod, plane::model::PodCommandType::AutoLockTarget) > auto_lock_count;
+            return count_applied(*pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
         })) {
         return 44;
     }
     set_auto_lock_feedback(*pod, true, false);
     std::this_thread::sleep_for(80ms);
-    auto_lock_count = count_applied(*pod, plane::model::PodCommandType::AutoLockTarget);
+    auto_lock_count = count_applied(*pod, plane::common::PodCommandType::AutoLockTarget);
     set_auto_lock_feedback(*pod, false, false);
     if (!wait_for([&] {
-            return count_applied(*pod, plane::model::PodCommandType::AutoLockTarget) > auto_lock_count;
+            return count_applied(*pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
         })) {
         return 45;
     }
-    detection.type = plane::model::PodCommandType::DisableDetection;
+    detection.type = plane::common::PodCommandType::DisableDetection;
     const auto disabled_detection_count = count_applied(*pod, detection.type);
     camera.submit_command(detection, Clock::now());
     if (!wait_for([&] { return count_applied(*pod, detection.type) > disabled_detection_count; })) return 46;
     std::this_thread::sleep_for(80ms);
-    auto_lock_count = count_applied(*pod, plane::model::PodCommandType::AutoLockTarget);
+    auto_lock_count = count_applied(*pod, plane::common::PodCommandType::AutoLockTarget);
     std::this_thread::sleep_for(320ms);
-    if (count_applied(*pod, plane::model::PodCommandType::AutoLockTarget) != auto_lock_count) return 47;
+    if (count_applied(*pod, plane::common::PodCommandType::AutoLockTarget) != auto_lock_count) return 47;
 
     camera.set_task_auto_lock_enabled(true);
     if (!wait_for([&] {
-            return count_applied(*pod, plane::model::PodCommandType::AutoLockTarget) > auto_lock_count;
+            return count_applied(*pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
         })) {
         return 48;
     }
-    unlock_count = count_applied(*pod, plane::model::PodCommandType::UnlockTarget);
+    unlock_count = count_applied(*pod, plane::common::PodCommandType::UnlockTarget);
     {
         std::lock_guard<std::mutex> lock(pod->mutex);
         pod->unlock_needs_flush = true;
@@ -430,14 +430,14 @@ int main() {
         if (camera.pod_state()->connected || pod->moving < movement_count || pod->pending_ticks != 0 ||
             pod->flushed_ticks < 2 ||
             static_cast<int>(std::count(pod->applied.begin(), pod->applied.end(),
-                                        plane::model::PodCommandType::UnlockTarget)) <= unlock_count) {
+                                        plane::common::PodCommandType::UnlockTarget)) <= unlock_count) {
             return 32;
         }
     }
 
     auto fixed = std::make_unique<FakePod>(false);
     auto* fixed_pod = fixed.get();
-    fixed_pod->failed.insert(plane::model::PodCommandType::EnableElectricLock);
+    fixed_pod->failed.insert(plane::common::PodCommandType::EnableElectricLock);
     fixed_pod->failure = "捷联 A2416A 不支持电锁控制";
     auto fixed_config = config;
     fixed_config.pod_model = "jielian_a2416a";
@@ -447,48 +447,48 @@ int main() {
         return 33;
     }
     set_auto_lock_feedback(*fixed_pod, true, false);
-    auto_lock_count = count_applied(*fixed_pod, plane::model::PodCommandType::AutoLockTarget);
+    auto_lock_count = count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget);
     fixed_camera.set_task_auto_lock_enabled(true);
     if (!wait_for([&] {
-            return count_applied(*fixed_pod, plane::model::PodCommandType::AutoLockTarget) > auto_lock_count;
+            return count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
         })) {
         return 49;
     }
-    auto_lock_count = count_applied(*fixed_pod, plane::model::PodCommandType::AutoLockTarget);
+    auto_lock_count = count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget);
     if (!wait_for([&] {
-            return count_applied(*fixed_pod, plane::model::PodCommandType::AutoLockTarget) > auto_lock_count;
+            return count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
         }, 600ms)) {
         return 50;
     }
     set_auto_lock_feedback(*fixed_pod, true, true);
     std::this_thread::sleep_for(80ms);
-    auto_lock_count = count_applied(*fixed_pod, plane::model::PodCommandType::AutoLockTarget);
+    auto_lock_count = count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget);
     std::this_thread::sleep_for(320ms);
-    if (count_applied(*fixed_pod, plane::model::PodCommandType::AutoLockTarget) != auto_lock_count) return 51;
-    unlock_count = count_applied(*fixed_pod, plane::model::PodCommandType::UnlockTarget);
+    if (count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget) != auto_lock_count) return 51;
+    unlock_count = count_applied(*fixed_pod, plane::common::PodCommandType::UnlockTarget);
     fixed_camera.set_task_auto_lock_enabled(false);
     if (!wait_for(
-            [&] { return count_applied(*fixed_pod, plane::model::PodCommandType::UnlockTarget) > unlock_count; })) {
+            [&] { return count_applied(*fixed_pod, plane::common::PodCommandType::UnlockTarget) > unlock_count; })) {
         return 52;
     }
     set_auto_lock_feedback(*fixed_pod, true, false);
     std::this_thread::sleep_for(80ms);
-    unlock_count = count_applied(*fixed_pod, plane::model::PodCommandType::UnlockTarget);
+    unlock_count = count_applied(*fixed_pod, plane::common::PodCommandType::UnlockTarget);
     std::this_thread::sleep_for(320ms);
-    if (count_applied(*fixed_pod, plane::model::PodCommandType::UnlockTarget) != unlock_count) return 53;
-    fixed_camera.submit_command(plane::model::PodCommand{plane::model::PodCommandType::ZeroPitch}, Clock::now());
+    if (count_applied(*fixed_pod, plane::common::PodCommandType::UnlockTarget) != unlock_count) return 53;
+    fixed_camera.submit_command(plane::common::PodCommand{plane::common::PodCommandType::ZeroPitch}, Clock::now());
     if (!wait_for([&] {
             const auto state = fixed_camera.pod_state();
             const auto hint = state->fields.find("控制提示");
             return hint != state->fields.end() && std::get<std::string>(hint->second) == "该型号不支持机械转向";
         }) ||
-        count_applied(*fixed_pod, plane::model::PodCommandType::ZeroPitch) != 0) {
+        count_applied(*fixed_pod, plane::common::PodCommandType::ZeroPitch) != 0) {
         return 34;
     }
     fixed_camera.submit_command(lock_target, Clock::now());
     if (!wait_for([&] { return count_applied(*fixed_pod, lock_target.type) == 1; })) return 35;
-    plane::model::PodCommand electric_lock;
-    electric_lock.type = plane::model::PodCommandType::EnableElectricLock;
+    plane::common::PodCommand electric_lock;
+    electric_lock.type = plane::common::PodCommandType::EnableElectricLock;
     fixed_camera.submit_command(electric_lock, Clock::now());
     if (!wait_for([&] {
             const auto state = fixed_camera.pod_state();
@@ -511,35 +511,35 @@ int main() {
         return 54;
     }
     set_auto_lock_feedback(*zhongke_pod, true, false);
-    auto_lock_count = count_applied(*zhongke_pod, plane::model::PodCommandType::AutoLockTarget);
+    auto_lock_count = count_applied(*zhongke_pod, plane::common::PodCommandType::AutoLockTarget);
     zhongke_camera.set_task_auto_lock_enabled(true);
     if (!wait_for([&] {
-            return count_applied(*zhongke_pod, plane::model::PodCommandType::AutoLockTarget) > auto_lock_count;
+            return count_applied(*zhongke_pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
         })) {
         return 55;
     }
-    auto_lock_count = count_applied(*zhongke_pod, plane::model::PodCommandType::AutoLockTarget);
+    auto_lock_count = count_applied(*zhongke_pod, plane::common::PodCommandType::AutoLockTarget);
     if (!wait_for([&] {
-            return count_applied(*zhongke_pod, plane::model::PodCommandType::AutoLockTarget) > auto_lock_count;
+            return count_applied(*zhongke_pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
         }, 600ms)) {
         return 56;
     }
     set_auto_lock_feedback(*zhongke_pod, std::nullopt, true);
     std::this_thread::sleep_for(80ms);
-    auto_lock_count = count_applied(*zhongke_pod, plane::model::PodCommandType::AutoLockTarget);
+    auto_lock_count = count_applied(*zhongke_pod, plane::common::PodCommandType::AutoLockTarget);
     std::this_thread::sleep_for(320ms);
-    if (count_applied(*zhongke_pod, plane::model::PodCommandType::AutoLockTarget) != auto_lock_count) return 57;
-    unlock_count = count_applied(*zhongke_pod, plane::model::PodCommandType::UnlockTarget);
+    if (count_applied(*zhongke_pod, plane::common::PodCommandType::AutoLockTarget) != auto_lock_count) return 57;
+    unlock_count = count_applied(*zhongke_pod, plane::common::PodCommandType::UnlockTarget);
     zhongke_camera.set_task_auto_lock_enabled(false);
     if (!wait_for(
-            [&] { return count_applied(*zhongke_pod, plane::model::PodCommandType::UnlockTarget) > unlock_count; })) {
+            [&] { return count_applied(*zhongke_pod, plane::common::PodCommandType::UnlockTarget) > unlock_count; })) {
         return 58;
     }
     set_auto_lock_feedback(*zhongke_pod, std::nullopt, false);
     std::this_thread::sleep_for(80ms);
-    unlock_count = count_applied(*zhongke_pod, plane::model::PodCommandType::UnlockTarget);
+    unlock_count = count_applied(*zhongke_pod, plane::common::PodCommandType::UnlockTarget);
     std::this_thread::sleep_for(320ms);
-    if (count_applied(*zhongke_pod, plane::model::PodCommandType::UnlockTarget) != unlock_count) return 59;
+    if (count_applied(*zhongke_pod, plane::common::PodCommandType::UnlockTarget) != unlock_count) return 59;
     zhongke_camera.stop();
 
     auto unavailable_config = config;

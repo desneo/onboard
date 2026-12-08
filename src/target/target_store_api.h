@@ -5,12 +5,12 @@
 #include <string>
 #include <vector>
 
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::target {
 
 struct GcsTargetUpdates {
-    std::vector<plane::model::GcsTarget> history;
+    std::vector<plane::common::GcsTarget> history;
     std::optional<std::int64_t> last_received_ms;
 };
 
@@ -19,9 +19,9 @@ class TargetStoreApi {
    public:
     virtual ~TargetStoreApi() = default;
 
-    virtual std::vector<plane::model::GcsTarget> gcs_targets() const = 0;
-    virtual bool gcs_target(const std::string& track_id, plane::model::GcsTarget& out) const = 0;
-    virtual std::vector<plane::model::GcsTarget> gcs_target_history(const std::string& track_id) const = 0;
+    virtual std::vector<plane::common::GcsTarget> gcs_targets() const = 0;
+    virtual bool gcs_target(const std::string& track_id, plane::common::GcsTarget& out) const = 0;
+    virtual std::vector<plane::common::GcsTarget> gcs_target_history(const std::string& track_id) const = 0;
     /// 最近一次被接受的目标更新的本机单调接收时间；从未收到时返回 nullopt。
     virtual std::optional<std::int64_t> gcs_target_last_received_ms(const std::string& track_id) const = 0;
     /// 当前进程内已接受目标更新的全局版本。

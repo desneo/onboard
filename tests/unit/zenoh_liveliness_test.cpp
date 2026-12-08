@@ -87,10 +87,10 @@ void test_static_tcp_mesh(const char* path) {
     using namespace std::chrono_literals;
     using plane::communication::ZenohEndpoints;
     using plane::communication::ZenohTransport;
-    using plane::model::AgentInfo;
-    using plane::model::AgentType;
-    using plane::model::Message;
-    using plane::model::MessageType;
+    using plane::common::AgentInfo;
+    using plane::common::AgentType;
+    using plane::common::Message;
+    using plane::common::MessageType;
 
     const std::string port = std::to_string(available_port());
     const std::string station_address = "tcp/127.0.0.1:" + port;

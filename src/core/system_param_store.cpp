@@ -20,9 +20,9 @@ bool SystemParamStore::init() {
 }
 
 bool SystemParamStore::start() {
-    event_bus_.subscribe<plane::model::SystemParam>(
+    event_bus_.subscribe<plane::common::SystemParam>(
         plane::communication::events::kSystemParamReceived,
-        [this](const plane::model::SystemParam& param) { on_system_param(param); });
+        [this](const plane::common::SystemParam& param) { on_system_param(param); });
     SPDLOG_INFO("系统参数就绪: safeHeight_m={:.1f}", current().safeHeight_m);
     SPDLOG_INFO("模块启动完成: {}", name());
     return true;
@@ -32,12 +32,12 @@ void SystemParamStore::stop() {}
 
 void SystemParamStore::release() {}
 
-plane::model::SystemParam SystemParamStore::current() const {
+plane::common::SystemParam SystemParamStore::current() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return param_;
 }
 
-void SystemParamStore::on_system_param(const plane::model::SystemParam& param) {
+void SystemParamStore::on_system_param(const plane::common::SystemParam& param) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         param_ = param;

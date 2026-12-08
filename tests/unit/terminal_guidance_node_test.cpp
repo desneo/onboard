@@ -28,10 +28,10 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool return_to_launch(std::string&) override { return true; }
     bool hold(std::string&) override { return true; }
     bool stop_motor(std::string&) override { return true; }
-    bool goto_waypoint(const plane::model::GeoPoint&, std::string&) override { return true; }
-    bool execute_route(const std::vector<plane::model::GeoPoint>&, std::string&) override { return true; }
-    bool set_ned_velocity(const plane::model::NedVelocity&, std::string&) override { return true; }
-    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
+    bool goto_waypoint(const plane::common::GeoPoint&, std::string&) override { return true; }
+    bool execute_route(const std::vector<plane::common::GeoPoint>&, std::string&) override { return true; }
+    bool set_ned_velocity(const plane::common::NedVelocity&, std::string&) override { return true; }
+    bool set_ned_velocity_acceleration(const plane::common::VelocityCommand&, double,
                                        std::string&) override { return true; }
     bool set_attitude(const plane::flight_control::AttitudeSetpoint&, std::string&) override { return true; }
     bool get_cached_flight_control_params(plane::flight_control::FlightControlParams&, std::string&) const override {
@@ -52,12 +52,12 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
 
 class FakeStateStore final : public plane::state::StateStoreApi {
    public:
-    plane::model::VehicleState own_state() const override { return {}; }
-    std::vector<plane::model::VehicleState> peer_states() const override { return {}; }
-    bool peer_state(const std::string&, plane::model::VehicleState&) const override { return false; }
+    plane::common::VehicleState own_state() const override { return {}; }
+    std::vector<plane::common::VehicleState> peer_states() const override { return {}; }
+    bool peer_state(const std::string&, plane::common::VehicleState&) const override { return false; }
     plane::state::GcsLinkState gcs_link() const override { return {}; }
-    void update_own_state(const plane::model::VehicleState&) override {}
-    void update_peer_state(const plane::model::VehicleState&) override {}
+    void update_own_state(const plane::common::VehicleState&) override {}
+    void update_peer_state(const plane::common::VehicleState&) override {}
     void set_gcs_link_connected(bool) override {}
 };
 

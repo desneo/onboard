@@ -37,18 +37,18 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool return_to_launch(std::string&) override { return false; }
     bool hold(std::string&) override { return false; }
     bool stop_motor(std::string&) override { return false; }
-    bool goto_waypoint(const plane::model::GeoPoint&, std::string& error) override {
+    bool goto_waypoint(const plane::common::GeoPoint&, std::string& error) override {
         ++waypoint_calls;
         if (!dispatch_ok) error = dispatch_error;
         return dispatch_ok;
     }
-    bool execute_route(const std::vector<plane::model::GeoPoint>&, std::string& error) override {
+    bool execute_route(const std::vector<plane::common::GeoPoint>&, std::string& error) override {
         ++route_calls;
         if (!dispatch_ok) error = dispatch_error;
         return dispatch_ok;
     }
-    bool set_ned_velocity(const plane::model::NedVelocity&, std::string&) override { return false; }
-    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
+    bool set_ned_velocity(const plane::common::NedVelocity&, std::string&) override { return false; }
+    bool set_ned_velocity_acceleration(const plane::common::VelocityCommand&, double,
                                        std::string&) override { return false; }
     bool set_attitude(const plane::flight_control::AttitudeSetpoint&, std::string&) override { return false; }
     bool get_cached_flight_control_params(plane::flight_control::FlightControlParams&, std::string&) const override {
@@ -77,7 +77,7 @@ void route_waits_until_finished() {
     config.bt_update_rate_hz = 20;
     config.bt_node_timeout_ms = 30000;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Route;
+    context.type = plane::common::CommandType::Route;
     context.waypoints.resize(3);
     FakeFlightControl flight;
     plane::task::MissionNode node("Mission", BT::NodeConfig{}, &flight, nullptr, &config, &context);
@@ -101,7 +101,7 @@ void waypoint_keeps_timeout() {
     config.bt_update_rate_hz = 20;
     config.bt_node_timeout_ms = 30000;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Waypoint;
+    context.type = plane::common::CommandType::Waypoint;
     context.waypoints.resize(1);
     FakeFlightControl flight;
     flight.status.mission_total = 1;
@@ -131,7 +131,7 @@ void route_can_be_halted(std::ostringstream& output) {
     plane::core::AppConfig config;
     config.bt_update_rate_hz = 2;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Route;
+    context.type = plane::common::CommandType::Route;
     context.waypoints.resize(2);
     FakeFlightControl flight;
     flight.status.mission_total = 2;
@@ -161,7 +161,7 @@ void route_dispatch_failure_is_preserved() {
     plane::core::AppConfig config;
     config.bt_update_rate_hz = 20;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Route;
+    context.type = plane::common::CommandType::Route;
     context.waypoints.resize(1);
     FakeFlightControl flight;
     flight.dispatch_ok = false;
@@ -181,7 +181,7 @@ void route_logs_received_waypoint_progress(std::ostringstream& output) {
     plane::core::AppConfig config;
     config.bt_update_rate_hz = 20;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Route;
+    context.type = plane::common::CommandType::Route;
     context.waypoints.resize(100);
     FakeFlightControl flight;
     // 航线启动后可以先缓存航点总数，收到回调前的 0/100 只是初始值。
@@ -223,7 +223,7 @@ void preflight_rejects_unready_vehicle() {
     plane::core::AppConfig config;
     config.bt_update_rate_hz = 20;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Waypoint;
+    context.type = plane::common::CommandType::Waypoint;
     context.waypoints.resize(1);
 
     // 未连接
@@ -282,7 +282,7 @@ void start_timeout_detects_mission_mode_rejection(std::ostringstream& output) {
     config.bt_update_rate_hz = 2;
     config.bt_mission_start_timeout_ms = 3000;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Waypoint;
+    context.type = plane::common::CommandType::Waypoint;
     context.waypoints.resize(1);
     FakeFlightControl flight;
     flight.status.flight_mode = "Hold";
@@ -323,7 +323,7 @@ void fast_completion_before_mission_heartbeat_succeeds() {
     plane::core::AppConfig config;
     config.bt_update_rate_hz = 20;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Waypoint;
+    context.type = plane::common::CommandType::Waypoint;
     context.waypoints.resize(1);
     FakeFlightControl flight;
     flight.status.flight_mode = "Hold";
@@ -342,7 +342,7 @@ void unexpected_mode_exit_and_runtime_anomalies() {
     plane::core::AppConfig config;
     config.bt_update_rate_hz = 20;
     plane::task::CommandContext context;
-    context.type = plane::model::CommandType::Route;
+    context.type = plane::common::CommandType::Route;
     context.waypoints.resize(3);
 
     // 1. 进入 Mission 后切入 ReturnToLaunch 立即失败

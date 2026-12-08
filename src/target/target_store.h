@@ -31,9 +31,9 @@ class TargetStore final : public plane::core::IModule, public TargetStoreApi {
     void stop() override;
     void release() override;
 
-    std::vector<plane::model::GcsTarget> gcs_targets() const override;
-    bool gcs_target(const std::string& track_id, plane::model::GcsTarget& out) const override;
-    std::vector<plane::model::GcsTarget> gcs_target_history(const std::string& track_id) const override;
+    std::vector<plane::common::GcsTarget> gcs_targets() const override;
+    bool gcs_target(const std::string& track_id, plane::common::GcsTarget& out) const override;
+    std::vector<plane::common::GcsTarget> gcs_target_history(const std::string& track_id) const override;
     std::optional<std::int64_t> gcs_target_last_received_ms(const std::string& track_id) const override;
     std::uint64_t gcs_target_revision() const override;
     GcsTargetUpdates gcs_target_updates_after(const std::string& track_id,
@@ -50,7 +50,7 @@ class TargetStore final : public plane::core::IModule, public TargetStoreApi {
     };
 
     struct TargetHistoryItem {
-        plane::model::GcsTarget target;
+        plane::common::GcsTarget target;
         std::uint64_t revision = 0;
         std::int64_t received_ms = 0;
     };
@@ -68,7 +68,7 @@ class TargetStore final : public plane::core::IModule, public TargetStoreApi {
         std::int64_t age_ms = 0;
     };
 
-    void on_gcs_target(const plane::model::GcsTarget& target);
+    void on_gcs_target(const plane::common::GcsTarget& target);
     void monitor_loop();
     std::optional<std::int64_t> required_target_deadline_locked() const;
     std::optional<MissingNotice> take_missing_notice_locked(std::int64_t now);
@@ -77,7 +77,7 @@ class TargetStore final : public plane::core::IModule, public TargetStoreApi {
     plane::core::EventBus& event_bus_;
     const plane::core::AppConfig& config_;
     mutable std::mutex mutex_;
-    std::unordered_map<std::string, plane::model::GcsTarget> gcs_latest_;
+    std::unordered_map<std::string, plane::common::GcsTarget> gcs_latest_;
     std::unordered_map<std::string, std::deque<TargetHistoryItem>> gcs_history_;
     std::unordered_map<std::string, Reception> receptions_;
     std::uint64_t gcs_target_revision_ = 0;

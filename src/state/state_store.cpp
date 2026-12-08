@@ -39,7 +39,7 @@ void StateStore::stop() {
 
 void StateStore::release() {}
 
-plane::model::VehicleState StateStore::own_state() const {
+plane::common::VehicleState StateStore::own_state() const {
     OwnStateProvider provider;
     {
         std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -51,9 +51,9 @@ plane::model::VehicleState StateStore::own_state() const {
     return provider();
 }
 
-std::vector<plane::model::VehicleState> StateStore::peer_states() const {
+std::vector<plane::common::VehicleState> StateStore::peer_states() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    std::vector<plane::model::VehicleState> result;
+    std::vector<plane::common::VehicleState> result;
     result.reserve(peers_.size());
     for (const auto& item : peers_) {
         result.push_back(item.second);
@@ -61,7 +61,7 @@ std::vector<plane::model::VehicleState> StateStore::peer_states() const {
     return result;
 }
 
-bool StateStore::peer_state(const std::string& plane_id, plane::model::VehicleState& out) const {
+bool StateStore::peer_state(const std::string& plane_id, plane::common::VehicleState& out) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     const auto it = peers_.find(plane_id);
     if (it == peers_.end()) {
@@ -78,7 +78,7 @@ GcsLinkState StateStore::gcs_link() const {
     return link;
 }
 
-void StateStore::update_own_state(const plane::model::VehicleState& state) {
+void StateStore::update_own_state(const plane::common::VehicleState& state) {
     {
         std::unique_lock<std::shared_mutex> lock(mutex_);
         own_ = state;
@@ -86,7 +86,7 @@ void StateStore::update_own_state(const plane::model::VehicleState& state) {
     event_bus_.publish(events::kOwnStateChanged, state);
 }
 
-void StateStore::update_peer_state(const plane::model::VehicleState& state) {
+void StateStore::update_peer_state(const plane::common::VehicleState& state) {
     {
         std::unique_lock<std::shared_mutex> lock(mutex_);
         peers_[state.planeId] = state;

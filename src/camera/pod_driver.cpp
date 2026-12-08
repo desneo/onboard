@@ -17,8 +17,8 @@ namespace {
 
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-using plane::model::PodCommand;
-using plane::model::PodCommandType;
+using plane::common::PodCommand;
+using plane::common::PodCommandType;
 
 constexpr auto kTelemetryTimeout = 1s;
 constexpr int kMaxFramesPerTick = 64;
@@ -79,7 +79,7 @@ void write_u32(PodFrame& frame, std::size_t offset, std::uint32_t value) {
 }
 
 void populate_gimbal_fields(double yaw, double pitch, double yaw_rate, double pitch_rate,
-                            std::map<std::string, plane::model::PodStateField>& fields) {
+                            std::map<std::string, plane::common::PodStateField>& fields) {
     fields.emplace("俯仰角（°）", pitch);
     fields.emplace("偏航角（°）", yaw);
     fields.emplace("俯仰角速度（°/s）", pitch_rate);
@@ -138,7 +138,7 @@ PodTelemetry decode_shared_fast(const PodFrame& frame, bool auto_lock_from_mode)
 }
 
 void populate_shared_fields(const PodFrame& frame, bool auto_lock_from_mode,
-                            std::map<std::string, plane::model::PodStateField>& fields) {
+                            std::map<std::string, plane::common::PodStateField>& fields) {
     const bool tracking = (frame[4] & 0x01) != 0;
     const int zoom = frame[76] & 0x03;
     const unsigned mode = (frame[76] >> 2) & 0x03;
@@ -563,7 +563,7 @@ class AishengD75Driver final : public MovingPodDriver {
 
     void on_stream_reset() override { stream_parser_.clear(); }
 
-    static void decode_fields(const PodFrame& frame, std::map<std::string, plane::model::PodStateField>& fields) {
+    static void decode_fields(const PodFrame& frame, std::map<std::string, plane::common::PodStateField>& fields) {
         if (!aisheng_frame::valid(frame)) {
             return;
         }
@@ -876,7 +876,7 @@ class JielianA2416aDriver final : public FramePodDriver {
 
     void on_stream_reset() override { stream_parser_.clear(); }
 
-    static void decode_fields(const PodFrame& frame, std::map<std::string, plane::model::PodStateField>& fields) {
+    static void decode_fields(const PodFrame& frame, std::map<std::string, plane::common::PodStateField>& fields) {
         if (!aisheng_frame::valid(frame)) {
             return;
         }
@@ -974,7 +974,7 @@ class ZhongkeD80Driver final : public MovingPodDriver {
 
     void on_stream_reset() override { stream_parser_.clear(); }
 
-    static void decode_fields(const PodFrame& frame, std::map<std::string, plane::model::PodStateField>& fields) {
+    static void decode_fields(const PodFrame& frame, std::map<std::string, plane::common::PodStateField>& fields) {
         if (!zhongke_frame::valid(frame)) {
             return;
         }

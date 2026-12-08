@@ -26,35 +26,35 @@ constexpr auto kTaskAutoLockWarnDelay = 1s;
 constexpr auto kTaskAutoLockWarnPeriod = 1s;
 constexpr std::size_t kCommandQueueLimit = 32;
 
-bool is_rate(const model::PodCommand& command) { return command.type == model::PodCommandType::SetRate; }
+bool is_rate(const common::PodCommand& command) { return command.type == common::PodCommandType::SetRate; }
 
-bool is_stop(const model::PodCommand& command) {
+bool is_stop(const common::PodCommand& command) {
     return is_rate(command) && command.pitchRate_deg_s == 0.0 && command.yawRate_deg_s == 0.0;
 }
 
-bool is_motion_command(const model::PodCommand& command) {
-    return command.type == model::PodCommandType::SetRate || command.type == model::PodCommandType::ZeroPitch ||
-           command.type == model::PodCommandType::ZeroYaw || command.type == model::PodCommandType::SetAngles;
+bool is_motion_command(const common::PodCommand& command) {
+    return command.type == common::PodCommandType::SetRate || command.type == common::PodCommandType::ZeroPitch ||
+           command.type == common::PodCommandType::ZeroYaw || command.type == common::PodCommandType::SetAngles;
 }
 
-bool is_detection_command(const model::PodCommand& command) {
-    return command.type == model::PodCommandType::EnableDetection ||
-           command.type == model::PodCommandType::DisableDetection;
+bool is_detection_command(const common::PodCommand& command) {
+    return command.type == common::PodCommandType::EnableDetection ||
+           command.type == common::PodCommandType::DisableDetection;
 }
 
-bool stops_active_rate_before_apply(const model::PodCommand& command) {
-    return command.type == model::PodCommandType::LockClickTarget ||
-           command.type == model::PodCommandType::AutoLockTarget ||
-           command.type == model::PodCommandType::UnlockTarget ||
-           command.type == model::PodCommandType::EnableElectricLock ||
-           command.type == model::PodCommandType::DisableElectricLock;
+bool stops_active_rate_before_apply(const common::PodCommand& command) {
+    return command.type == common::PodCommandType::LockClickTarget ||
+           command.type == common::PodCommandType::AutoLockTarget ||
+           command.type == common::PodCommandType::UnlockTarget ||
+           command.type == common::PodCommandType::EnableElectricLock ||
+           command.type == common::PodCommandType::DisableElectricLock;
 }
 
-bool cancels_task_auto_lock(const model::PodCommand& command) {
-    return is_motion_command(command) || command.type == model::PodCommandType::LockClickTarget ||
-           command.type == model::PodCommandType::UnlockTarget ||
-           command.type == model::PodCommandType::DisableDetection ||
-           command.type == model::PodCommandType::EnableElectricLock;
+bool cancels_task_auto_lock(const common::PodCommand& command) {
+    return is_motion_command(command) || command.type == common::PodCommandType::LockClickTarget ||
+           command.type == common::PodCommandType::UnlockTarget ||
+           command.type == common::PodCommandType::DisableDetection ||
+           command.type == common::PodCommandType::EnableElectricLock;
 }
 
 struct AutoLockFeedback {
@@ -78,28 +78,28 @@ bool task_auto_lock_confirmed(const std::string& pod_model, bool desired, const 
     return (pod_model == "jielian_a2416a" || pod_model == "zhongke_d80") && !feedback.tracking;
 }
 
-void log_discrete_command(const std::string& pod_model, const model::PodCommand& command) {
+void log_discrete_command(const std::string& pod_model, const common::PodCommand& command) {
     switch (command.type) {
-        case model::PodCommandType::LockClickTarget:
+        case common::PodCommandType::LockClickTarget:
             SPDLOG_INFO("吊舱点选锁定目标: pod_model={} targetX={:.4f} targetY={:.4f}", pod_model, command.targetX,
                         command.targetY);
             break;
-        case model::PodCommandType::AutoLockTarget:
+        case common::PodCommandType::AutoLockTarget:
             SPDLOG_INFO("吊舱自动锁定目标: pod_model={}", pod_model);
             break;
-        case model::PodCommandType::UnlockTarget:
+        case common::PodCommandType::UnlockTarget:
             SPDLOG_INFO("吊舱取消目标锁定: pod_model={}", pod_model);
             break;
-        case model::PodCommandType::EnableDetection:
+        case common::PodCommandType::EnableDetection:
             SPDLOG_INFO("吊舱开启目标检测: pod_model={}", pod_model);
             break;
-        case model::PodCommandType::DisableDetection:
+        case common::PodCommandType::DisableDetection:
             SPDLOG_INFO("吊舱关闭目标检测: pod_model={}", pod_model);
             break;
-        case model::PodCommandType::EnableElectricLock:
+        case common::PodCommandType::EnableElectricLock:
             SPDLOG_INFO("吊舱打开电锁: pod_model={}", pod_model);
             break;
-        case model::PodCommandType::DisableElectricLock:
+        case common::PodCommandType::DisableElectricLock:
             SPDLOG_INFO("吊舱关闭电锁: pod_model={}", pod_model);
             break;
         default:
@@ -206,7 +206,7 @@ void CameraControlModule::stop() {
 
 void CameraControlModule::release() {}
 
-void CameraControlModule::submit_command(const model::PodCommand& command, Clock::time_point received_at) {
+void CameraControlModule::submit_command(const common::PodCommand& command, Clock::time_point received_at) {
     bool took_over_task_gimbal = false;
     bool submitted = false;
     {
@@ -276,8 +276,8 @@ bool CameraControlModule::set_task_gimbal_angles(std::optional<TaskGimbalAngles>
             if (!std::isfinite(angles->yaw_deg) || !std::isfinite(angles->pitch_deg)) {
                 return true;
             }
-            model::PodCommand command;
-            command.type = model::PodCommandType::SetAngles;
+            common::PodCommand command;
+            command.type = common::PodCommandType::SetAngles;
             command.yaw_deg = angles->yaw_deg;
             command.pitch_deg = angles->pitch_deg;
             if (commands_.size() < kCommandQueueLimit) {
@@ -320,8 +320,8 @@ void CameraControlModule::set_task_auto_lock_enabled(bool enabled) {
     wake_.notify_one();
 }
 
-std::optional<model::PodState> CameraControlModule::pod_state() const {
-    std::optional<model::PodState> result;
+std::optional<common::PodState> CameraControlModule::pod_state() const {
+    std::optional<common::PodState> result;
     PodFrame raw_frame;
     PodFieldsDecoder decoder = nullptr;
     std::string control_error;
@@ -381,7 +381,7 @@ void CameraControlModule::worker_loop() {
     bool opened = false;
     const auto send_stop = [&](Clock::time_point now) {
         std::string error;
-        if (!driver_->apply(model::PodCommand{}, now, error)) {
+        if (!driver_->apply(common::PodCommand{}, now, error)) {
             set_control_error(std::move(error));
         }
         active_rate.reset();
@@ -591,9 +591,9 @@ void CameraControlModule::worker_loop() {
         }
 
         if (!task_auto_lock_confirmed_state && opened && last_telemetry && now >= task_auto_lock_next_retry) {
-            model::PodCommand command;
-            command.type = *task_auto_lock_desired ? model::PodCommandType::AutoLockTarget
-                                                   : model::PodCommandType::UnlockTarget;
+            common::PodCommand command;
+            command.type = *task_auto_lock_desired ? common::PodCommandType::AutoLockTarget
+                                                   : common::PodCommandType::UnlockTarget;
             std::string error;
             if (driver_->apply(command, now, error)) {
                 if (!task_auto_lock_command_sent) {
@@ -627,8 +627,8 @@ void CameraControlModule::worker_loop() {
         }
         if (task_auto_lock_pending) {
             std::string error;
-            model::PodCommand unlock;
-            unlock.type = model::PodCommandType::UnlockTarget;
+            common::PodCommand unlock;
+            unlock.type = common::PodCommandType::UnlockTarget;
             if (driver_->apply(unlock, Clock::now(), error)) {
                 SPDLOG_INFO("相机模块停止前已尽力关闭任务自动锁定: pod_model={}", config_.pod_model);
             } else {

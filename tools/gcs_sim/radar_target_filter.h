@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::gcs_sim {
 
@@ -20,14 +20,14 @@ class RadarTargetFilter {
    public:
     explicit RadarTargetFilter(RadarFilterConfig config = {});
 
-    bool update_friendly(const std::string& sender_id, const plane::model::VehicleState& state,
+    bool update_friendly(const std::string& sender_id, const plane::common::VehicleState& state,
                          std::int64_t received_unix_ms, std::string& error);
     bool process_scan(const std::string& payload, std::int64_t now_unix_ms,
-                      std::vector<plane::model::GcsTarget>& out, std::string& error) const;
+                      std::vector<plane::common::GcsTarget>& out, std::string& error) const;
 
    private:
     struct FriendlySample {
-        plane::model::VehicleState state;
+        plane::common::VehicleState state;
         std::int64_t received_unix_ms = 0;
     };
 

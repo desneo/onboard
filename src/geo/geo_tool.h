@@ -1,6 +1,6 @@
 #pragma once
 
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::geo {
 
@@ -8,10 +8,10 @@ namespace plane::geo {
 class GeoCalculator {
    public:
     /// 两点间大地线距离（米）。
-    static double distance_m(const plane::model::GeoPoint& from, const plane::model::GeoPoint& to);
+    static double distance_m(const plane::common::GeoPoint& from, const plane::common::GeoPoint& to);
 
     /// from 到 to 的方位角（度，北 0，顺时针，0–360）。
-    static double bearing_deg(const plane::model::GeoPoint& from, const plane::model::GeoPoint& to);
+    static double bearing_deg(const plane::common::GeoPoint& from, const plane::common::GeoPoint& to);
 };
 
 }  // namespace plane::geo

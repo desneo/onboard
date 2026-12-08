@@ -34,8 +34,8 @@ using plane::camera::PodDriver;
 using plane::camera::PodFrame;
 using plane::camera::PodFrameForwarder;
 using plane::camera::PodTransport;
-using plane::model::PodCommand;
-using plane::model::PodCommandType;
+using plane::common::PodCommand;
+using plane::common::PodCommandType;
 using Clock = std::chrono::steady_clock;
 
 void require(bool condition, const char* detail) {
@@ -1461,7 +1461,7 @@ void test_lazy_fields_decoding() {
                     fast_sample->gimbal.has_value() == full_sample->gimbal.has_value(),
                 "快速解码标量状态与完整解码不一致");
 
-        std::map<std::string, plane::model::PodStateField> lazy_fields;
+        std::map<std::string, plane::common::PodStateField> lazy_fields;
         fast_sample->fields_decoder(fast_sample->raw_frame, lazy_fields);
         require(!full_sample->fields.empty() && lazy_fields == full_sample->fields,
                 "按需调用 fields_decoder 生成的字典与完整解码结果不一致");

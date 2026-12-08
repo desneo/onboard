@@ -20,8 +20,8 @@ bool StateMonitor::init() {
 }
 
 bool StateMonitor::start() {
-    event_bus_.subscribe<plane::model::VehicleState>(
-        events::kOwnStateChanged, [this](const plane::model::VehicleState& state) { on_own_state(state); });
+    event_bus_.subscribe<plane::common::VehicleState>(
+        events::kOwnStateChanged, [this](const plane::common::VehicleState& state) { on_own_state(state); });
     if (config_.is_sim) {
         SPDLOG_INFO("仿真飞机：低电压告警已禁用");
     }
@@ -36,7 +36,7 @@ void StateMonitor::stop() {
 
 void StateMonitor::release() {}
 
-void StateMonitor::on_own_state(const plane::model::VehicleState& state) {
+void StateMonitor::on_own_state(const plane::common::VehicleState& state) {
     if (config_.is_sim) {
         return;
     }
@@ -61,7 +61,7 @@ void StateMonitor::on_own_state(const plane::model::VehicleState& state) {
     }
     if (trigger) {
         SPDLOG_WARN("低电压告警: voltage={:.2f}V threshold={:.2f}V", voltage, threshold);
-        const plane::model::Alert alert{
+        const plane::common::Alert alert{
             "low_voltage",
             "voltage=" + std::to_string(voltage) + "V < threshold=" + std::to_string(threshold) + "V"};
         if (!communication_.sendToStation(plane::communication::OutgoingMessage{alert})) {

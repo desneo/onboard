@@ -57,8 +57,8 @@ void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-plane::model::GcsTarget target(const std::string& track_id, std::int64_t timestamp_ms) {
-    plane::model::GcsTarget value;
+plane::common::GcsTarget target(const std::string& track_id, std::int64_t timestamp_ms) {
+    plane::common::GcsTarget value;
     value.trackId = track_id;
     value.timestamp_ms = timestamp_ms;
     value.geoPos.latitude = 30.1234567;

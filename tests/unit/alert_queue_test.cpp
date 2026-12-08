@@ -42,16 +42,16 @@ int available_port() {
 }
 
 struct Tasks final : plane::task::TaskStateProvider {
-    plane::model::TaskState current_task_state() const override { return {}; }
+    plane::common::TaskState current_task_state() const override { return {}; }
 };
 
 }  // namespace
 
 int main() {
     using namespace plane::communication;
-    using plane::model::Alert;
-    using plane::model::Message;
-    using plane::model::MessageType;
+    using plane::common::Alert;
+    using plane::common::Message;
+    using plane::common::MessageType;
 
     char path[] = "/tmp/plane-alert-queue-XXXXXX";
     require(mkdtemp(path) != nullptr, "无法创建测试临时目录");

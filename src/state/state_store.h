@@ -18,7 +18,7 @@ namespace plane::state {
 /// UAV 状态管理：本机状态直读代理，以及友机与地面站链路的统一存储与查询（ARCHITECTURE §11）。
 class StateStore final : public plane::core::IModule, public StateStoreApi {
    public:
-    using OwnStateProvider = std::function<plane::model::VehicleState()>;
+    using OwnStateProvider = std::function<plane::common::VehicleState()>;
 
     StateStore(plane::core::EventBus& event_bus, const plane::core::AppConfig& config);
     ~StateStore() override;
@@ -32,13 +32,13 @@ class StateStore final : public plane::core::IModule, public StateStoreApi {
     void stop() override;
     void release() override;
 
-    plane::model::VehicleState own_state() const override;
-    std::vector<plane::model::VehicleState> peer_states() const override;
-    bool peer_state(const std::string& plane_id, plane::model::VehicleState& out) const override;
+    plane::common::VehicleState own_state() const override;
+    std::vector<plane::common::VehicleState> peer_states() const override;
+    bool peer_state(const std::string& plane_id, plane::common::VehicleState& out) const override;
     GcsLinkState gcs_link() const override;
 
-    void update_own_state(const plane::model::VehicleState& state) override;
-    void update_peer_state(const plane::model::VehicleState& state) override;
+    void update_own_state(const plane::common::VehicleState& state) override;
+    void update_peer_state(const plane::common::VehicleState& state) override;
     void set_gcs_link_connected(bool connected) override;
 
    private:
@@ -46,8 +46,8 @@ class StateStore final : public plane::core::IModule, public StateStoreApi {
     std::mutex gcs_transition_mutex_;
     mutable std::shared_mutex mutex_;
     OwnStateProvider own_state_provider_;
-    plane::model::VehicleState own_;
-    std::unordered_map<std::string, plane::model::VehicleState> peers_;
+    plane::common::VehicleState own_;
+    std::unordered_map<std::string, plane::common::VehicleState> peers_;
     bool gcs_connected_ = false;
 };
 

@@ -5,7 +5,7 @@
 namespace plane::task {
 
 bool MissionNode::is_route() const {
-    return command_context_ != nullptr && command_context_->type == plane::model::CommandType::Route;
+    return command_context_ != nullptr && command_context_->type == plane::common::CommandType::Route;
 }
 
 std::string MissionNode::action_label() const { return is_route() ? "航线" : "单航点"; }

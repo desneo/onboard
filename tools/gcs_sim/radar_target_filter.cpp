@@ -16,15 +16,15 @@ constexpr double kInvalidAssignmentCost = 1e9;
 
 double deg_to_rad(double value) { return value * kPi / 180.0; }
 
-bool valid_geo(const plane::model::GeoPoint& point) {
+bool valid_geo(const plane::common::GeoPoint& point) {
     return std::isfinite(point.latitude) && std::isfinite(point.longitude) && std::isfinite(point.altitude) &&
            point.latitude >= -90.0 && point.latitude <= 90.0 && point.longitude >= -180.0 && point.longitude <= 180.0;
 }
 
-plane::model::GeoPoint project_position(const plane::model::VehicleState& state, std::int64_t received_unix_ms,
+plane::common::GeoPoint project_position(const plane::common::VehicleState& state, std::int64_t received_unix_ms,
                                         std::int64_t timestamp_ms) {
     const double dt_s = static_cast<double>(timestamp_ms - received_unix_ms) / 1000.0;
-    plane::model::GeoPoint projected = state.geoPos;
+    plane::common::GeoPoint projected = state.geoPos;
     projected.latitude += state.vn_m_s * dt_s / kEarthRadiusM * 180.0 / kPi;
     const double cos_lat = std::max(1e-6, std::fabs(std::cos(deg_to_rad(state.geoPos.latitude))));
     projected.longitude += state.ve_m_s * dt_s / (kEarthRadiusM * cos_lat) * 180.0 / kPi;
@@ -32,7 +32,7 @@ plane::model::GeoPoint project_position(const plane::model::VehicleState& state,
     return projected;
 }
 
-double distance_3d_m(const plane::model::GeoPoint& first, const plane::model::GeoPoint& second) {
+double distance_3d_m(const plane::common::GeoPoint& first, const plane::common::GeoPoint& second) {
     const double lat1 = deg_to_rad(first.latitude);
     const double lat2 = deg_to_rad(second.latitude);
     const double delta_lat = lat2 - lat1;
@@ -113,7 +113,7 @@ std::vector<std::size_t> minimum_assignment(const std::vector<std::vector<double
 
 RadarTargetFilter::RadarTargetFilter(RadarFilterConfig config) : config_(config) {}
 
-bool RadarTargetFilter::update_friendly(const std::string& sender_id, const plane::model::VehicleState& state,
+bool RadarTargetFilter::update_friendly(const std::string& sender_id, const plane::common::VehicleState& state,
                                         std::int64_t received_unix_ms, std::string& error) {
     if (sender_id.empty() || state.planeId.empty() || sender_id != state.planeId || received_unix_ms <= 0 ||
         !valid_geo(state.geoPos) || !std::isfinite(state.vn_m_s) || !std::isfinite(state.ve_m_s) ||
@@ -127,7 +127,7 @@ bool RadarTargetFilter::update_friendly(const std::string& sender_id, const plan
 }
 
 bool RadarTargetFilter::process_scan(const std::string& payload, std::int64_t now_unix_ms,
-                                     std::vector<plane::model::GcsTarget>& out, std::string& error) const {
+                                     std::vector<plane::common::GcsTarget>& out, std::string& error) const {
     out.clear();
     nlohmann::json scan;
     try {
@@ -150,12 +150,12 @@ bool RadarTargetFilter::process_scan(const std::string& payload, std::int64_t no
             return false;
         }
 
-        std::vector<plane::model::GcsTarget> confirmed;
+        std::vector<plane::common::GcsTarget> confirmed;
         for (const auto& track : scan.at("tracks")) {
             if (!track.is_object() || track.value("state", std::string{}) != "confirmed") {
                 continue;
             }
-            plane::model::GcsTarget target;
+            plane::common::GcsTarget target;
             target.trackId = track_id_string(track.at("track_id"));
             target.timestamp_ms = timestamp_ms;
             target.geoPos.latitude = track.at("latitude").get<double>();
@@ -200,7 +200,7 @@ bool RadarTargetFilter::process_scan(const std::string& payload, std::int64_t no
                                               std::vector<double>(assignment_column_count, unmatched_cost));
         std::vector<std::vector<double>> distance(friendlies.size(), std::vector<double>(confirmed.size()));
         for (std::size_t i = 0; i < friendlies.size(); ++i) {
-            const plane::model::GeoPoint projected =
+            const plane::common::GeoPoint projected =
                 project_position(friendlies[i].state, friendlies[i].received_unix_ms, timestamp_ms);
             for (std::size_t j = 0; j < confirmed.size(); ++j) {
                 distance[i][j] = distance_3d_m(projected, confirmed[j].geoPos);

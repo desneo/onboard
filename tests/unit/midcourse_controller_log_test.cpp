@@ -40,10 +40,10 @@ struct AlgorithmCalls {
     bool handover_ready = false;
     plane::algorithm::MidcourseControlMode configured_mode =
         plane::algorithm::MidcourseControlMode::Velocity;
-    plane::algorithm::TwoAxisGimbalControlMode gimbal_mode =
-        plane::algorithm::TwoAxisGimbalControlMode::AngleTrack;
-    std::optional<plane::algorithm::MidcourseVehicleState> last_gimbal_vehicle;
-    std::optional<plane::algorithm::TwoAxisGimbalState> last_gimbal_state;
+    plane::common::TwoAxisGimbalControlMode gimbal_mode =
+        plane::common::TwoAxisGimbalControlMode::AngleTrack;
+    std::optional<plane::common::EgoState> last_gimbal_vehicle;
+    std::optional<plane::common::TwoAxisGimbalState> last_gimbal_state;
     std::string last_seeker_ini_path;
     std::optional<plane::algorithm::MidcourseSeekerType> last_seeker_type;
     std::string last_midcourse_ini_path;
@@ -106,10 +106,10 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool return_to_launch(std::string&) override { return true; }
     bool hold(std::string&) override { return true; }
     bool stop_motor(std::string&) override { return true; }
-    bool goto_waypoint(const plane::model::GeoPoint&, std::string&) override { return true; }
-    bool execute_route(const std::vector<plane::model::GeoPoint>&, std::string&) override { return true; }
-    std::optional<plane::model::NedVelocity> last_velocity;
-    bool set_ned_velocity(const plane::model::NedVelocity& velocity, std::string& error) override {
+    bool goto_waypoint(const plane::common::GeoPoint&, std::string&) override { return true; }
+    bool execute_route(const std::vector<plane::common::GeoPoint>&, std::string&) override { return true; }
+    std::optional<plane::common::NedVelocity> last_velocity;
+    bool set_ned_velocity(const plane::common::NedVelocity& velocity, std::string& error) override {
         last_velocity = velocity;
         ++velocity_calls;
         operations.emplace_back("setpoint");
@@ -119,7 +119,7 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
         }
         return true;
     }
-    bool set_ned_velocity_acceleration(const plane::algorithm::VelocityAccelerationCommand&, double,
+    bool set_ned_velocity_acceleration(const plane::common::VelocityCommand&, double,
                                        std::string&) override {
         throw std::runtime_error("中制导速度控制不应下发加速度前馈");
     }
@@ -158,8 +158,8 @@ class FakeCamera final : public plane::camera::CameraControlApi {
    public:
     explicit FakeCamera(std::vector<std::string>& operations) : operations_(operations) {}
 
-    void submit_command(const plane::model::PodCommand&, std::chrono::steady_clock::time_point) override {}
-    std::optional<plane::model::PodState> pod_state() const override { return std::nullopt; }
+    void submit_command(const plane::common::PodCommand&, std::chrono::steady_clock::time_point) override {}
+    std::optional<plane::common::PodState> pod_state() const override { return std::nullopt; }
     std::optional<plane::camera::PodGimbalState> gimbal_state() const override { return state; }
     bool tracking_valid() const override { return tracking; }
     void begin_task_gimbal_control() override {
@@ -200,18 +200,18 @@ class FakeCamera final : public plane::camera::CameraControlApi {
 
 class FakeStateStore final : public plane::state::StateStoreApi {
    public:
-    plane::model::VehicleState value;
-    plane::model::VehicleState own_state() const override { return value; }
-    std::vector<plane::model::VehicleState> peer_states() const override { return {}; }
-    bool peer_state(const std::string&, plane::model::VehicleState&) const override { return false; }
+    plane::common::VehicleState value;
+    plane::common::VehicleState own_state() const override { return value; }
+    std::vector<plane::common::VehicleState> peer_states() const override { return {}; }
+    bool peer_state(const std::string&, plane::common::VehicleState&) const override { return false; }
     plane::state::GcsLinkState gcs_link() const override { return {}; }
-    void update_own_state(const plane::model::VehicleState& state) override { value = state; }
-    void update_peer_state(const plane::model::VehicleState&) override {}
+    void update_own_state(const plane::common::VehicleState& state) override { value = state; }
+    void update_peer_state(const plane::common::VehicleState&) override {}
     void set_gcs_link_connected(bool) override {}
 };
 
-plane::model::GcsTarget target(int index) {
-    plane::model::GcsTarget value;
+plane::common::GcsTarget target(int index) {
+    plane::common::GcsTarget value;
     value.trackId = "log-target";
     value.timestamp_ms = 1'800'000'000'000LL + index * 1000LL;
     value.geoPos.latitude = 30.0 + index * 0.00001;
@@ -313,8 +313,9 @@ bool MidcourseAlgorithm::initSeekerFromIni(const std::string& ini_path, Midcours
     return true;
 }
 
-bool MidcourseAlgorithm::initFromIni(const std::vector<TargetMeasurement>& history, const plane::model::GeoPoint&,
-                                     const std::string& ini_path, double update_dt_s, std::string& error) {
+bool MidcourseAlgorithm::initFromIni(const std::vector<plane::common::TargetMeasurement>& history,
+                                     const plane::common::GeoPoint&, const std::string& ini_path, double update_dt_s,
+                                     std::string& error) {
     require(history.size() == 20, "日志测试初始化未获得完整 20 帧历史");
     ++algorithm_calls.init;
     impl_->mode = algorithm_calls.configured_mode;
@@ -325,35 +326,41 @@ bool MidcourseAlgorithm::initFromIni(const std::vector<TargetMeasurement>& histo
     return true;
 }
 
-bool MidcourseAlgorithm::updateTarget(const TargetMeasurement&, std::string& error) {
+bool MidcourseAlgorithm::updateTarget(const plane::common::TargetMeasurement&, std::string& error) {
     ++algorithm_calls.update_target;
     error.clear();
     return true;
 }
 
-bool MidcourseAlgorithm::update(const MidcourseVehicleState&, MidCourseOutput& output, std::string& error) {
+bool MidcourseAlgorithm::update(const plane::common::EgoState&, MidcourseOutput& output, std::string& error) {
     ++algorithm_calls.update;
     test_now_ms += algorithm_calls.update_advance_ms;
     if (algorithm_calls.fail_update) {
         error = "测试注入的算法原始错误";
         return false;
     }
-    output.cmd.mode = impl_->mode;
     if (impl_->mode == MidcourseControlMode::VelocityAcceleration ||
         impl_->mode == MidcourseControlMode::Velocity) {
-        VelocityAccelerationCommand command{0.009278524384440798, 0.27982782173076415,
-                                            0.013101633880611299,
-                                            impl_->mode == MidcourseControlMode::Velocity ? 0.0 : 0.006265106536505695,
-                                            impl_->mode == MidcourseControlMode::Velocity ? 0.0 : 0.4904096053615025,
-                                            impl_->mode == MidcourseControlMode::Velocity ? 0.0 : -0.0014927602889805757,
-                                            std::nullopt};
-        if (!algorithm_calls.omit_yaw) command.yaw_rad = 1.5376504939768798;
-        output.cmd.value = command;
+        plane::common::VelocityCommand command;
+        command.vn_m_s = 0.009278524384440798;
+        command.ve_m_s = 0.27982782173076415;
+        command.vd_m_s = 0.013101633880611299;
+        if (impl_->mode == MidcourseControlMode::VelocityAcceleration) {
+            command.accel_feedforward_m_s2 =
+                std::array<double, 3>{0.006265106536505695, 0.4904096053615025, -0.0014927602889805757};
+        }
+        if (!algorithm_calls.omit_yaw) {
+            command.yaw.mode = plane::common::YawMode::Angle;
+            command.yaw.yaw_rad = 1.5376504939768798;
+        }
+        output.command.mode = plane::common::ControlMode::Velocity;
+        output.command.value = command;
     } else {
-        AttitudeCommand command;
+        plane::common::AttitudeCommand command;
         command.quat_body_to_ned = {0.70710678, -0.00001, 0.0, 0.70710678};
-        command.thrust_body = {-0.0001, 0.0, 0.34567};
-        output.cmd.value = command;
+        command.thrust_normalized = 0.34567;
+        output.command.mode = plane::common::ControlMode::Attitude;
+        output.command.value = command;
     }
     output.eta_seconds = 41.447048715550814;
     output.following = algorithm_calls.following;
@@ -363,8 +370,9 @@ bool MidcourseAlgorithm::update(const MidcourseVehicleState&, MidCourseOutput& o
     return true;
 }
 
-bool MidcourseAlgorithm::updateGimbal(const MidcourseVehicleState& vehicle, const TwoAxisGimbalState& state,
-                                      TwoAxisGimbalCommand& output, std::string& error) {
+bool MidcourseAlgorithm::updateGimbal(const plane::common::EgoState& vehicle,
+                                      const plane::common::TwoAxisGimbalState& state,
+                                      plane::common::TwoAxisGimbalCommand& output, std::string& error) {
     ++algorithm_calls.update_gimbal;
     algorithm_calls.last_gimbal_vehicle = vehicle;
     algorithm_calls.last_gimbal_state = state;
@@ -387,11 +395,11 @@ bool MidcourseAlgorithm::getTelemetry(MidcourseTelemetry& output, std::string& e
     }
     output = MidcourseTelemetry{};
     output.seq = static_cast<std::uint32_t>(algorithm_calls.update);
-    output.ned_origin = {39.9, 116.3, 0.0F, 50.0F};
+    output.ned_origin = {39.9, 116.3, 50.0F, 0.0F};
     output.target_age_s = 0.25;
     output.phase = MidcoursePhase::TrajectoryTracking;
     output.handover_feasible = true;
-    output.handover_geo = {39.905, 116.302, 80.0F, 130.0F};
+    output.handover_geo = {39.905, 116.302, 130.0F, 80.0F};
     output.handover_vel_ned_m_s = {12.5, -3.5, -1.0};
     output.handover_t_h_s = 18.0;
     output.eta_s = 11.5;
@@ -515,16 +523,17 @@ int main() {
                     sink->matching("::updateTarget 输出:").size() == 2,
                 "updateTarget 日志不应跟随 update 降频");
         const auto velocity_output = sink->matching("::update 输出:").front().text;
-        require_fields(velocity_output, {"mode=Velocity", "VelocityAccelerationCommand{", "vn_m_s=0.01",
-                                        "ve_m_s=0.28", "vd_m_s=0.01", "an_m_s2=0.00", "ae_m_s2=0.00", "ad_m_s2=0.00",
-                                        "yaw_rad=1.54", "eta_seconds=41.45", "following=false",
+        require_fields(velocity_output, {"mode=Velocity", "VelocityCommand{", "vn_m_s=0.01",
+                                        "ve_m_s=0.28", "vd_m_s=0.01", "accel_feedforward_m_s2=nullopt",
+                                        "yaw={mode=Angle yaw_rad=1.54}", "eta_seconds=41.45", "following=false",
                                         "terminal_confirmed=false", "handover_ready=false", "返回值=true", "error="});
         require(flight.last_velocity &&
                     std::abs(flight.last_velocity->yaw_deg - 1.5376504939768798 * 180.0 / kTestPi) < 1e-6,
                 "Velocity 模式未按期望航向换算后下发纯速度");
         require(velocity_output.find("-0.00") == std::string::npos, "两位小数日志不应保留负零");
         require_fields(sink->matching("::update 输入:").front().text,
-                       {"geoPos={latitude=-30.123457 longitude=120.000000 height=20.0 altitude=300.0}", "startPos={latitude=",
+                       {"geo_pos={latitude=-30.123457 longitude=120.000000 height=20.0 altitude=300.0}",
+                        "ned_origin={latitude=",
                         "vn_m_s=7.12", "ve_m_s=0.00", "vd_m_s=10.00", "yaw_rad=0.73",
                         "quat_body_to_ned=["});
         const auto gimbal_outputs = sink->matching("MidcourseAlgorithm::updateGimbal 输出:");
@@ -559,7 +568,7 @@ int main() {
         require_fields(sink->matching("::update 输出:").back().text,
                        {"mode=Attitude", "AttitudeCommand{",
                         "quat_body_to_ned=[0.7071, 0.0000, 0.0000, 0.7071]",
-                        "thrust_body=[0.000, 0.000, 0.346]", "返回值=true"});
+                        "thrust_normalized=0.346", "返回值=true"});
 
         // 上次记录后仅经过 1 毫秒，update 失败仍须立即成对记录原始错误。
         algorithm_calls.fail_update = true;
@@ -678,7 +687,7 @@ int main() {
         algorithm_calls.fail_get_telemetry = false;
 
         // Hold 只清理待发任务角度，updateGimbal 失败只告警且不影响飞行控制。
-        algorithm_calls.gimbal_mode = plane::algorithm::TwoAxisGimbalControlMode::Hold;
+        algorithm_calls.gimbal_mode = plane::common::TwoAxisGimbalControlMode::Hold;
         const int gimbal_before_hold = algorithm_calls.update_gimbal;
         const int flight_before_hold = flight.velocity_calls + flight.attitude_calls;
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
@@ -686,7 +695,7 @@ int main() {
                     flight.velocity_calls + flight.attitude_calls == flight_before_hold + 1,
                 "Hold 未清除任务角度或影响了飞行中制导");
 
-        algorithm_calls.gimbal_mode = plane::algorithm::TwoAxisGimbalControlMode::AngleTrack;
+        algorithm_calls.gimbal_mode = plane::common::TwoAxisGimbalControlMode::AngleTrack;
         algorithm_calls.fail_update_gimbal = true;
         const auto gimbal_warn_before = sink->matching("MidcourseAlgorithm::updateGimbal 输出:").size();
         const int flight_before_gimbal_failure = flight.velocity_calls + flight.attitude_calls;

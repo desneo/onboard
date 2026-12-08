@@ -4,14 +4,14 @@
 #include <string>
 #include <string_view>
 
-#include "message.h"
+#include "model/message.h"
 
 namespace plane::task {
 
 /// 引擎执行结果（M5 发布，Scheduler 消费）。
 struct TaskEngineResult {
     std::uint64_t execution_id = 0;
-    plane::model::TaskStatus status = plane::model::TaskStatus::None;
+    plane::common::TaskStatus status = plane::common::TaskStatus::None;
     std::string detail;
     std::string currentBehaviorTree{};
     std::string currentNode{};

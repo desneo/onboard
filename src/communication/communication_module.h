@@ -46,7 +46,7 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
     bool sendToPlane(const std::string& plane_id, const OutgoingMessage& message) override;
     bool sendToAll(const OutgoingMessage& message) override;
 
-    bool queryAgent(const std::string& agent_id, plane::model::Message& reply, std::string& error,
+    bool queryAgent(const std::string& agent_id, plane::common::Message& reply, std::string& error,
                     int timeout_ms = 2000) override;
 
    private:
@@ -64,16 +64,16 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
     };
 
     void enqueue_wire(std::string raw, bool unicast);
-    bool enqueue_alert(const plane::model::Alert& alert);
-    plane::model::AgentInfo agent_info() const;
+    bool enqueue_alert(const plane::common::Alert& alert);
+    plane::common::AgentInfo agent_info() const;
     void on_peer_liveliness(const std::string& key_expr, bool online);
     void on_station_liveliness(const std::string& key_expr, bool online);
     void worker_loop();
     void on_wire_message(const IncomingMessage& incoming);
-    void handle_envelope(const plane::model::Message& envelope, const IncomingMessage& incoming);
-    bool remember_flight_control(const plane::model::Message& envelope);
-    void handle_pod_command(const plane::model::Message& envelope, const IncomingMessage& incoming);
-    void handle_ack(const plane::model::Message& envelope);
+    void handle_envelope(const plane::common::Message& envelope, const IncomingMessage& incoming);
+    bool remember_flight_control(const plane::common::Message& envelope);
+    void handle_pod_command(const plane::common::Message& envelope, const IncomingMessage& incoming);
+    void handle_ack(const plane::common::Message& envelope);
     void report_states();
     void check_pending();
     bool send_message(const std::string& topic, const OutgoingMessage& message);
@@ -97,7 +97,7 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
     std::condition_variable rx_cv_;
     std::deque<IncomingMessage> rx_queue_;
     // 与接收队列共用唤醒机制；初始化后接收启动早期诊断，停止后拒绝入队。
-    std::deque<plane::model::Alert> alert_queue_;
+    std::deque<plane::common::Alert> alert_queue_;
     bool accepting_alerts_ = false;
     bool diagnostic_subscribed_ = false;
     std::deque<std::pair<std::string, std::string>> recent_pod_commands_;

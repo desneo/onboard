@@ -9,7 +9,7 @@
 #include "communication/serialization.h"
 
 int main() {
-    plane::model::VehicleState source;
+    plane::common::VehicleState source;
     assert(!source.inair);
     source.planeId = "uav1";
     source.inair = true;
@@ -26,7 +26,7 @@ int main() {
     assert(payload.find("\"inair\":true") != std::string::npos);
     assert(payload.find("cameraAngle_") == std::string::npos);
 
-    plane::model::VehicleState decoded;
+    plane::common::VehicleState decoded;
     assert(plane::communication::from_payload(payload, decoded, error));
     assert(decoded.planeId == "uav1");
     assert(decoded.inair);
@@ -71,7 +71,7 @@ int main() {
         "trackId":"target-7","geoPos":{"latitude":30.1,"longitude":120.2,"altitude":321},
         "timestamp_ms":1800000000123
     })";
-    plane::model::GcsTarget decoded_target;
+    plane::common::GcsTarget decoded_target;
     assert(plane::communication::from_payload(target_payload, decoded_target, error));
     assert(decoded_target.trackId == "target-7");
     assert(decoded_target.timestamp_ms == 1'800'000'000'123LL);

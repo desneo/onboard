@@ -14,8 +14,8 @@ namespace {
 
 constexpr double kMetersPerLatitudeDegree = 111319.49079327357;
 
-plane::model::VehicleState friendly(const std::string& id, double north_m, double vn_m_s = 0.0) {
-    plane::model::VehicleState state;
+plane::common::VehicleState friendly(const std::string& id, double north_m, double vn_m_s = 0.0) {
+    plane::common::VehicleState state;
     state.planeId = id;
     state.geoPos.latitude = 30.0 + north_m / kMetersPerLatitudeDegree;
     state.geoPos.longitude = 120.0;
@@ -42,7 +42,7 @@ std::string scan(std::int64_t timestamp_ms, std::vector<nlohmann::json> tracks) 
         .dump();
 }
 
-bool contains_id(const std::vector<plane::model::GcsTarget>& targets, const std::string& id) {
+bool contains_id(const std::vector<plane::common::GcsTarget>& targets, const std::string& id) {
     return std::any_of(targets.begin(), targets.end(), [&](const auto& target) { return target.trackId == id; });
 }
 
@@ -53,7 +53,7 @@ int main() {
     using plane::gcs_sim::RadarTargetFilter;
 
     constexpr std::int64_t kTime = 1'800'000'000'000LL;
-    std::vector<plane::model::GcsTarget> output;
+    std::vector<plane::common::GcsTarget> output;
     std::string error;
 
     RadarTargetFilter no_state;
