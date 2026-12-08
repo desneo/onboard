@@ -1,10 +1,14 @@
 #include <spdlog/sinks/base_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -289,17 +293,67 @@ class FakeCamera final : public plane::camera::CameraControlApi {
     const BlockedFlightControl* flight_;
 };
 
+struct TempAlgorithmIni {
+    TempAlgorithmIni() {
+        char tmpl[] = "/tmp/plane-task-monitor-XXXXXX";
+        char* created = mkdtemp(tmpl);
+        require(created != nullptr, "创建任务监测测试临时目录失败");
+        dir = created;
+        seeker_path = dir + "/aisheng-d75.ini";
+        midcourse_path = dir + "/midcourse_algorithm.ini";
+        {
+            std::ofstream seeker(seeker_path);
+            seeker << "[seeker]\n"
+                      "mount_yaw_deg = 0.0\n"
+                      "mount_pitch_deg = 90.0\n"
+                      "az_min_deg = -60.0\n"
+                      "az_max_deg = 60.0\n"
+                      "el_min_deg = -80.0\n"
+                      "el_max_deg = 30.0\n"
+                      "az_rate_max_deg_s = 60.0\n"
+                      "el_rate_max_deg_s = 60.0\n"
+                      "state_timeout_s = 0.1\n";
+            require(static_cast<bool>(seeker), "写入测试导引头 INI 失败");
+        }
+        {
+            std::ofstream midcourse(midcourse_path);
+            midcourse << "[midcourse_algorithm]\n"
+                         "max_horizontal_speed_m_s = 20.0\n"
+                         "max_climb_speed_m_s = 5.0\n"
+                         "max_descent_speed_m_s = 5.0\n"
+                         "vehicle_mass_kg = 5.0\n"
+                         "max_thrust_n = 269.0\n"
+                         "cmd_accel_max_m_s2 = 5.0\n"
+                         "target_invalid_grace_s = 3.0\n"
+                         "control_output_mode = Velocity\n"
+                         "hover_brake_accel_m_s2 = 5.0\n"
+                         "yaw_mode = 1\n"
+                         "yaw_rate_max_deg_s = 30.0\n"
+                         "enable_internal_terminal_confirmation = false\n";
+            require(static_cast<bool>(midcourse), "写入测试中制导 INI 失败");
+        }
+    }
+
+    ~TempAlgorithmIni() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    std::string dir;
+    std::string seeker_path;
+    std::string midcourse_path;
+};
+
 struct Fixture {
     explicit Fixture(bool armed, bool in_air = false)
         : flight(armed, in_air), targets(events, config), camera(&flight),
           engine(events, config, flight, states, params, targets, camera) {
         config.bt_update_rate_hz = 100;
         config.pod_model = "aisheng-d75";
-        config.gimbal_degrees = plane::core::TwoAxisGimbalDegreesConfig{0.0, 90.0, -60.0, 60.0, -80.0, 30.0,
-                                                                        60.0, 60.0, 0.1};
+        config.seeker_config_file = ini_files.seeker_path;
+        config.midcourse_config_file = ini_files.midcourse_path;
         config.midcourse_target_history_size = 20;
         config.midcourse_target_timeout_ms = 5000;
-        config.midcourse_algorithm.update_dt_s = 0.05;
         events.subscribe<plane::task::TaskEngineResult>(
             plane::task::events::kEngineResult, [this](const plane::task::TaskEngineResult& result) {
                 {
@@ -348,6 +402,7 @@ struct Fixture {
     }
 
     plane::core::AppConfig config;
+    TempAlgorithmIni ini_files;
     plane::core::EventBus events;
     BlockedFlightControl flight;
     FakeStateStore states;

@@ -60,9 +60,12 @@ Camera Control 管理吊舱生命周期和命令调度，按 `pod_model` 选择 
 中制导通过 common 中的唯一公共接口
 直接链接 `libmidcourse_alg.so`，不通过 Plugin Management 或 Pluma 加载。构建及运行不依赖
 OpenCV、RGA、Pluma 或 RKNN。
-Midcourse Controller 在算法初始化前按 `pod_model` 设置内部 `MidcourseSeekerType`：捷联使用
-`Strapdown`，艾晟和中科使用 `TwoAxisGimbal`，不从 INI 读取该类型。配置文件的两轴安装角与机械限位
-使用 deg，角速度使用 deg/s；控制器在算法初始化前换算为 rad 和 rad/s，供交班候选规划和角度跟踪使用。
+Midcourse Controller 在中制导会话首拍（等待 N 帧雷达历史前）按 `pod_model` 确定 `MidcourseSeekerType`：捷联 `jielian_a2416a` 为
+`Strapdown`，艾晟 `aisheng-d75` 和中科 `zhongke_d80` 为 `TwoAxisGimbal`；两轴型号调用 `MidcourseAlgorithm::initSeekerFromIni`
+加载 `<seeker_config_dir>/<pod_model>.ini` 的 `[seeker]` 节（由算法库内部解析度数/秒制参数并换算为 rad 与 rad/s，供交班候选规划和角度跟踪使用），
+捷联型号不调用 `initSeekerFromIni`（算法默认捷联式）。收齐本次任务 N 帧严格递增雷达历史后，控制器以行为树 tick 周期
+`update_dt_s = 1.0 / tree_update_rate_hz` 调用 `MidcourseAlgorithm::initFromIni` 加载随包打包的 `lib/midcourse_algorithm.ini`
+（`[midcourse_algorithm]` 节），机载不维护算法与平台参数的字段映射，也不从飞控参数缓存覆盖算法限值。
 每个留在中制导的成功 `update` 后，若未发生人工机械接管且导引头未处于有效跟踪状态，控制器使用本机
 body→NED 四元数和实际吊舱反馈调用 `updateGimbal()` 并下发任务 `SetAngles`（不退出自动锁定）；导引头处于有效跟踪状态时
 暂停调用并清除待发任务角度，丢目标后立即恢复；Camera Control 只保留最新任务角度，工作线程下发前二次校验跟踪状态，
@@ -82,7 +85,7 @@ Midcourse Controller 通过 Camera Control 声明任务自动锁定期望：按 
 | Communication | Zenoh 收发、报文序列化、确认重试和状态上报 |
 | UAV State Management | 本机、友机和地面站链路的最新状态 |
 | StateMonitor | 安全状态监测和告警 |
-| Flight Control | PX4/MAVSDK 连接、遥测、连接后参数预读缓存、飞行动作、Offboard 下发及末制导 MAVLink 状态／命令适配 |
+| Flight Control | PX4/MAVSDK 连接、遥测、连接后四项 PX4 参数预读诊断缓存、飞行动作、Offboard 下发及末制导 MAVLink 状态／命令适配 |
 | Task Scheduler | Task 与独立 Command 的唯一仲裁者 |
 | Task Execution Engine | 创建并运行任务树和指令树 |
 | Target Management | 雷达／地面站目标的最新值与按配置保留的严格递增历史 |
@@ -219,11 +222,9 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 | `src/target` | 地面站目标存储 |
 | `src/camera` | 相机控制能力 |
 | `src/geo` | 地理计算封装 |
-| `config` | 默认运行配置与机群部署预置 |
+| `config` | 默认运行配置（`plane.ini`、`zenoh.json5`）、两轴导引头静态参数（`seekers/*.ini`）与机群部署预置（`profiles/*.ini`） |
 | `tests/fleet.ini` | `fleetctl.py` 的测试环境清单 |
-| `tests/contract` | 插件和外部接口契约测试 |
-| `tests/integration` | 进程及配置集成测试 |
-| `tests/fixtures` | 测试配置 |
+| `tests/unit` | 模块、协议、配置及部署工具单元测试 |
 | `tests/harness` | 测试公共脚本 |
 | `scripts` | 源码树中的程序启停脚本；打包后复制到运行目录根部 |
 | `tools` | 打包和辅助工具 |
@@ -238,6 +239,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 | `../common/common_include` | 跨工程报文、地理类型和插件接口 |
 | `../../../3rdparty/common` | 本地预编译第三方库 |
 | `../algorithm/midcourse_alg/build/libmidcourse_alg.so` | 中制导 AArch64 预编译动态库；消费方公共接口引用 common |
+| `../algorithm/midcourse_alg/config/midcourse_algorithm.ini` | 随包打包至 `lib/midcourse_algorithm.ini` 的中制导共享配置 |
 
 禁止使用 `find /`、全盘 `rg` 或类似方式扫描工程外目录。需要确认公共定义时直接读取上述准确路径；若检索意外命中其他外部路径，应停止并说明。
 
@@ -256,10 +258,11 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 
 ## 6. 生命周期与并发
 
-- Core Runtime 从 `config/plane.ini` 加载通用运行参数，要求 `[deployment].profile` 存在且非空。
+- Core Runtime 从 `config/plane.ini` 加载通用运行参数（不包含 `[midcourse_algorithm]` 节），要求 `[deployment].profile` 存在且非空，
+  并校验 `[midcourse].algorithm_config_file`（默认 `lib/midcourse_algorithm.ini`）可读且含 `[midcourse_algorithm]` 节。
   按本机 IPv4 在预置中唯一匹配飞机 ID、板卡 IP、飞控和吊舱配置，生成 Zenoh TCP 端点。
-  两轴型号从 `[deployment].gimbal_config_file` 指向的 INI 文件读取 `pod_model` 同名章节；
-  捷联不读取云台参数，缺少两轴型号参数时配置加载失败。
+  两轴型号（`aisheng-d75`、`zhongke_d80`）通过 `[deployment].seeker_config_dir` 自动解析 `<seeker_config_dir>/<pod_model>.ini`
+  并校验文件可读且含 `[seeker]` 节；捷联 `jielian_a2416a` 不要求也不读取导引头 INI 文件。
   Core Runtime 以有效飞控地址计算仿真判定，并将同一份 `AppConfig` 交给各模块。
   `AppConfig` 保留模块需要的有效配置字段，身份和连接信息仅由预置填充；配置加载失败时不替换原配置。
 - Runtime 按注册顺序执行 `init/start`，按逆序执行 `stop/release`。
@@ -274,8 +277,11 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
   `[warn]`、`[error]` 自动立即刷新，`TaskScheduler::report_finished` 在统一结束摘要后主动刷新，
   覆盖 Task、Command、自检的成功、失败和中止。刷新使用 `fflush`，不调用 `fsync`。
   配置加载后应用实际周期；日志重新初始化前先停止并回收旧刷新线程，正常退出前刷新剩余日志。
-- Flight Control 在飞控连接建立后读取并缓存通用 PX4 飞控系统参数；断连使缓存失效，重连后后台重读。
-  中制导默认从 `[midcourse_algorithm]` 取规划限值，`use_px4_limits = true` 时从缓存取值。
+- Flight Control 在飞控连接建立后后台读取并缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX`
+  四项 PX4 飞控系统参数并输出中文诊断日志（键名保持 PX4 原名）；断连使缓存失效，重连后后台重读。
+- Midcourse Controller 在中制导会话首拍对两轴型号调用 `MidcourseAlgorithm::initSeekerFromIni` 加载导引头 `[seeker]` 配置；
+  收齐本次任务 N 帧严格递增雷达历史后，以行为树 tick 周期 `update_dt_s = 1.0 / tree_update_rate_hz` 调用
+  `MidcourseAlgorithm::initFromIni` 加载算法 INI 并覆盖同名周期。
 - 中制导每个 BT tick 先调用 `MidcourseAlgorithm::update`，下发飞控指令并检查是否正式交班进入末制导。
   若继续留在中制导，`TwoAxisGimbal` 在未人工接管且导引头未处于有效跟踪状态时，将实际 roll/pitch/yaw 组成
   body→NED 四元数，将吊舱反馈由 deg／deg/s 转换为 rad／rad/s 并调用 `updateGimbal()`；`AngleTrack` 的
@@ -357,7 +363,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 
 ## 8. 验证与交付
 
-- 部署统一采用全量运行包，程序、动态库、启停脚本、主配置、导引头参数文件、Zenoh 原生配置和全部部署预置
+- 部署统一采用全量运行包，程序、`lib/`（核心动态库与 `lib/midcourse_algorithm.ini`）、启停与服务脚本、主配置、`config/seekers/*.ini` 导引头参数文件、Zenoh 原生配置和全部部署预置
   均以本次包为唯一来源。部署配置只能从包内生成，不读取、合并或继承板端旧配置，
   不为旧版本、旧格式或旧板端配置增加迁移及兼容路径。
 - 部署前必须校验完整运行包及其配置引用；`deployment.profile` 必须非空，
@@ -406,7 +412,7 @@ EventBus 的发布同步执行订阅回调；诊断回调只负责轻量入队�
 | 感知帧模型 | 消费最新帧，不积压旧帧 |
 | 地理计算 | 统一封装 GeographicLib |
 | GCS 目标历史 | 按 `midcourse.target_history_size` 为每个目标全局保留最近 N 条；Midcourse 初始化仅使用本次会话进入后重新收到的 N 条 |
-| 中制导集成 | 引用 `common_include/algorithm/midcourse_alg.h`，直连带 SONAME 的 `libmidcourse_alg.so`，不使用 Pluma |
+| 中制导集成 | 引用 `common_include/algorithm/midcourse_alg.h`，直连带 SONAME 的 `libmidcourse_alg.so`（不使用 Pluma）；随包分发 `lib/midcourse_algorithm.ini` 与 `config/seekers/*.ini`，通过 `initSeekerFromIni` 与 `initFromIni` 由算法库直接解析参数 |
 | 中制导输出 | 读取 `MidCourseOutput`，`Velocity` 与 `VelocityAcceleration` 均下发纯 NED 速度与航向（无加速度前馈），`Attitude` 下发姿态与推力 Offboard；飞控层转换单位及 MAVSDK 设定值格式，先发设定值再启动 Offboard |
 | 导引头规划边界 | 机载按 `pod_model` 将捷联映射为 `Strapdown`、艾晟和中科映射为 `TwoAxisGimbal`；平台式在中制导期间按导引头有效跟踪状态暂停或恢复 `updateGimbal()`（未跟踪或丢目标时持续以任务 `SetAngles` 保持目标在视野中，不退出自动锁定）；首次满足 `midcourse.handover_signal`（默认 `handover_ready`，可选 `following`）时声明任务自动锁定；完整交班条件须同时满足配置信号与当前连接内有效的飞控准备状态，正式进入末制导时停止任务云台控制 |
 | 末制导交互 | 标准 MAVLink `TUNNEL` 承载最小状态和命令；飞控算法通过专用 uORB 解耦，SITL 模拟模块使用相同契约 |

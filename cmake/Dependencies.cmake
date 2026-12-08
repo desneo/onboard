@@ -7,6 +7,9 @@ set(PLANE_COMMON_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../common/common_include"
 set(PLANE_MIDCOURSE_ALG_LIBRARY
     "${CMAKE_SOURCE_DIR}/../algorithm/midcourse_alg/build/libmidcourse_alg.so"
     CACHE FILEPATH "中制导算法 aarch64 动态库")
+set(PLANE_MIDCOURSE_ALG_CONFIG
+    "${CMAKE_SOURCE_DIR}/../algorithm/midcourse_alg/config/midcourse_algorithm.ini"
+    CACHE FILEPATH "中制导算法共享 INI 配置文件")
 set(_plane_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
 if(NOT _plane_target_arch MATCHES "^(aarch64|arm64|ARM64)$")
   if(CMAKE_CXX_COMPILER_TARGET MATCHES "^(aarch64|arm64|ARM64)")
@@ -104,6 +107,9 @@ target_compile_features(plane_common_include INTERFACE cxx_std_17)
 
 if(NOT EXISTS "${PLANE_MIDCOURSE_ALG_LIBRARY}")
   message(FATAL_ERROR "缺少中制导算法库: ${PLANE_MIDCOURSE_ALG_LIBRARY}")
+endif()
+if(NOT EXISTS "${PLANE_MIDCOURSE_ALG_CONFIG}")
+  message(FATAL_ERROR "缺少中制导算法配置文件: ${PLANE_MIDCOURSE_ALG_CONFIG}")
 endif()
 add_library(plane_midcourse_alg SHARED IMPORTED GLOBAL)
 set_target_properties(plane_midcourse_alg PROPERTIES

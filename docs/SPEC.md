@@ -61,7 +61,7 @@
 - 同一机群的板卡须能共用一份运行包和主配置。主配置的 `[deployment].profile` 必填且非空，
   随包默认选择场景 02 的 D75 平台式导引头（艾晟 `aisheng-d75`，安装直径 75 mm）仿真预置。只运行一架飞机时，也使用包含该飞机的预置。
 - 每次部署以完整运行包为唯一来源，部署配置从包内生成，预置须以包内相对路径引用实际随包文件。
-  部署不读取或继承板端已有配置；程序、动态库、脚本、主配置、Zenoh 原生配置和全部预置全量同步，
+  部署不读取或继承板端已有配置；程序、`lib/`（核心动态库与 `lib/midcourse_algorithm.ini`）、脚本、主配置、`config/seekers/*.ini`、Zenoh 原生配置和全部预置全量同步，
   包外遗留部署文件删除，只保留运行目录的 `logs/` 及其中的 core。回退备份不作为配置来源。
 - 完整运行包和配置引用必须在停止现有板端程序前校验，包无效时不得继续部署。
 - 预置以飞机 ID 为节名，每架飞机配置唯一的板卡 IPv4 地址和飞控 URL，可配置吊舱型号、视频流地址、
@@ -96,6 +96,7 @@
 - 必须支持通过 UDP 或串口连接 PX4。
 - 必须监测飞控连接建立、异常和恢复，并向业务模块提供当前链路状态。
 - 飞控连接建立后，必须按 `[flight_control].telemetry_rate_hz`（正整数，默认 30 Hz）向 PX4 请求核心运动遥测（`position`、`velocity_ned`、`attitude_euler`）的发送频率，并在重连或设置失败时自动重试；着地状态与固定翼空速等慢变遥测保持独立低频请求，同时对当前机载链路未使用的默认高频 MAVLink 遥测流下发停发请求，避免无效解码开销。
+- 飞控连接建立后，后台读取并缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 四项 PX4 系统参数并输出中文诊断日志（键名保持 PX4 原名）；断连时缓存失效，重连后重新读取。
 - 飞控异常不得导致业务模块直接依赖 MAVSDK 或 PX4 细节。
 - 必须将 MAVSDK 接收的 `STATUSTEXT` 以 `[info]` 写入运行日志，保留原始 `type` 和 `text`，不翻译飞控文本。
 - 连接场景 02 的 SITL 端口并判定为仿真时，必须持续提供 MAVSDK `GroundStation` 心跳，以满足 PX4 的 GCS 预检；其他连接保持 `CompanionComputer` 身份。
@@ -201,29 +202,33 @@
   严格超过阈值后在下一次 BT tick 失败。重复、乱序和其他航迹的数据不计入本次 N 帧，也不刷新计时；
   失败 tick 不再调用算法或下发控制。
   目标更新超时不适用于 Arm／Takeoff；
-- `[midcourse_algorithm]` 支持配置 `MidCourseConfig` 的全部字段。默认使用 INI 的水平速度、爬升速度、
-  下降速度和指令加速度限值。
-  设置 `use_px4_limits = true` 时使用 Flight Control 在连接后读取的 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、
-  `MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 缓存值。断连时缓存失效，重连后重新读取；
-- `MidcourseSeekerType` 是算法内部参数，不接受 INI 配置。机载在中制导初始化前按部署预置的
-  `pod_model` 设置：`jielian_a2416a` 为 `Strapdown`，`aisheng-d75` 和 `zhongke_d80` 为
-  `TwoAxisGimbal`；未知或未配置的型号不得启动中制导。两轴型号从 `[deployment].gimbal_config_file`
-  指向的 INI 文件按 `pod_model` 读取同名章节；安装角和机械角限位使用 deg，角速度能力使用 deg/s，
-  `state_timeout_s` 使用秒。九项参数缺失或非法时配置加载失败；捷联不读取云台章节。
-  中制导初始化时将角度和角速度换算为算法接口的 rad 和 rad/s。两轴模式使用换算后的安装角、机械角限位和角速度能力
-  约束交班候选和吊舱角度跟踪。中制导运行期间（尚未进入末制导且未发生人工机械接管），只要导引头未处于有效跟踪状态
+- 主配置 `config/plane.ini` 不包含 `[midcourse_algorithm]` 节，机载不维护算法与平台参数的字段映射，也不从飞控参数缓存覆盖算法速度或加速度限值。
+  中制导算法与平台共享配置来自随包打包到 `lib/midcourse_algorithm.ini` 的 INI 文件（含 `[midcourse_algorithm]` 节），
+  主配置通过 `[midcourse].algorithm_config_file` 指定其路径（缺省及随包值为 `lib/midcourse_algorithm.ini`），启动加载配置时校验文件可读且包含 `[midcourse_algorithm]` 节；
+- `MidcourseSeekerType` 由机载按部署预置的 `pod_model` 确定：`jielian_a2416a` 为 `Strapdown`，`aisheng-d75` 和 `zhongke_d80` 为
+  `TwoAxisGimbal`；未知或未配置的型号不得启动中制导。两轴导引头静态参数按型号存放在独立 INI 文件
+  `config/seekers/aisheng-d75.ini` 与 `config/seekers/zhongke_d80.ini` 的 `[seeker]` 节中，包含
+  `mount_yaw_deg`、`mount_pitch_deg`、`az_min_deg`、`az_max_deg`、`el_min_deg`、`el_max_deg`、
+  `az_rate_max_deg_s`、`el_rate_max_deg_s`、`state_timeout_s` 九项度数/秒制必填参数。主配置通过
+  `[deployment].seeker_config_dir`（随包值为 `config/seekers`）指定导引头配置目录；两轴型号启动加载时自动解析
+  `<seeker_config_dir>/<pod_model>.ini` 并校验文件可读且含 `[seeker]` 节，捷联 `jielian_a2416a` 不要求也不读取导引头 INI 文件。
+  中制导会话首拍（等待 N 帧雷达历史前），两轴型号调用 `MidcourseAlgorithm::initSeekerFromIni(ini_path, seeker_type, error)`
+  加载 `[seeker]` 配置（由算法库内部解析并换算为弧度与 rad/s），用于约束交班候选和吊舱角度跟踪，并以 `state_timeout_s`
+  判定重复或失效的反馈并输出 `Hold`；捷联型号不调用 `initSeekerFromIni`（算法默认捷联式）。
+  中制导运行期间（尚未进入末制导且未发生人工机械接管），只要导引头未处于有效跟踪状态
   （当前无有效吊舱遥测或有效遥测中 `跟踪有效=false`），机载在每个留在中制导的成功 `update` tick 使用本机实际姿态生成
   body→NED 四元数，将艾晟或中科的实际偏航／俯仰角和角速度由 deg／deg/s 转换为 rad／rad/s，调用
   `updateGimbal()`；`AngleTrack` 的 `az_rad/el_rad` 直接转换为右偏航为正、上俯仰为正的
   `yaw_deg/pitch_deg`，通过 Camera Control 下发最新任务 `SetAngles`（不交换轴或反号，且不退出已启用的自动锁定）。
   当导引头处于有效跟踪状态（`跟踪有效=true`）时暂停调用 `updateGimbal()` 并清除待发任务角度；目标丢失
   （`跟踪有效` 恢复 `false` 或遥测失效）且仍在中制导时立即恢复调用 `updateGimbal()` 重新指向目标。
-  `Hold` 清除待发任务角度，不发送回零或零速。`gimbal.state_timeout_s` 用于算法判定重复或失效的反馈并输出 `Hold`；
-- `update_dt_s` 须与行为树 tick 周期的秒值一致。省略时使用行为树 tick 周期；
-- 中制导应用 INI 或 PX4 限值后提前校验实际使用的 `MidCourseConfig`；本次任务的 N 帧数据就绪后调用聚合门面初始化，
-  并在调用日志中记录完整生效配置。
-  `MidcourseAlgorithm::init/updateTarget` 的每次调用均以 `[info]` 按调用顺序记录完整输入、
-  返回值和原始 `error`；初始化历史逐帧保留。`update` 的完整输入输出按 1 Hz 成对记录，
+  `Hold` 清除待发任务角度，不发送回零或零速；
+- 本次任务收齐 N 帧严格递增雷达历史后，机载以行为树 tick 周期 `update_dt_s = 1.0 / tree_update_rate_hz` 调用
+  `MidcourseAlgorithm::initFromIni(history, ned_ref, ini_path, update_dt_s, error)` 完成初始化（传入的 `update_dt_s` 覆盖算法 INI 中同名周期）。
+  `MidcourseAlgorithm::initSeekerFromIni`（仅两轴型号）、`MidcourseAlgorithm::initFromIni` 与 `MidcourseAlgorithm::updateTarget`
+  的每次调用均以 `[info]` 按调用顺序记录完整输入（其中 `initSeekerFromIni` 记录 `ini_path` 与 `seeker_type`，
+  `initFromIni` 记录逐帧 `history`、`ned_ref`、`ini_path`、`update_dt_s`、`trackId` 与 `seeker_type`）、
+  返回值和原始 `error`；算法库自身同时输出 `[配置]` 指纹与参数摘要。`update` 的完整输入输出按 1 Hz 成对记录，
   会话首次调用和调用失败时立即记录；有效控制输出包含实际指令类型及全部字段，
   `yaw_rad` 或 `quat_body_to_ned` 为空时明确记录 `nullopt`，`update` 失败时标记无有效输出，
   不重复附加会话号、调用号或更新号。输出完整记录 `eta_seconds`、`following`、
@@ -239,7 +244,7 @@
   中制导阶段按 `camera.pod_state_report_hz` 周期向 `sendToStation` 上报 `MidcourseState`（飞机 ID 取信封 `senderId`，保留算法原字段名，`phase` 与 `trajectory_kind` 使用枚举名字符串，`trajectory_points` 仅含前 `trajectory_point_count` 个有效采样点）；交班、失败、中止、人工接管或关闭退出中制导后立即清空快照并停止上报；
 - 默认的 `Velocity` 档以及 `VelocityAcceleration` 档均下发纯 NED 速度与航向（不含加速度前馈），算法未提供期望航向时保持当前航向。
   `Attitude` 档下发由四元数和推力换算得到的姿态及推力设定值；
-- 使用 PX4 限值时缓存未就绪，或配置校验、`init/update/updateTarget` 调用、飞行控制输出校验或飞控下发错误时，
+- 导引头型号不支持或配置文件缺失、`initSeekerFromIni/initFromIni/update/updateTarget` 调用失败、飞行控制输出校验或飞控下发错误时，
   整个 `AntiUav` 任务失败，停止 Offboard 并重置中制导会话。机载日志记录失败原因并向地面站上报任务失败状态；
   `updateGimbal` 调用或云台输出错误按前述规则仅告警并停止本拍吊舱角度下发；
 - 第 N+1 帧到达前允许算法输出悬停。算法 `target_invalid_grace_s` 的预测宽限期默认 3 秒，

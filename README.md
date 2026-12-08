@@ -68,13 +68,16 @@ TCP/UDP socket 均绑定预置中的 `pod_local_ip`，使吊舱流量使用板�
 - 周期广播本机状态，接收并缓存其他无人机的最新状态；位置更新不逐条打印，通过 Zenoh liveliness 仅记录上下线。
 - 调度器按控制优先级仲裁单个 Task 或 Command，执行引擎通过 BehaviorTree 执行。
 - 中制导控制器使用 common 公共类型直接调用 `libmidcourse_alg.so` 中的聚合门面 `MidcourseAlgorithm`。
-- 机载按部署预置的 `pod_model` 设置中制导算法内部导引头类型：`jielian_a2416a` 使用
-  `Strapdown`，`aisheng-d75` 和 `zhongke_d80` 使用 `TwoAxisGimbal`；该类型不接受 INI 配置。
-  两轴策略使用配置的安装角、机械限位和角速度能力参与交班候选规划；在留在中制导期间，只要未人工接管且导引头未处于有效跟踪状态，
+- 机载按部署预置的 `pod_model` 确定中制导算法 `MidcourseSeekerType`：`jielian_a2416a` 为
+  `Strapdown`，`aisheng-d75` 和 `zhongke_d80` 为 `TwoAxisGimbal`。两轴型号在 `[deployment].seeker_config_dir`
+  （随包 `config/seekers`）下按 `<pod_model>.ini` 维护独立导引头参数文件的 `[seeker]` 节，并在中制导会话首拍通过
+  `MidcourseAlgorithm::initSeekerFromIni` 加载（由算法库内部解析并换算为 rad 与 rad/s），用于交班候选规划和角度跟踪；
+  捷联型号不读取导引头 INI 文件，使用算法默认捷联式配置。在留在中制导期间，只要未人工接管且导引头未处于有效跟踪状态，
   机载在每个有效 tick 的 `update` 后将实际吊舱角度和角速度由度制转换为弧度制，并调用 `updateGimbal()` 生成角度指令；
   任务编排按 `midcourse.handover_signal`（默认 `handover_ready`，可选 `following`）在有效输出首次满足时请求导引头自动锁定，
   并与飞控末制导准备状态共同完成交班，正式进入末制导时停止任务云台角度控制。
-- 中制导规划限值默认来自 `[midcourse_algorithm]`；设置 `use_px4_limits = true` 后，会话使用飞控在连接阶段读取的四项 PX4 缓存值。
+- 中制导算法与平台共享配置存放在随包打包的 `lib/midcourse_algorithm.ini`（`[midcourse_algorithm]` 节），由 `[midcourse].algorithm_config_file` 指定路径，收齐本次任务 N 帧严格递增雷达历史后通过 `MidcourseAlgorithm::initFromIni` 加载并以行为树 tick 周期传入 `update_dt_s`。
+- 飞控连接建立后后台读取并缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 四项 PX4 系统参数并输出中文诊断日志，断连失效、重连重读。
 - 配套 `gcs_sim` 监听 UDP 7790，将雷达 confirmed 航迹与 Zenoh 友机状态匹配，过滤友机后发布靶机。
 - 中制导默认使用 `Velocity` 档，且 `Velocity` 与 `VelocityAcceleration` 均下发纯 NED 速度与航向（不含加速度前馈），也支持 Attitude Offboard 的姿态与推力设定值。
 - 通过标准 MAVLink `TUNNEL` 接收飞控末制导 `ready/ready_msg/state`，并幂等下发 `Start/Stop`；应用负载只包含必要字段。
@@ -98,6 +101,7 @@ TCP/UDP socket 均绑定预置中的 `pod_local_ip`，使吊舱流量使用板�
 ```text
 src/                  机载程序源码
 config/plane.ini      默认运行配置
+config/seekers/       两轴导引头静态参数
 config/profiles/      机群部署预置
 tests/                测试代码及环境清单
 scripts/              机载启停和自启部署脚本
@@ -112,12 +116,13 @@ docs/                 需求、架构和测试说明
 
 - 公共数据模型与插件接口：`../common/common_include`
 - 中制导 AArch64 动态库：`../algorithm/midcourse_alg/build/libmidcourse_alg.so`
+- 中制导算法与平台共享配置文件：`../algorithm/midcourse_alg/config/midcourse_algorithm.ini`
 - 预编译第三方库：`../../../3rdparty/common`
 - 历史视觉插件和模型本版本不参与打包或运行。
 
-中制导以 imported target 直接链接 `libmidcourse_alg.so`，运行包按其 SONAME 分发。
+中制导以 imported target 直接链接 `libmidcourse_alg.so`，运行包按其 SONAME 分发，并将共享配置一并打包到 `lib/midcourse_algorithm.ini`。
 算法库与机载需使用同一版本的 `common_include/algorithm/midcourse_alg.h`；公共结构体变更后需重建算法库。
-如通过 `PLANE_MIDCOURSE_ALG_LIBRARY` 指定库路径，运行包使用该路径下的库。最终程序不得依赖
+如通过 `PLANE_MIDCOURSE_ALG_LIBRARY` 或 `PLANE_MIDCOURSE_ALG_CONFIG` 指定路径，运行包使用对应路径下的算法库或配置文件。最终程序不得依赖
 `libpluma`。主要依赖还包括 MAVSDK、Zenoh、
 BehaviorTree.CPP、Standalone Asio、eventpp、GeographicLib、spdlog、fmt、nlohmann-json 和 magic_enum。
 
@@ -132,7 +137,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
 cmake --build build -j
 ```
 
-部署构建直接生成 ARM64 的独立运行目录 `build/plane/`，包含主程序、中制导库及运行库；本版本不暂存图像插件、
+部署构建直接生成 ARM64 的独立运行目录 `build/plane/`，包含主程序、`lib/` 下的中制导库与 `lib/midcourse_algorithm.ini` 及运行库、`config/` 下的主配置与 `config/seekers/*.ini`、`config/zenoh.json5` 和全部预置；本版本不暂存图像插件、
 模型、检测配置、Pluma 或 RKNN 库。
 
 已有构建目录也可以手动重新打包：
@@ -161,8 +166,8 @@ test -x plane && test -f config/plane.ini && test -d lib
 
 每次部署均以本次完整运行包为唯一来源。部署前在包内 `config/plane.ini` 选择预置，
 `[deployment].profile` 必须是非空的包内相对路径，并引用实际随包的预置文件。
-`fleetctl` 在停止板端程序前检查运行包，从包内配置生成部署目录，再将程序、动态库、脚本、
-主配置、Zenoh 原生配置和全部预置全量同步到板端。已存在的预置覆盖更新，包外遗留部署文件删除，
+`fleetctl` 在停止板端程序前检查运行包，从包内配置生成部署目录，再将程序、`lib/`（动态库与 `lib/midcourse_algorithm.ini`）、脚本、
+主配置、`config/seekers/` 导引头参数、Zenoh 原生配置和全部预置全量同步到板端。已存在的预置覆盖更新，包外遗留部署文件删除，
 只保护运行目录的 `logs/`，其中历史日志和 `logs/core/` 保留。
 部署不读取、合并或继承板端已有配置。整目录回退备份独立保存，不参与本次配置生成。
 
@@ -223,12 +228,16 @@ tail -f logs/plane.log
 项目人工编写的运行日志和业务描述均使用中文；日志级别保留 spdlog 的 `[info]`、`[warn]`、
 `[error]` 等原始英文标识，线程 ID 直接显示为数字方括号（如 `[701742]`）。API、协议、类型、枚举、
 配置键、函数参数名、结构体及其字段名和第三方库
-原始错误等代码标识保留原文。PX4 参数使用 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、
-`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 原名。中制导在等待目标历史前完成生效配置校验，
-调用聚合门面初始化时记录限值来源和 `MidCourseConfig` 全部字段的实际值，同时记录初始化历史帧数、
-首次目标增量更新以及 Offboard 启动。
-中制导算法的 `MidcourseAlgorithm::init/updateTarget` 每次调用均以 `[info]` 输出完整入参、
-返回值和原始 `error`，包括初始化全部历史量测和原始目标量测。
+原始错误等代码标识保留原文。飞控连接后的 PX4 参数诊断缓存日志使用 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、
+`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 原名。中制导会话首拍（等待 N 帧雷达历史前）对两轴型号调用
+`MidcourseAlgorithm::initSeekerFromIni` 加载导引头 `[seeker]` 配置；收齐本次任务 N 帧严格递增雷达历史后，
+以行为树 tick 周期 `update_dt_s = 1.0 / tree_update_rate_hz` 调用 `MidcourseAlgorithm::initFromIni` 完成初始化，
+同时记录初始化历史帧数、首次目标增量更新以及 Offboard 启动。
+中制导算法的 `MidcourseAlgorithm::initSeekerFromIni`（仅两轴型号）、`MidcourseAlgorithm::initFromIni`
+与 `MidcourseAlgorithm::updateTarget` 每次调用均按调用顺序以 `[info]` 输出完整入参（其中 `initSeekerFromIni` 记录
+`ini_path` 与 `seeker_type`，`initFromIni` 记录全部历史量测 `history`、`ned_ref`、`ini_path`、`update_dt_s`、
+`trackId` 与 `seeker_type`，`updateTarget` 记录原始目标量测 `measurement`）、返回值和原始 `error`；
+算法库自身同时输出 `[配置]` 指纹与参数摘要。
 `MidcourseAlgorithm::update` 的完整输入输出按 1 Hz 成对记录，会话首次调用和调用失败时立即记录，
 输入包含实际航向的本机状态；平台式导引头还包含由本机实际滚转、俯仰和偏航生成的 body→NED 四元数，
 捷联式的 `quat_body_to_ned=nullopt`。算法调用及控制下发仍按每个 BT tick 执行。
@@ -320,6 +329,7 @@ cd build/plane
 ```ini
 [deployment]
 profile = config/profiles/sitl_aisheng-d75.ini
+seeker_config_dir = config/seekers
 ```
 
 预置使用飞机 ID 作为飞机节名，`board_ip` 和 `fc_url` 必填。UDP 飞控可填写 `udpout://192.168.1.56:14580`，串口可填写 `serial:///dev/ttyS0:57600`。使用 TCP 或 UDP 吊舱时均须填写 `pod_local_ip`，并由 Ubuntu 网络配置在对应网口预先配置该地址。以下为默认预置中的地面站和一号机。
@@ -354,10 +364,13 @@ pod_status_forward_url = udp://192.168.1.56:9000
 缺失、不是有效单播 IPv4 或无法绑定只会禁用吊舱控制并通过日志和 `PodState` 提示，不会阻止
 飞控、Zenoh 和其他业务模块启动。TCP/UDP socket 均绑定 `pod_local_ip` 和系统分配的临时端口，串口吊舱无需 `pod_local_ip`。
 
-`[deployment].gimbal_config_file` 指向独立的两轴导引头参数文件，随包值为 `config/gimbal.ini`。
-文件按 `pod_model` 分节；艾晟和中科必须提供同名章节及全部九项参数，缺项或非法值会使配置加载失败。
-角度和角速度分别使用 deg 和 deg/s；机载在中制导算法初始化前换算为 rad 和 rad/s。
-捷联使用固定光轴，不读取云台参数章节。
+`[deployment].seeker_config_dir` 指定两轴导引头静态参数目录，随包值为 `config/seekers`。
+该目录下按型号存放独立的 `config/seekers/aisheng-d75.ini` 与 `config/seekers/zhongke_d80.ini`，
+文件内统一使用 `[seeker]` 节配置 `mount_yaw_deg`、`mount_pitch_deg`、`az_min_deg`、`az_max_deg`、`el_min_deg`、
+`el_max_deg`、`az_rate_max_deg_s`、`el_rate_max_deg_s`、`state_timeout_s` 九项度数/秒制参数。
+两轴型号（`aisheng-d75`、`zhongke_d80`）在启动加载配置时自动解析 `<seeker_config_dir>/<pod_model>.ini`
+并校验文件可读且包含 `[seeker]` 节，在中制导会话首拍由 `MidcourseAlgorithm::initSeekerFromIni` 解析并换算为弧度与 rad/s；
+捷联 `jielian_a2416a` 使用固定光轴，不要求也不读取导引头 INI 文件。
 
 `pod_status_forward_enabled` 缺省为 `false`。启用时 `pod_status_forward_url` 必填，
 支持 `udp://<IPv4>:<端口>` 和 `serial:///绝对设备路径:<波特率>`。机载只转发型号驱动
@@ -413,53 +426,38 @@ SITL 测试统一使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.
 | `behavior_tree.tree_update_rate_hz` | 行为树刷新频率，必填正整数，随包配置为 20 Hz |
 | `behavior_tree.node_timeout_ms` | 普通行为树节点的统一超时（默认 600000 ms），包括起飞和航线前高度调整。Route 正式航线阶段持续等待飞控任务进度完成 |
 | `behavior_tree.height_adjust_tolerance_m` | 航线开始前调整相对高度的到达容差 |
+| `deployment.seeker_config_dir` | 两轴导引头静态参数目录，随包值为 `config/seekers`；两轴型号启动时自动解析 `<seeker_config_dir>/<pod_model>.ini` 并校验文件可读且含 `[seeker]` 节，捷联型号不读取 |
 | `midcourse.target_history_size` | 每航迹目标历史缓存帧数，同时为 Midcourse 初始化所需的本次任务有效帧数。必填，范围 5～30，随包配置为 20 |
 | `midcourse.init_timeout_ms` | 进入 Midcourse 后等待本次任务累计满 `target_history_size` 帧严格递增雷达数据的最长时间，默认 30000 ms |
 | `midcourse.target_timeout_ms` | 当前目标连续无有效更新的超时，整个 Midcourse 阶段适用。必填正整数，随包配置为 5000 ms |
-| `midcourse.handover_signal` | 中制导满足判断（自动锁定触发、交接提示及交班条件）使用的算法输出信号。支持 `handover_ready` 或 `following`，缺省及随包值为 `handover_ready`。非热加载，修改后需重启 |
+| `midcourse.handover_signal` | 中制导满足判断（自动锁定触发、交接提示及交班条件）使用的算法输出信号。支持 `handover_ready` 或 `following`，缺省为 `handover_ready`（随包配置为 `following`）。非热加载，修改后需重启 |
+| `midcourse.algorithm_config_file` | 中制导算法与平台共享 INI 路径，缺省及随包值为 `lib/midcourse_algorithm.ini`；启动加载时校验包含 `[midcourse_algorithm]` 节，中制导初始化时传给 `MidcourseAlgorithm::initFromIni` |
 | `terminal_guidance.enter_on_handover` | 完整交班条件满足后是否进入末制导。随包及缺省值为 `true`，执行交班；设为 `false` 时继续中制导。非热加载，修改后需重启 |
 | `terminal_guidance.status_validity_ms` | 交班前飞控末制导状态允许的最大接收间隔，默认 200 ms |
 | `terminal_guidance.start_timeout_ms` | 首次下发 `Start` 后等待 `Striking` 的最长时间，默认 200 ms |
 | `terminal_guidance.status_timeout_ms` | `Striking` 期间允许的最大状态接收间隔，默认 1000 ms |
 | `terminal_guidance.stop_timeout_ms` | 清理时重发 `Stop` 的最长时间，默认 200 ms |
-| `midcourse_algorithm.use_px4_limits` | 默认 `false`，使用 INI 的四项规划限值；`true` 使用 PX4 缓存 |
-| `midcourse_algorithm.max_horizontal_speed_m_s` | 水平速度限值，默认 60 m/s |
-| `midcourse_algorithm.max_climb_speed_m_s` / `max_descent_speed_m_s` | 爬升、下降速度限值，默认均为 20 m/s |
-| `midcourse_algorithm.cmd_accel_max_m_s2` | 指令加速度限值，默认 20 m/s² |
-| `midcourse_algorithm.update_dt_s` | 中制导算法更新周期，默认 0.05 秒，须与行为树 tick 周期一致 |
-| `midcourse_algorithm.target_invalid_grace_s` | 目标预测宽限期，默认 3 秒 |
-| `midcourse_algorithm.control_output_mode` | 默认 `Velocity`，可选 `VelocityAcceleration`（二者均下发纯 NED 速度与航向）或 `Attitude` |
-| `midcourse_algorithm.hover_brake_accel_m_s2` | 速度档触发悬停时的减速度，默认 5 m/s² |
-| `midcourse_algorithm.yaw_mode` / `yaw_rate_max_deg_s` | 默认 `1` 按速度方向调整期望航向，变化率上限 45 deg/s；`0` 保持当前航向 |
-| `deployment.gimbal_config_file` | 两轴导引头参数文件；按 `pod_model` 选择同名章节，角度使用 deg，角速度使用 deg/s，状态超时使用 s |
-| `midcourse_algorithm.platform_direction_count` / `handover_terminal_weight` | 平台式周向候选数和末端代价权重，默认 `0`、`1.0` |
-| `midcourse_algorithm.replan_period_s` | 重规划尝试的最小间隔，默认 1.0 秒 |
-| `midcourse_algorithm.replan_freeze_s` | 重规划近端冻结时长，默认 2.5 秒 |
-| `midcourse_algorithm.short_prediction_max_s` | 交班点预测时域上限，机载默认 `20.0 s`（必须 `>= 0`） |
-| `midcourse_algorithm.mode_hysteresis` / `mode_dwell_s` | 兼容字段，默认 `1.4`、`3.0 s`（当前算法不再切换预测时域，仅保留配置与日志回显） |
-| `midcourse_algorithm.anchor_smooth_max_m` / `anchor_smooth_speed_k` | 交班点锚点平滑限幅及速度自适应系数，默认 `15 m`、`1.0` |
-| `midcourse_algorithm.track_gain_d` | 轨迹跟踪速度误差反馈增益，默认 `0.0`，仅使用位置反馈 |
-| `midcourse_algorithm.recovery_vz_deadband_m_s` | 高度恢复退出时允许的下降速度死区，默认 `0.1 m/s` |
-| `midcourse_algorithm.recovery_altitude_tolerance_m` | 高度恢复退出时允许的高度容差，默认 `0.3 m` |
-| `midcourse_algorithm.follow_gain_k` | 跟随段位置修正增益，默认 `0.1` |
-| `midcourse_algorithm.follow_ref_natural_freq` / `follow_ref_damping_ratio` | 跟随段二阶参考自然频率与阻尼比，默认 `0.5 rad/s`、`1.0` |
-| `midcourse_algorithm.follow_ref_max_accel_m_s2` / `follow_ref_max_speed_m_s` | 跟随段二阶参考加速度模长上限与速度模长上限，默认 `10.0 m/s²`、`0.0 m/s`（`0` 不额外限制） |
-| `midcourse_algorithm.enable_internal_terminal_confirmation` | 固定为 `false`，不使用算法内部末端确认 |
-| `midcourse_algorithm.handover_ready_hold_s` / `handover_ready_exit_scale` | 算法 `handover_ready` 距离进窗去抖时长和退出距离倍率，默认 `1.0 s`、`1.1`；当 `midcourse.handover_signal=handover_ready` 时结果参与交班判断 |
 
-D75 静态能力在 `config/gimbal.ini` 的 `[aisheng-d75]` 章节配置为 `mount_yaw_deg=0`、`mount_pitch_deg=90`，
-方位限位 `[-60, 60] deg`，俯仰限位 `[-80, 30] deg`，两轴最大角速度均为
-`60 deg/s`，`state_timeout_s=0.1`。`TwoAxisGimbal` 使用换算后的弧度参数约束交班候选和角度跟踪，
-并以 `state_timeout_s` 判定实际吊舱反馈是否仍可用于控制；
-`Strapdown` 不调用 `updateGimbal()`。
-中科 D80 的 `[zhongke_d80]` 章节使用 SITL 模型的方位限位 `[-90°, 90°]`、俯仰限位
-`[-90°, 30°]` 和两轴最大角速度 `20°/s`；零位光轴朝模型 FLU `+Z`，在算法 FRD 坐标下
-对应 `mount_pitch_deg=90`。`state_timeout_s=0.1` 是机载反馈时效阈值。
-`MidcourseSeekerType` 是算法内部参数，机载在中制导初始化前按 `pod_model` 强制设置；未知或未配置的
+`config/plane.ini` 不包含 `[midcourse_algorithm]` 节，机载不维护算法与平台参数的字段映射，也不以飞控参数缓存覆盖算法速度或加速度限值。
+中制导算法与平台共享配置来自 `../algorithm/midcourse_alg/config/midcourse_algorithm.ini`（含 `[midcourse_algorithm]` 节），
+在构建打包阶段随 `libmidcourse_alg.so` 一并打包到运行目录 `lib/midcourse_algorithm.ini`，包含平台速度与指令加速度限幅、
+平台质量与推力标定、`control_output_mode`（`Velocity`、`VelocityAcceleration` 或 `Attitude`）、`target_invalid_grace_s`、
+捕获窗与交班几何、代价搜索、重规划、交班点平滑、轨迹跟踪、初始高度恢复、跟随段、`enable_internal_terminal_confirmation`（固定为 `false`）
+及 `handover_ready` 判据等全部算法参数。本次任务收齐 N 帧严格递增雷达历史后，`MidcourseController` 以行为树 tick 周期
+`update_dt_s = 1.0 / tree_update_rate_hz` 调用 `MidcourseAlgorithm::initFromIni(history, ned_ref, ini_path, update_dt_s, error)`，
+调用传入的 `update_dt_s` 覆盖算法 INI 中同名周期；原始目标量测时间戳随历史和增量帧传入算法。
+
+D75 静态参数在 `config/seekers/aisheng-d75.ini` 的 `[seeker]` 节配置为 `mount_yaw_deg=0.0`、`mount_pitch_deg=90.0`，
+方位限位 `[-60.0, 60.0] deg`，俯仰限位 `[-80.0, 30.0] deg`，两轴最大角速度均为
+`60.0 deg/s`，`state_timeout_s=0.1`。中科 D80 在 `config/seekers/zhongke_d80.ini` 的 `[seeker]` 节配置为
+`mount_yaw_deg=0.0`、`mount_pitch_deg=90.0`（零位光轴朝模型 FLU `+Z`，在算法 FRD 坐标下对应向上 `90°`），
+方位限位 `[-90.0, 90.0] deg`，俯仰限位 `[-90.0, 30.0] deg`，两轴最大角速度均为 `20.0 deg/s`，`state_timeout_s=0.1`。
+中制导会话首拍（等待 N 帧雷达历史前），`MidcourseController` 按 `pod_model` 确定 `MidcourseSeekerType`
+（`jielian_a2416a` 为 `Strapdown`，`aisheng-d75` 与 `zhongke_d80` 为 `TwoAxisGimbal`）；
+两轴型号调用 `MidcourseAlgorithm::initSeekerFromIni(ini_path, seeker_type, error)` 加载 `[seeker]` 配置
+（由算法库内部换算为弧度与 rad/s）以约束交班候选和角度跟踪，并以 `state_timeout_s` 判定实际吊舱反馈是否仍可用于控制；
+捷联型号不调用 `initSeekerFromIni`（算法默认捷联式），也不调用 `updateGimbal()`。未知或未配置的
 `pod_model` 不得启动中制导。
-
-省略 `update_dt_s` 时，中制导算法更新周期取自行为树 tick 周期。
-聚合算法使用同一 `update_dt_s` 作为固定制导周期；原始目标量测时间戳随历史和增量帧传入算法。
 
 末制导命令按 50 ms 重发；交班状态有效期、启动确认、运行状态更新和停止清理的超时由
 `[terminal_guidance]` 配置，随包值分别为 200、200、1000 和 200 ms。PX4 侧打击状态上报频率由

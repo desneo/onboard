@@ -45,7 +45,7 @@ class FleetCtlTest(unittest.TestCase):
                 "pod_model = jielian_a2416a\npod_video_url = rtsp://pod/live?a=1&b=2\n"
                 "pod_control_url = udp://pod:8001\npod_status_forward_enabled = false\n"
             )
-        main = "[deployment]\nprofile = config/profiles/site.ini\ngimbal_config_file = config/gimbal.ini\n" + main
+        main = "[deployment]\nprofile = config/profiles/site.ini\nseeker_config_dir = config/seekers\n" + main
         settings = fleetctl.deployment_settings("config/profiles/site.ini", profile, {plane.host})
         return fleetctl.PlaneConfiguration(main, "config/profiles/site.ini", profile, tuple(settings))
 
@@ -198,17 +198,24 @@ class FleetCtlTest(unittest.TestCase):
         configuration = self.configuration(plane, common if main is None else main, profile=profile, fc_url=fc_url)
         bundle = Path(directory) / "bundle"
         (bundle / fleetctl.PROFILE_DIR).mkdir(parents=True)
+        (bundle / fleetctl.SEEKER_DIR).mkdir(parents=True)
         (bundle / "lib").mkdir()
         for filename in ("plane", "runplane.sh", "stopplane.sh", "install-plane-service.sh", "README.md"):
             (bundle / filename).write_text("包内文件 " + filename, encoding="utf-8")
         for preset in (ROOT / fleetctl.PROFILE_DIR).glob("*.ini"):
             (bundle / fleetctl.PROFILE_DIR / preset.name).write_text("包内未选中预置 " + preset.name, encoding="utf-8")
+        for seeker in (ROOT / fleetctl.SEEKER_DIR).glob("*.ini"):
+            (bundle / fleetctl.SEEKER_DIR / seeker.name).write_text(
+                seeker.read_text(encoding="utf-8"), encoding="utf-8"
+            )
         (bundle / "config/profiles/unused.ini").write_text("包内未选中预置", encoding="utf-8")
         (bundle / "config/zenoh.json5").write_text("{}", encoding="utf-8")
-        (bundle / "config/gimbal.ini").write_text((ROOT / "config/gimbal.ini").read_text(encoding="utf-8"), encoding="utf-8")
         (bundle / fleetctl.PLANE_CONFIG).write_text(configuration.main, encoding="utf-8")
         (bundle / configuration.profile_path).write_text(configuration.profile_text, encoding="utf-8")
         (bundle / "lib/test.so").write_text("包内动态库", encoding="utf-8")
+        (bundle / fleetctl.DEFAULT_MIDCOURSE_CONFIG).write_text(
+            "[midcourse_algorithm]\ncontrol_output_mode = Velocity\n", encoding="utf-8"
+        )
         return bundle
 
     def local_remote(self, addresses):
@@ -280,14 +287,14 @@ class FleetCtlTest(unittest.TestCase):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[1]
         source = self.configuration(
             plane, "[system]\nsafe_height_m = 25\n[camera]\npod_state_report_hz = 7\n"
-            "[midcourse_algorithm]\nhandover_terminal_weight = 1.2\n",
+            "[midcourse]\nhandover_signal = following\n",
             fc_url="serial:///dev/test:230400",
         )
         result = fleetctl.configure_plane(source, plane, "192.168.1.56")
         self.assertEqual(result.profile_text, source.profile_text)
         self.assertIn("safe_height_m = 25", result.main)
         self.assertIn("pod_state_report_hz = 7", result.main)
-        self.assertIn("handover_terminal_weight = 1.2", result.main)
+        self.assertIn("handover_signal = following", result.main)
         self.assertIn("profile = config/profiles/site.ini", result.main)
         self.assertEqual(result.get("flight_control", "serial_device"), "/dev/test")
         self.assertEqual(result.get("flight_control", "serial_baud"), "230400")
@@ -408,32 +415,34 @@ class FleetCtlTest(unittest.TestCase):
                     remote.run.assert_not_called()
             (bundle / "config/zenoh.json5").unlink()
             self.assertIn("config/zenoh.json5", fleetctl.bundle_problems(bundle))
+            (bundle / fleetctl.DEFAULT_MIDCOURSE_CONFIG).unlink()
+            self.assertIn(fleetctl.DEFAULT_MIDCOURSE_CONFIG, fleetctl.bundle_problems(bundle))
             (bundle / "lib/test.so").unlink()
             self.assertIn("lib/（为空）", fleetctl.bundle_problems(bundle))
 
-    def test_aisheng_gimbal_section_must_be_in_package(self):
+    def test_seeker_and_midcourse_ini_files_must_be_in_package(self):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
         profile = f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = udpout://192.168.1.56:14580\n"
         profile += "pod_model = aisheng-d75\n"
-        with tempfile.TemporaryDirectory(prefix="fleet gimbal ") as directory:
+        with tempfile.TemporaryDirectory(prefix="fleet seeker ") as directory:
             bundle = self.write_bundle(directory, plane, profile=profile)
             remote = self.local_remote({plane.host})
-            valid = "[aisheng-d75]\nmount_yaw_deg = 0\nmount_pitch_deg = 90\n"
+            seeker_path = bundle / "config/seekers/aisheng-d75.ini"
+            valid = "[seeker]\nmount_yaw_deg = 0\nmount_pitch_deg = 90\n"
             valid += ("az_min_deg = -60\naz_max_deg = 60\nel_min_deg = -80\nel_max_deg = 30\n"
                       "az_rate_max_deg_s = 60\nel_rate_max_deg_s = 60\nstate_timeout_s = 0.1\n")
-            (bundle / "config/gimbal.ini").write_text(valid, encoding="utf-8")
+            seeker_path.write_text(valid, encoding="utf-8")
             self.assertEqual(fleetctl.read_bundle_config(plane, remote, bundle).get("camera", "pod_model"),
                              "aisheng-d75")
-            (bundle / "config/gimbal.ini").write_text("[zhongke_d80]\n", encoding="utf-8")
-            with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[aisheng-d75\\] 章节"):
+            seeker_path.write_text("[aisheng-d75]\nmount_yaw_deg = 0\n", encoding="utf-8")
+            with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[seeker\\] 章节"):
                 fleetctl.read_bundle_config(plane, remote, bundle)
-            invalid = valid.replace("state_timeout_s = 0.1", "state_timeout_s = 0")
-            (bundle / "config/gimbal.ini").write_text(invalid, encoding="utf-8")
-            with self.assertRaisesRegex(fleetctl.FleetError, "非法数值范围"):
+            seeker_path.unlink()
+            with self.assertRaisesRegex(fleetctl.FleetError, "包内文件不存在"):
                 fleetctl.read_bundle_config(plane, remote, bundle)
-            old_key = valid.replace("mount_yaw_deg", "mount_yaw_rad")
-            (bundle / "config/gimbal.ini").write_text(old_key, encoding="utf-8")
-            with self.assertRaisesRegex(fleetctl.FleetError, "参数项不完整或含未知项"):
+            seeker_path.write_text(valid, encoding="utf-8")
+            (bundle / fleetctl.DEFAULT_MIDCOURSE_CONFIG).write_text("[other]\n", encoding="utf-8")
+            with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[midcourse_algorithm\\] 章节"):
                 fleetctl.read_bundle_config(plane, remote, bundle)
 
     def test_ensure_bundle_runs_package_dependency_check_before_returning(self):
@@ -879,7 +888,15 @@ class FleetCtlTest(unittest.TestCase):
     def test_fresh_deployment_reads_bundle_using_actual_network_interfaces(self):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
         remote = self.local_remote({plane.host})
-        configuration = fleetctl.read_bundle_config(plane, remote, ROOT)
+        with tempfile.TemporaryDirectory(prefix="fleet repo bundle ") as directory:
+            bundle = Path(directory) / "plane"
+            (bundle / "lib").mkdir(parents=True)
+            subprocess.run(["cp", "-a", str(ROOT / "config"), str(bundle / "config")], check=True)
+            midcourse_ini = ROOT.parent / "algorithm" / "midcourse_alg" / "config" / "midcourse_algorithm.ini"
+            (bundle / fleetctl.DEFAULT_MIDCOURSE_CONFIG).write_text(
+                midcourse_ini.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            configuration = fleetctl.read_bundle_config(plane, remote, bundle)
         self.assertEqual(configuration.get("communication", "plane_id"), "uav1")
         self.assertEqual(configuration.get("system", "board_ip"), plane.host)
         self.assertTrue(configuration.profile_path)
@@ -1453,10 +1470,11 @@ class FleetCtlTest(unittest.TestCase):
 
     def test_midcourse_verification_uses_aggregate_algorithm_logs(self):
         source = (ROOT / "tools" / "fleetctl.py").read_text(encoding="utf-8")
-        self.assertIn("中制导算法 MidcourseAlgorithm::init 输入", source)
+        self.assertIn("中制导算法 MidcourseAlgorithm::initSeekerFromIni 输入", source)
+        self.assertIn("中制导算法 MidcourseAlgorithm::initFromIni 输入", source)
         self.assertIn("中制导算法 MidcourseAlgorithm::update 输入", source)
         self.assertIn("中制导算法首次增量量测更新", source)
-        self.assertIn("init → update → updateTarget", source)
+        self.assertIn("initFromIni → update → updateTarget", source)
         self.assertNotIn("中制导目标估计器首次增量更新", source)
         self.assertNotIn("setConfig → init → planner.update → estimator.update", source)
 

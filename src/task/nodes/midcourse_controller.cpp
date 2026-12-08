@@ -29,21 +29,6 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kRadToDeg = 180.0 / kPi;
 
-plane::algorithm::TwoAxisGimbalConfig gimbal_config_for_algorithm(
-    const plane::core::TwoAxisGimbalDegreesConfig& degrees) {
-    plane::algorithm::TwoAxisGimbalConfig config;
-    config.mount_yaw_rad = degrees.mount_yaw_deg * kDegToRad;
-    config.mount_pitch_rad = degrees.mount_pitch_deg * kDegToRad;
-    config.az_min_rad = degrees.az_min_deg * kDegToRad;
-    config.az_max_rad = degrees.az_max_deg * kDegToRad;
-    config.el_min_rad = degrees.el_min_deg * kDegToRad;
-    config.el_max_rad = degrees.el_max_deg * kDegToRad;
-    config.az_rate_max_rad_s = degrees.az_rate_max_deg_s * kDegToRad;
-    config.el_rate_max_rad_s = degrees.el_rate_max_deg_s * kDegToRad;
-    config.state_timeout_s = degrees.state_timeout_s;
-    return config;
-}
-
 std::string geo_text(const plane::model::GeoPoint& value) {
     return fmt::format("{{latitude={:.6f} longitude={:.6f} height={:.1f} altitude={:.1f}}}", value.latitude,
                        value.longitude, value.height, value.altitude);
@@ -274,38 +259,39 @@ struct MidcourseController::Impl {
     }
 
     bool initialize_locked(std::string& error) {
-        if (!effective_config) {
-            auto algorithm_config = config.midcourse_algorithm;
-            const auto seeker_type = plane::core::midcourse_seeker_type_for_pod_model(config.pod_model);
-            if (!seeker_type) {
+        if (!seeker_type) {
+            const auto resolved_seeker = plane::core::midcourse_seeker_type_for_pod_model(config.pod_model);
+            if (!resolved_seeker) {
                 error = "无法根据 pod_model 设置中制导导引头类型: pod_model=" +
                         (config.pod_model.empty() ? std::string("<空>") : config.pod_model);
                 return false;
             }
-            algorithm_config.seeker_type = *seeker_type;
-            if (*seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal) {
-                if (!config.gimbal_degrees) {
-                    error = "缺少 pod_model 对应的两轴导引头角度参数: pod_model=" + config.pod_model;
-                    return false;
-                }
-                algorithm_config.gimbal = gimbal_config_for_algorithm(*config.gimbal_degrees);
-            }
-            if (config.midcourse_use_px4_limits) {
-                plane::flight_control::FlightControlParams flight_params;
-                if (!flight_control.get_cached_flight_control_params(flight_params, error)) {
-                    return false;
-                }
-                algorithm_config.max_horizontal_speed_m_s = flight_params.mpc_xy_vel_max;
-                algorithm_config.max_climb_speed_m_s = flight_params.mpc_z_vel_max_up;
-                algorithm_config.max_descent_speed_m_s = flight_params.mpc_z_vel_max_dn;
-                algorithm_config.cmd_accel_max_m_s2 = flight_params.mpc_acc_hor_max;
-            }
-            const std::string validation_error = algorithm_config.validate();
-            if (!validation_error.empty()) {
-                error = "中制导配置校验失败: " + validation_error;
+            if (config.midcourse_config_file.empty()) {
+                error = "缺少中制导算法配置文件路径 midcourse.algorithm_config_file";
                 return false;
             }
-            effective_config = algorithm_config;
+            if (*resolved_seeker == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal &&
+                config.seeker_config_file.empty()) {
+                error = "缺少 pod_model 对应的两轴导引头配置文件路径: pod_model=" + config.pod_model;
+                return false;
+            }
+            seeker_type = *resolved_seeker;
+        }
+        if (!seeker_initialized) {
+            if (*seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal) {
+                SPDLOG_INFO("中制导算法 MidcourseAlgorithm::initSeekerFromIni 输入: ini_path={} seeker_type={}",
+                            config.seeker_config_file, magic_enum::enum_name(*seeker_type));
+                error.clear();
+                const bool seeker_ok =
+                    session->algorithm.initSeekerFromIni(config.seeker_config_file, *seeker_type, error);
+                SPDLOG_INFO("中制导算法 MidcourseAlgorithm::initSeekerFromIni 输出: 返回值={} error={}", seeker_ok,
+                            error);
+                if (!seeker_ok) {
+                    error = "中制导 initSeekerFromIni 失败: " + error;
+                    return false;
+                }
+            }
+            seeker_initialized = true;
         }
         const bool resolved = resolve_track_locked(error);
         if (!error.empty() || !check_target_timeout_locked(error) || !resolved) {
@@ -347,93 +333,31 @@ struct MidcourseController::Impl {
             measurements.push_back({target.geoPos, target.timestamp_ms});
         }
         const plane::model::VehicleState own = state_store.own_state();
-        const auto& algorithm_config = *effective_config;
         if (!check_target_timeout_locked(error)) {
             return false;
         }
+        const double update_dt_s = config.bt_tick_period_s();
         SPDLOG_INFO(
-            "中制导算法 MidcourseAlgorithm::init 输入: history={} ned_ref={} trackId={} use_px4_limits={} "
-            "max_horizontal_speed_m_s={:.2f} max_climb_speed_m_s={:.2f} max_descent_speed_m_s={:.2f} "
-            "vehicle_mass_kg={} max_thrust_n={} cmd_accel_max_m_s2={:.2f} update_dt_s={} "
-            "target_invalid_grace_s={} control_output_mode={} "
-            "hover_brake_accel_m_s2={:.2f} yaw_mode={} yaw_rate_max_deg_s={:.2f} "
-            "enable_internal_terminal_confirmation={} "
-            "seeker_type={} gimbal.mount_yaw_rad={:.2f} gimbal.mount_pitch_rad={:.2f} "
-            "gimbal.az_min_rad={:.2f} gimbal.az_max_rad={:.2f} gimbal.el_min_rad={:.2f} "
-            "gimbal.el_max_rad={:.2f} gimbal.az_rate_max_rad_s={:.2f} gimbal.el_rate_max_rad_s={:.2f} "
-            "gimbal.state_timeout_s={} "
-            "half_fov_deg={:.2f} r_capture_min_m={} r_capture_max_m={} r_capture_nominal_m={} capture_discount={} "
-            "sigma_dot_max_deg_s={:.2f} speed_ratio={} tol_pos_m={} tol_vel_m={:.2f} "
-            "tol_accel_m_s2={:.2f} min_altitude_m={} "
-            "use_cost_search={} w_time={} w_speed={} w_accel={} platform_direction_count={} "
-            "handover_terminal_weight={} replan_period_s={} replan_freeze_s={} short_prediction_max_s={} "
-            "mode_hysteresis={} "
-            "mode_dwell_s={} anchor_smooth_max_m={} anchor_smooth_speed_k={} "
-            "track_gain_k={} track_gain_d={} track_max_corr={:.2f} recovery_gain_k={} recovery_margin_m={} "
-            "recovery_exit_hold_s={} recovery_vz_deadband_m_s={:.2f} recovery_altitude_tolerance_m={} "
-            "follow_gain_k={} follow_ref_natural_freq={} follow_ref_damping_ratio={} "
-            "follow_ref_max_accel_m_s2={:.2f} follow_ref_max_speed_m_s={:.2f} "
-            "confirm_boresight_deg={:.2f} confirm_rate_deg_s={:.2f} confirm_hold_s={} "
-            "handover_ready_hold_s={} handover_ready_exit_scale={}",
-            history_text(measurements), geo_text(own.startPos), locked_track_id, config.midcourse_use_px4_limits,
-            plane::core::normalize_log_zero(algorithm_config.max_horizontal_speed_m_s, 2),
-            plane::core::normalize_log_zero(algorithm_config.max_climb_speed_m_s, 2),
-            plane::core::normalize_log_zero(algorithm_config.max_descent_speed_m_s, 2),
-            algorithm_config.vehicle_mass_kg, algorithm_config.max_thrust_n,
-            plane::core::normalize_log_zero(algorithm_config.cmd_accel_max_m_s2, 2), algorithm_config.update_dt_s,
-            algorithm_config.target_invalid_grace_s, magic_enum::enum_name(algorithm_config.control_output_mode),
-            plane::core::normalize_log_zero(algorithm_config.hover_brake_accel_m_s2, 2), algorithm_config.yaw_mode,
-            plane::core::normalize_log_zero(algorithm_config.yaw_rate_max_deg_s, 2),
-            algorithm_config.enable_internal_terminal_confirmation, magic_enum::enum_name(algorithm_config.seeker_type),
-            plane::core::normalize_log_zero(algorithm_config.gimbal.mount_yaw_rad, 2),
-            plane::core::normalize_log_zero(algorithm_config.gimbal.mount_pitch_rad, 2),
-            plane::core::normalize_log_zero(algorithm_config.gimbal.az_min_rad, 2),
-            plane::core::normalize_log_zero(algorithm_config.gimbal.az_max_rad, 2),
-            plane::core::normalize_log_zero(algorithm_config.gimbal.el_min_rad, 2),
-            plane::core::normalize_log_zero(algorithm_config.gimbal.el_max_rad, 2),
-            plane::core::normalize_log_zero(algorithm_config.gimbal.az_rate_max_rad_s, 2),
-            plane::core::normalize_log_zero(algorithm_config.gimbal.el_rate_max_rad_s, 2),
-            algorithm_config.gimbal.state_timeout_s,
-            plane::core::normalize_log_zero(algorithm_config.half_fov_deg, 2),
-            algorithm_config.r_capture_min_m, algorithm_config.r_capture_max_m,
-            algorithm_config.r_capture_nominal_m, algorithm_config.capture_discount,
-            plane::core::normalize_log_zero(algorithm_config.sigma_dot_max_deg_s, 2), algorithm_config.speed_ratio,
-            algorithm_config.tol_pos_m, plane::core::normalize_log_zero(algorithm_config.tol_vel_m, 2),
-            plane::core::normalize_log_zero(algorithm_config.tol_accel_m_s2, 2), algorithm_config.min_altitude_m,
-            algorithm_config.use_cost_search, algorithm_config.w_time, algorithm_config.w_speed,
-            algorithm_config.w_accel, algorithm_config.platform_direction_count,
-            algorithm_config.handover_terminal_weight, algorithm_config.replan_period_s,
-            algorithm_config.replan_freeze_s, algorithm_config.short_prediction_max_s,
-            algorithm_config.mode_hysteresis, algorithm_config.mode_dwell_s,
-            algorithm_config.anchor_smooth_max_m, algorithm_config.anchor_smooth_speed_k,
-            algorithm_config.track_gain_k, algorithm_config.track_gain_d,
-            plane::core::normalize_log_zero(algorithm_config.track_max_corr, 2),
-            algorithm_config.recovery_gain_k, algorithm_config.recovery_margin_m,
-            algorithm_config.recovery_exit_hold_s,
-            plane::core::normalize_log_zero(algorithm_config.recovery_vz_deadband_m_s, 2),
-            algorithm_config.recovery_altitude_tolerance_m,
-            algorithm_config.follow_gain_k, algorithm_config.follow_ref_natural_freq,
-            algorithm_config.follow_ref_damping_ratio,
-            plane::core::normalize_log_zero(algorithm_config.follow_ref_max_accel_m_s2, 2),
-            plane::core::normalize_log_zero(algorithm_config.follow_ref_max_speed_m_s, 2),
-            plane::core::normalize_log_zero(algorithm_config.confirm_boresight_deg, 2),
-            plane::core::normalize_log_zero(algorithm_config.confirm_rate_deg_s, 2), algorithm_config.confirm_hold_s,
-            algorithm_config.handover_ready_hold_s, algorithm_config.handover_ready_exit_scale);
+            "中制导算法 MidcourseAlgorithm::initFromIni 输入: history={} ned_ref={} ini_path={} "
+            "update_dt_s={} trackId={} seeker_type={}",
+            history_text(measurements), geo_text(own.startPos), config.midcourse_config_file, update_dt_s,
+            locked_track_id, magic_enum::enum_name(*seeker_type));
         error.clear();
-        const bool initialized_algorithm = session->algorithm.init(measurements, own.startPos, algorithm_config, error);
-        SPDLOG_INFO("中制导算法 MidcourseAlgorithm::init 输出: 返回值={} error={}", initialized_algorithm, error);
+        const bool initialized_algorithm =
+            session->algorithm.initFromIni(measurements, own.startPos, config.midcourse_config_file, update_dt_s, error);
+        SPDLOG_INFO("中制导算法 MidcourseAlgorithm::initFromIni 输出: 返回值={} error={}", initialized_algorithm, error);
         if (!initialized_algorithm) {
-            error = "中制导 init 失败: " + error;
+            error = "中制导 initFromIni 失败: " + error;
             return false;
         }
         last_measurement_timestamp_ms = init_history.back().timestamp_ms;
         initialized = true;
-        if (algorithm_config.seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal) {
+        if (*seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal) {
             camera_control.begin_task_gimbal_control();
             task_gimbal_control_started = true;
         }
         SPDLOG_INFO("中制导初始化完成: trackId={} history_size={} update_dt_s={:.3f}", locked_track_id,
-                    init_history.size(), algorithm_config.update_dt_s);
+                    init_history.size(), update_dt_s);
         return true;
     }
 
@@ -458,8 +382,7 @@ struct MidcourseController::Impl {
     }
 
     void update_gimbal_locked(const plane::algorithm::MidcourseVehicleState& vehicle, std::int64_t now) {
-        if (!effective_config ||
-            effective_config->seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
+        if (seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
             !task_gimbal_control_started || task_gimbal_manual_override) {
             return;
         }
@@ -593,7 +516,8 @@ struct MidcourseController::Impl {
     std::int64_t last_progress_log_ms = 0;
     std::int64_t last_measurement_timestamp_ms = 0;
     std::vector<plane::model::GcsTarget> pending_targets;
-    std::optional<plane::algorithm::MidCourseConfig> effective_config;
+    std::optional<plane::algorithm::MidcourseSeekerType> seeker_type;
+    bool seeker_initialized = false;
     std::optional<AlgorithmSession> session;
     std::optional<plane::model::MidcourseState> latest_state;
 };
@@ -646,7 +570,8 @@ bool MidcourseController::begin(const std::string& requested_track_id,
     impl_->start_ms = plane::core::now_ms();
     impl_->last_progress_log_ms = impl_->start_ms - kProgressLogIntervalMs;
     impl_->last_measurement_timestamp_ms = 0;
-    impl_->effective_config.reset();
+    impl_->seeker_type.reset();
+    impl_->seeker_initialized = false;
     impl_->latest_state.reset();
     impl_->session.emplace();
     SPDLOG_INFO(
@@ -709,8 +634,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         return TickResult::Failure;
     }
     const bool uses_two_axis_gimbal =
-        impl_->effective_config &&
-        impl_->effective_config->seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
+        impl_->seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
     const plane::algorithm::MidcourseVehicleState vehicle{
         own.geoPos, own.startPos, own.vn_m_s, own.ve_m_s, own.vd_m_s,
         static_cast<double>(own.yaw_deg) * kDegToRad,
@@ -849,7 +773,8 @@ void MidcourseController::stop() {
     impl_->locked_track_id.clear();
     impl_->pending_targets.clear();
     impl_->last_measurement_timestamp_ms = 0;
-    impl_->effective_config.reset();
+    impl_->seeker_type.reset();
+    impl_->seeker_initialized = false;
     impl_->latest_state.reset();
     impl_->task_gimbal_manual_override = false;
     impl_->session.reset();

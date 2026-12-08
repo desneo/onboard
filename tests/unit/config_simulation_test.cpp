@@ -17,13 +17,17 @@ int main() {
     struct Cleanup {
         const char* path;
         std::string profile_path;
-        std::string gimbal_path;
+        std::string seeker_dir;
+        std::string algorithm_path;
         ~Cleanup() {
-            std::filesystem::remove(path);
-            std::filesystem::remove(profile_path);
-            std::filesystem::remove(gimbal_path);
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            std::filesystem::remove(profile_path, ec);
+            std::filesystem::remove_all(seeker_dir, ec);
+            std::filesystem::remove(algorithm_path, ec);
         }
-    } cleanup{path, std::string(path) + ".ini", std::string(path) + ".gimbal.ini"};
+    } cleanup{path, std::string(path) + ".ini", std::string(path) + ".seekers", std::string(path) + ".midcourse.ini"};
+    std::filesystem::create_directories(cleanup.seeker_dir);
 
     const std::vector<std::string> first{"10.0.0.2", "192.168.1.100", "192.168.1.100"};
     const auto write_profile = [&](const std::string& content) {
@@ -31,21 +35,36 @@ int main() {
         file << content;
         return static_cast<bool>(file);
     };
-    const auto write_gimbal = [&](const std::string& content) {
-        std::ofstream file(cleanup.gimbal_path);
+    const auto write_seeker = [&](const std::string& model, const std::string& content) {
+        std::filesystem::create_directories(cleanup.seeker_dir);
+        std::ofstream file(cleanup.seeker_dir + "/" + model + ".ini");
+        file << content;
+        return static_cast<bool>(file);
+    };
+    const auto write_algorithm = [&](const std::string& content) {
+        std::ofstream file(cleanup.algorithm_path);
         file << content;
         return static_cast<bool>(file);
     };
     struct RequiredOptions {
+        std::optional<std::string> seeker_config_dir;
         std::optional<std::string> pod_state_report_hz = "5";
         std::optional<std::string> tree_update_rate_hz = "20";
         std::optional<std::string> target_history_size = "20";
         std::optional<std::string> target_timeout_ms = "5000";
     };
-    const auto write_main = [&](const std::string& content, const RequiredOptions& options = {}) {
+    const auto default_options = [&]() {
+        RequiredOptions options;
+        options.seeker_config_dir = cleanup.seeker_dir;
+        return options;
+    };
+    const auto write_main = [&](const std::string& content, std::optional<RequiredOptions> custom = std::nullopt) {
+        const RequiredOptions options = custom.value_or(default_options());
         std::ofstream file(path);
-        file << "[deployment]\nprofile = " << cleanup.profile_path
-             << "\ngimbal_config_file = " << cleanup.gimbal_path << '\n';
+        file << "[deployment]\nprofile = " << cleanup.profile_path << '\n';
+        if (options.seeker_config_dir) {
+            file << "seeker_config_dir = " << *options.seeker_config_dir << '\n';
+        }
         if (options.pod_state_report_hz) {
             file << "[camera]\npod_state_report_hz = " << *options.pod_state_report_hz << '\n';
         }
@@ -76,33 +95,18 @@ int main() {
         return 62;
     }
     if (!defaults.plane_id.empty() || !defaults.board_ip.empty() || !defaults.pod_local_ip.empty() ||
-        !defaults.gimbal_config_file.empty() || defaults.gimbal_degrees ||
+        !defaults.seeker_config_dir.empty() || !defaults.seeker_config_file.empty() ||
         defaults.pod_status_forward_enabled || !defaults.pod_status_forward_url.empty() ||
-        !defaults.fc_link_type.empty() ||
-        !defaults.fc_udp_url.empty() || !defaults.fc_serial_device.empty() || defaults.fc_serial_baud != 0 ||
-        defaults.log_flush_interval_ms != 1000 || defaults.pod_state_report_hz != 0 ||
+        !defaults.fc_link_type.empty() || !defaults.fc_udp_url.empty() || !defaults.fc_serial_device.empty() ||
+        defaults.fc_serial_baud != 0 || defaults.log_flush_interval_ms != 1000 || defaults.pod_state_report_hz != 0 ||
         defaults.bt_update_rate_hz != 0 || defaults.bt_mission_start_timeout_ms != 3000 ||
-        defaults.bt_tick_period_s() != 0.0 ||
-        defaults.midcourse_target_timeout_ms != 0 || defaults.midcourse_target_history_size != 0 ||
+        defaults.bt_tick_period_s() != 0.0 || defaults.midcourse_target_timeout_ms != 0 ||
+        defaults.midcourse_target_history_size != 0 ||
         defaults.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady ||
-        !defaults.terminal_guidance_enter_on_handover ||
-        defaults.terminal_guidance_status_validity_ms != 200 ||
-        defaults.terminal_guidance_start_timeout_ms != 200 ||
-        defaults.terminal_guidance_status_timeout_ms != 1000 ||
-        defaults.terminal_guidance_stop_timeout_ms != 200 ||
-        defaults.midcourse_algorithm.replan_period_s != 1.0 ||
-        defaults.midcourse_algorithm.replan_freeze_s != 2.5 ||
-        defaults.midcourse_algorithm.short_prediction_max_s != 20.0 ||
-        defaults.midcourse_algorithm.platform_direction_count != 0 ||
-        defaults.midcourse_algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
-        defaults.midcourse_algorithm.recovery_vz_deadband_m_s != 0.1 ||
-        defaults.midcourse_algorithm.recovery_altitude_tolerance_m != 0.3 ||
-        defaults.midcourse_algorithm.follow_gain_k != 0.1 ||
-        defaults.midcourse_algorithm.follow_ref_natural_freq != 0.5 ||
-        defaults.midcourse_algorithm.follow_ref_damping_ratio != 1.0 ||
-        defaults.midcourse_algorithm.follow_ref_max_accel_m_s2 != 10.0 ||
-        defaults.midcourse_algorithm.follow_ref_max_speed_m_s != 0.0 ||
-        defaults.midcourse_algorithm.control_output_mode != plane::algorithm::MidcourseControlMode::Velocity) {
+        defaults.midcourse_config_file != "lib/midcourse_algorithm.ini" ||
+        !defaults.terminal_guidance_enter_on_handover || defaults.terminal_guidance_status_validity_ms != 200 ||
+        defaults.terminal_guidance_start_timeout_ms != 200 || defaults.terminal_guidance_status_timeout_ms != 1000 ||
+        defaults.terminal_guidance_stop_timeout_ms != 200) {
         return 28;
     }
 
@@ -140,118 +144,97 @@ int main() {
         if (!plane::core::load_config(path, config, &first) || config.is_sim != test.expected) return 3;
     }
 
-    RequiredOptions custom_options;
+    auto custom_options = default_options();
     custom_options.target_history_size = "30";
     custom_options.target_timeout_ms = "6500";
+    const std::string valid_seeker_ini =
+        "[seeker]\nmount_yaw_deg = 10\nmount_pitch_deg = 75\n"
+        "az_min_deg = -50\naz_max_deg = 45\nel_min_deg = -40\nel_max_deg = 30\n"
+        "az_rate_max_deg_s = 30\nel_rate_max_deg_s = 25\nstate_timeout_s = 0.3\n";
     if (!write_profile("[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
                        "pod_model = aisheng-d75\n") ||
-        !write_gimbal("[aisheng-d75]\nmount_yaw_deg = 10\nmount_pitch_deg = 75\n"
-                      "az_min_deg = -50\naz_max_deg = 45\nel_min_deg = -40\nel_max_deg = 30\n"
-                      "az_rate_max_deg_s = 30\nel_rate_max_deg_s = 25\nstate_timeout_s = 0.3\n")) {
+        !write_seeker("aisheng-d75", valid_seeker_ini) ||
+        !write_algorithm("[midcourse_algorithm]\ncontrol_output_mode = Attitude # 行内注释兼容\n")) {
         return 63;
     }
     if (!write_main("[logging]\nflush_interval_ms = 250\n"
                     "[midcourse]\ninit_timeout_ms = 12345\nhandover_signal = following\n"
-                    "target_invalid_grace_s = 2.0\n"
-                    "[midcourse_algorithm]\nuse_px4_limits = true\nmax_horizontal_speed_m_s = 30.0\n"
-                    "max_climb_speed_m_s = 8.0\nmax_descent_speed_m_s = 4.0\ncmd_accel_max_m_s2 = 7.0\n"
-                    "hover_brake_accel_m_s2 = 4.0\ntrack_gain_d = 0.25\n"
-                    "platform_direction_count = 12\n"
-                    "handover_terminal_weight = 1.5\nmode_hysteresis = 1.6\nmode_dwell_s = 2.5\n"
-                    "anchor_smooth_max_m = 18.0\nanchor_smooth_speed_k = 1.2\n"
-                    "handover_ready_hold_s = 0.8\nhandover_ready_exit_scale = 1.25\n"
-                    "replan_period_s = 0.75\nreplan_freeze_s = 3.25\nshort_prediction_max_s = 12.5\n"
-                    "recovery_vz_deadband_m_s = 0.25\nrecovery_altitude_tolerance_m = 0.45\n"
-                    "follow_gain_k = 0.2\nfollow_ref_natural_freq = 1.2\nfollow_ref_damping_ratio = 0.9\n"
-                    "follow_ref_max_accel_m_s2 = 6.5\nfollow_ref_max_speed_m_s = 18.0\n"
-                    "control_output_mode = Attitude\nyaw_mode = 0\n"
-                    "[terminal_guidance]\nenter_on_handover = false\n"
-                    "status_validity_ms = 321\nstart_timeout_ms = 322\n"
-                    "status_timeout_ms = 1234\nstop_timeout_ms = 323\n", custom_options)) {
+                    "algorithm_config_file = " +
+                        cleanup.algorithm_path +
+                        "\n[terminal_guidance]\nenter_on_handover = false\n"
+                        "status_validity_ms = 321\nstart_timeout_ms = 322\n"
+                        "status_timeout_ms = 1234\nstop_timeout_ms = 323\n",
+                    custom_options)) {
         return 4;
     }
     plane::core::AppConfig config;
     if (!plane::core::load_config(path, config, &first)) return 5;
-    const auto& algorithm = config.midcourse_algorithm;
+    const std::string expected_aisheng_file = cleanup.seeker_dir + "/aisheng-d75.ini";
     if (config.log_flush_interval_ms != 250 || config.midcourse_init_timeout_ms != 12345 ||
         config.midcourse_target_history_size != 30 || config.midcourse_target_timeout_ms != 6500 ||
         config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::Following ||
+        config.midcourse_config_file != cleanup.algorithm_path ||
+        config.seeker_config_dir != cleanup.seeker_dir ||
+        config.seeker_config_file != expected_aisheng_file ||
         config.terminal_guidance_enter_on_handover ||
         config.terminal_guidance_status_validity_ms != 321 ||
         config.terminal_guidance_start_timeout_ms != 322 ||
         config.terminal_guidance_status_timeout_ms != 1234 ||
-        config.terminal_guidance_stop_timeout_ms != 323 ||
-        !config.midcourse_use_px4_limits ||
-        algorithm.max_horizontal_speed_m_s != 30.0 || algorithm.max_climb_speed_m_s != 8.0 ||
-        algorithm.max_descent_speed_m_s != 4.0 || algorithm.cmd_accel_max_m_s2 != 7.0 ||
-        algorithm.hover_brake_accel_m_s2 != 4.0 || algorithm.track_gain_d != 0.25 ||
-        algorithm.target_invalid_grace_s != 2.0 ||
-        algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
-        !config.gimbal_degrees || config.gimbal_degrees->mount_yaw_deg != 10 ||
-        config.gimbal_degrees->mount_pitch_deg != 75 ||
-        config.gimbal_degrees->az_min_deg != -50 || config.gimbal_degrees->az_max_deg != 45 ||
-        config.gimbal_degrees->el_min_deg != -40 || config.gimbal_degrees->el_max_deg != 30 ||
-        config.gimbal_degrees->az_rate_max_deg_s != 30 || config.gimbal_degrees->el_rate_max_deg_s != 25 ||
-        config.gimbal_degrees->state_timeout_s != 0.3 || algorithm.platform_direction_count != 12 ||
-        algorithm.handover_terminal_weight != 1.5 || algorithm.mode_hysteresis != 1.6 ||
-        algorithm.mode_dwell_s != 2.5 || algorithm.anchor_smooth_max_m != 18.0 ||
-        algorithm.anchor_smooth_speed_k != 1.2 || algorithm.handover_ready_hold_s != 0.8 ||
-        algorithm.handover_ready_exit_scale != 1.25 ||
-        algorithm.replan_period_s != 0.75 || algorithm.replan_freeze_s != 3.25 ||
-        algorithm.short_prediction_max_s != 12.5 ||
-        algorithm.recovery_vz_deadband_m_s != 0.25 ||
-        algorithm.recovery_altitude_tolerance_m != 0.45 ||
-        algorithm.follow_gain_k != 0.2 || algorithm.follow_ref_natural_freq != 1.2 ||
-        algorithm.follow_ref_damping_ratio != 0.9 || algorithm.follow_ref_max_accel_m_s2 != 6.5 ||
-        algorithm.follow_ref_max_speed_m_s != 18.0 ||
-        algorithm.control_output_mode != plane::algorithm::MidcourseControlMode::Attitude ||
-        algorithm.yaw_mode != 0) {
+        config.terminal_guidance_stop_timeout_ms != 323) {
         return 6;
     }
 
-    plane::core::AppConfig mode_config;
-    if (!write_main("[midcourse_algorithm]\ncontrol_output_mode = Velocity\n") ||
-        !plane::core::load_config(path, mode_config, &first) ||
-        mode_config.midcourse_algorithm.control_output_mode != plane::algorithm::MidcourseControlMode::Velocity) {
+    // 导引头 INI 必须包含 [seeker] 节（不再接受旧的 [aisheng-d75] 节）；缺失文件或缺失 seeker_config_dir 均失败回退。
+    if (!write_seeker("aisheng-d75", "[aisheng-d75]\nmount_yaw_deg = 0\n") ||
+        plane::core::load_config(path, config, &first) || config.seeker_config_file != expected_aisheng_file) {
+        return 64;
+    }
+    std::filesystem::remove(expected_aisheng_file);
+    if (plane::core::load_config(path, config, &first) || config.seeker_config_file != expected_aisheng_file) {
+        return 65;
+    }
+    if (!write_seeker("aisheng-d75", valid_seeker_ini)) return 66;
+    auto missing_seeker_dir_options = custom_options;
+    missing_seeker_dir_options.seeker_config_dir.reset();
+    if (!write_main("", missing_seeker_dir_options) || plane::core::load_config(path, config, &first) ||
+        config.seeker_config_dir != cleanup.seeker_dir) {
+        return 67;
+    }
+
+    // 显式配置的 algorithm_config_file 必须可读且含 [midcourse_algorithm] 节；plane.ini 禁止再包含 [midcourse_algorithm] 或 gimbal_config_file。
+    if (!write_algorithm("[other_section]\ncontrol_output_mode = Velocity\n") ||
+        !write_main("algorithm_config_file = " + cleanup.algorithm_path + '\n', custom_options) ||
+        plane::core::load_config(path, config, &first) || config.midcourse_config_file != cleanup.algorithm_path) {
         return 71;
     }
-    if (!write_main("[midcourse_algorithm]\ncontrol_output_mode = VelocityAcceleration\n") ||
-        !plane::core::load_config(path, mode_config, &first) ||
-        mode_config.midcourse_algorithm.control_output_mode !=
-            plane::algorithm::MidcourseControlMode::VelocityAcceleration) {
+    if (!write_algorithm("[midcourse_algorithm]\ncontrol_output_mode = Velocity\n") ||
+        !write_main("[midcourse_algorithm]\ncontrol_output_mode = Velocity\n", custom_options) ||
+        plane::core::load_config(path, config, &first)) {
         return 72;
     }
-    if (!write_main("[midcourse_algorithm]\ncontrol_output_mode = InvalidMode\n") ||
-        plane::core::load_config(path, mode_config, &first) ||
-        mode_config.midcourse_algorithm.control_output_mode !=
-            plane::algorithm::MidcourseControlMode::VelocityAcceleration) {
+    {
+        std::ofstream file(path);
+        file << "[deployment]\nprofile = " << cleanup.profile_path << "\ngimbal_config_file = config/gimbal.ini\n"
+             << "[camera]\npod_state_report_hz = 5\n[behavior_tree]\ntree_update_rate_hz = 20\n"
+             << "[midcourse]\ntarget_history_size = 20\ntarget_timeout_ms = 5000\n";
+    }
+    if (plane::core::load_config(path, config, &first)) {
         return 73;
     }
 
-    const auto valid_aisheng_config = *config.gimbal_degrees;
-    if (!write_gimbal("[zhongke_d80]\nmount_yaw_deg = 0\n") ||
-        plane::core::load_config(path, config, &first) ||
-        !config.gimbal_degrees || config.gimbal_degrees->mount_pitch_deg != valid_aisheng_config.mount_pitch_deg) {
-        return 64;
-    }
-    if (!write_gimbal("[aisheng-d75]\nmount_yaw_deg = 0\n") ||
-        plane::core::load_config(path, config, &first) ||
-        !config.gimbal_degrees || config.gimbal_degrees->mount_pitch_deg != valid_aisheng_config.mount_pitch_deg) {
-        return 65;
-    }
-    if (!write_gimbal("[aisheng-d75]\nmount_yaw_rad = 0\nmount_pitch_rad = 1.57\n"
-                      "az_min_rad = -1\naz_max_rad = 1\nel_min_rad = -1\nel_max_rad = 0.5\n"
-                      "az_rate_max_rad_s = 1\nel_rate_max_rad_s = 1\nstate_timeout_s = 0.3\n") ||
-        plane::core::load_config(path, config, &first) ||
-        !config.gimbal_degrees || config.gimbal_degrees->mount_pitch_deg != valid_aisheng_config.mount_pitch_deg) {
-        return 67;
-    }
-    if (!write_gimbal("[aisheng-d75]\nmount_yaw_deg = 10\nmount_pitch_deg = 75\n"
-                      "az_min_deg = -50\naz_max_deg = 45\nel_min_deg = -40\nel_max_deg = 30\n"
-                      "az_rate_max_deg_s = 30\nel_rate_max_deg_s = 25\nstate_timeout_s = 0.3\n") ||
-        !write_main("[midcourse_algorithm]\ngimbal.mount_pitch_rad = 1.2\n") ||
-        plane::core::load_config(path, config, &first)) {
-        return 66;
+    // 中科型号自动解析 zhongke_d80.ini。
+    if (!write_profile("[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
+                       "pod_model = zhongke_d80\n") ||
+        !write_seeker("zhongke_d80", valid_seeker_ini) ||
+        !write_main("[logging]\nflush_interval_ms = 250\n"
+                    "[midcourse]\nhandover_signal = following\n"
+                    "[terminal_guidance]\nenter_on_handover = false\n"
+                    "status_validity_ms = 321\nstart_timeout_ms = 322\n"
+                    "status_timeout_ms = 1234\nstop_timeout_ms = 323\n",
+                    custom_options) ||
+        !plane::core::load_config(path, config, &first) ||
+        config.seeker_config_file != cleanup.seeker_dir + "/zhongke_d80.ini") {
+        return 79;
     }
 
     for (const std::string invalid : {"1", "0", "True", "False", "on", "off", "yes", "abc", ""}) {
@@ -317,7 +300,8 @@ int main() {
     }
     if (!write_main("") || !plane::core::load_config(path, config, &first) ||
         !config.terminal_guidance_enter_on_handover ||
-        config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady) {
+        config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady ||
+        config.midcourse_config_file != "lib/midcourse_algorithm.ini") {
         return 61;
     }
     if (!write_main("[midcourse]\nhandover_signal = following\n[terminal_guidance]\nenter_on_handover = false\n") ||
@@ -330,13 +314,15 @@ int main() {
         config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady) {
         return 70;
     }
-    RequiredOptions minimum_history_options;
+    auto minimum_history_options = default_options();
     minimum_history_options.target_history_size = "5";
     if (!write_main("", minimum_history_options) ||
         !plane::core::load_config(path, config, &first) || config.midcourse_target_history_size != 5) {
         return 46;
     }
 
+    // 捷联型号不需要 seeker_config_dir 或导引头 INI 文件。
+    std::filesystem::remove_all(cleanup.seeker_dir);
     RequiredOptions pod_options;
     pod_options.pod_state_report_hz = "8";
     if (!write_main("", pod_options)) return 7;
@@ -365,8 +351,7 @@ int main() {
         config.pod_status_forward_url != "udp://192.168.1.56:9000" ||
         config.midcourse_target_history_size != 20 || config.midcourse_target_timeout_ms != 5000 ||
         config.log_flush_interval_ms != 1000 ||
-        config.midcourse_algorithm.seeker_type != plane::algorithm::MidcourseSeekerType::Strapdown ||
-        config.gimbal_degrees ||
+        !config.seeker_config_dir.empty() || !config.seeker_config_file.empty() ||
         config.zenoh_listen != "tcp/192.168.1.100:7447" ||
         config.zenoh_connect != "tcp/192.168.1.41:7447,tcp/192.168.1.9:7447,tcp/192.168.1.102:7447") {
         return 9;
@@ -379,13 +364,18 @@ int main() {
         !config.pod_status_forward_url.empty()) {
         return 47;
     }
+    if (!write_seeker("aisheng-d75", valid_seeker_ini)) return 80;
+    auto tcp_pod_options = pod_options;
+    tcp_pod_options.seeker_config_dir = cleanup.seeker_dir;
+    if (!write_main("", tcp_pod_options)) return 81;
     const std::string tcp_aisheng_profile =
         "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
         "pod_local_ip = 192.168.1.120\npod_model = aisheng-d75\n"
         "pod_control_url = tcp://192.168.1.56:8001\n";
     if (!write_profile(tcp_aisheng_profile) || !plane::core::load_config(path, config, &first) ||
         config.pod_model != "aisheng-d75" || config.pod_local_ip != "192.168.1.120" ||
-        config.pod_control_url != "tcp://192.168.1.56:8001") {
+        config.pod_control_url != "tcp://192.168.1.56:8001" ||
+        config.seeker_config_file != expected_aisheng_file) {
         return 48;
     }
     const std::vector<std::string> second{"192.168.1.9"};
@@ -395,6 +385,7 @@ int main() {
         config.pod_video_url != "rtsp://192.168.1.56:8555/jielian_a2416a" || !config.pod_local_ip.empty() ||
         !config.pod_model.empty() || !config.pod_control_url.empty() ||
         config.pod_status_forward_enabled || !config.pod_status_forward_url.empty() ||
+        !config.seeker_config_file.empty() ||
         config.zenoh_listen != "tcp/192.168.1.9:7447" ||
         config.zenoh_connect != "tcp/192.168.1.100:7447,tcp/192.168.1.102:7447") {
         return 10;
@@ -420,7 +411,7 @@ int main() {
         uav1 + "[other]\nboard_ip = 192.168.1.100\nfc_url = udp://:14540\n",
         uav1 + "[other]\nboard_ip = invalid\nfc_url = udp://:14540\n",
         uav1 + "[other]\nboard_ip = 192.168.1.104\n",
-        uav1 + "[other]\nboard_ip = 192.168.1.104\nfc_url = udpout://192.168.1.56:14580junk\n",
+        uav1 + "[other]\nboard_ip = 192.168.1.104\nfc_url = udpout://192.1.56:14580junk\n",
         uav1 + "[other]\nboard_ip = 192.168.1.104\nfc_url = udpout://192.168.1.56:invalid\n",
         uav1 + "[other]\nboard_ip = 192.168.1.104\nfc_url = serial:///dev/ttyS0:0\n",
         uav1 + "[groundstation]\nip = station.local\n",
@@ -458,7 +449,7 @@ int main() {
         if (!write_profile(forward_base + invalid) || plane::core::load_config(path, config, &first) ||
             config.plane_id != "uav3" || !config.pod_status_forward_enabled ||
             config.pod_status_forward_url != "serial:///dev/ttyS1:230400") {
-            return 48;
+            return 49;
         }
     }
     if (!write_profile(uav1 + "[groundstation]\nip =\n" + uav3) ||
@@ -490,92 +481,30 @@ int main() {
         }
         if (plane::core::load_config(path, config, &first) || config.plane_id != retained.plane_id ||
             config.log_dir != retained.log_dir || config.fc_udp_url != retained.fc_udp_url ||
-            config.midcourse_algorithm.update_dt_s != retained.midcourse_algorithm.update_dt_s) {
+            config.bt_tick_period_s() != retained.bt_tick_period_s()) {
             return 16;
         }
     }
     if (!write_profile(uav1)) return 27;
-    const auto valid_midcourse_config = config.midcourse_algorithm;
-    for (const auto* invalid : {
-             "replan_period_s = 0\n",
-             "replan_period_s = -1\n",
-             "replan_freeze_s = 0\n",
-             "replan_freeze_s = -1\n",
-             "short_prediction_max_s = -0.1\n",
-             "short_prediction_max_s = nan\n",
-             "follow_ref_natural_freq = 0\n",
-             "follow_ref_natural_freq = -0.5\n",
-             "follow_ref_damping_ratio = 0\n",
-             "follow_ref_damping_ratio = -1\n",
-             "follow_ref_max_accel_m_s2 = 0\n",
-             "follow_ref_max_accel_m_s2 = -5\n",
-             "follow_ref_max_speed_m_s = -0.1\n",
-             "follow_ref_max_speed_m_s = nan\n",
-         }) {
-        if (!write_main(std::string("[midcourse_algorithm]\n") + invalid)) return 29;
-        if (plane::core::load_config(path, config, &first) ||
-            config.midcourse_algorithm.replan_period_s != valid_midcourse_config.replan_period_s ||
-            config.midcourse_algorithm.replan_freeze_s != valid_midcourse_config.replan_freeze_s ||
-            config.midcourse_algorithm.short_prediction_max_s != valid_midcourse_config.short_prediction_max_s ||
-            config.midcourse_algorithm.follow_ref_natural_freq != valid_midcourse_config.follow_ref_natural_freq ||
-            config.midcourse_algorithm.follow_ref_damping_ratio != valid_midcourse_config.follow_ref_damping_ratio ||
-            config.midcourse_algorithm.follow_ref_max_accel_m_s2 !=
-                valid_midcourse_config.follow_ref_max_accel_m_s2 ||
-            config.midcourse_algorithm.follow_ref_max_speed_m_s != valid_midcourse_config.follow_ref_max_speed_m_s) {
-            return 30;
-        }
-    }
-    for (const auto* invalid : {"-1", "33", "1.5", "abc", ""}) {
-        if (!write_main(std::string("[midcourse_algorithm]\nplatform_direction_count = ") + invalid + '\n')) {
-            return 52;
-        }
-        if (plane::core::load_config(path, config, &first) ||
-            config.midcourse_algorithm.platform_direction_count != valid_midcourse_config.platform_direction_count) {
-            return 53;
-        }
-    }
-    plane::core::AppConfig zero_prediction_config;
-    if (!write_main("[midcourse_algorithm]\nshort_prediction_max_s = 0\n") ||
-        !plane::core::load_config(path, zero_prediction_config, &first) ||
-        zero_prediction_config.midcourse_algorithm.short_prediction_max_s != 0.0) {
-        return 70;
-    }
     for (const auto* invalid : {"0", "-1", "5.5", "8Hz", "", "9999999999999999999"}) {
-        RequiredOptions options;
+        auto options = default_options();
         options.pod_state_report_hz = invalid;
         if (!write_main("", options)) return 17;
         if (plane::core::load_config(path, config, &first) || config.pod_state_report_hz != 8) return 18;
     }
-    RequiredOptions tree_options;
-    tree_options.tree_update_rate_hz = "10";
-    if (!write_main("[midcourse_algorithm]\nupdate_dt_s = 0.1\nenable_internal_terminal_confirmation = true\n"
-                    "confirm_boresight_deg = 6.0\nconfirm_rate_deg_s = 7.0\nconfirm_hold_s = 2.5\n", tree_options)) {
-        return 19;
-    }
-    if (!plane::core::load_config(path, config, &first) || config.bt_update_rate_hz != 10 ||
-        algorithm.update_dt_s != 0.1 || !algorithm.enable_internal_terminal_confirmation ||
-        algorithm.confirm_boresight_deg != 6.0 || algorithm.confirm_rate_deg_s != 7.0 ||
-        algorithm.confirm_hold_s != 2.5) {
-        return 20;
-    }
-    for (const auto* invalid : {"0.05", "0", "nan"}) {
-        if (!write_main(std::string("[midcourse_algorithm]\nupdate_dt_s = ") + invalid + '\n', tree_options)) {
-            return 21;
-        }
-        if (plane::core::load_config(path, config, &first) || algorithm.update_dt_s != 0.1) return 22;
-    }
+    auto tree_options = default_options();
     tree_options.tree_update_rate_hz = "40";
     if (!write_main("", tree_options)) return 23;
     if (!plane::core::load_config(path, config, &first) || config.bt_update_rate_hz != 40 ||
-        config.bt_tick_period_s() != 0.025 || algorithm.update_dt_s != 0.025) {
+        config.bt_tick_period_s() != 0.025) {
         return 24;
     }
     for (const auto* invalid : {"0", "-1", "12.5", "20Hz", "", "9999999999999999999"}) {
-        RequiredOptions options;
+        auto options = default_options();
         options.tree_update_rate_hz = invalid;
         if (!write_main("", options)) return 31;
         if (plane::core::load_config(path, config, &first) || config.bt_update_rate_hz != 40 ||
-            algorithm.update_dt_s != 0.025) {
+            config.bt_tick_period_s() != 0.025) {
             return 32;
         }
     }
@@ -626,7 +555,7 @@ int main() {
         }
         if (plane::core::load_config(path, config, &first) || config.pod_state_report_hz != 5 ||
             config.bt_update_rate_hz != 40 || config.midcourse_target_history_size != 20 ||
-            config.midcourse_target_timeout_ms != 5000 || algorithm.update_dt_s != 0.025) {
+            config.midcourse_target_timeout_ms != 5000 || config.bt_tick_period_s() != 0.025) {
             return 35;
         }
     }

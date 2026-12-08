@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
 # 组装 build/plane 独立运行目录（供 CMake 构建时自动调用）。
-# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs]
+# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs] [midcourse_alg_config]
 set -euo pipefail
 
 BUILD_DIR="${1:?需要 build 目录}"
 ROOT="${2:?需要工程根目录}"
 MIDCOURSE_ALG_LIB="${3:?需要构建使用的中制导算法库路径}"
 EXTRA_LIB_DIRS="${4:-}"
+MIDCOURSE_ALG_CONFIG="${5:-$(dirname "${MIDCOURSE_ALG_LIB}")/../config/midcourse_algorithm.ini}"
 PLANE_DIR="${BUILD_DIR}/plane"
+
+if [ ! -f "${MIDCOURSE_ALG_CONFIG}" ]; then
+  echo "未找到中制导算法配置文件: ${MIDCOURSE_ALG_CONFIG}" >&2
+  exit 1
+fi
 
 if [ ! -x "${PLANE_DIR}/plane" ]; then
   echo "未找到可执行文件: ${PLANE_DIR}/plane（请先构建 plane 目标）" >&2
   exit 1
 fi
 
-mkdir -p "${PLANE_DIR}/config/profiles" "${PLANE_DIR}/lib"
+mkdir -p "${PLANE_DIR}/config/profiles" "${PLANE_DIR}/config/seekers" "${PLANE_DIR}/lib"
 
 # 部署说明：随独立运行目录分发，部署端无需依赖源码树即可完成配置和启停。
 install -m 0644 "${ROOT}/README.md" "${PLANE_DIR}/README.md"
@@ -30,8 +36,8 @@ rm -rf -- "${PLANE_DIR}/plugins" "${PLANE_DIR}/models" "${PLANE_DIR}/configs" "$
 
 # 配置文件：每次从工程生成。
 install -m 0644 "${ROOT}/config/plane.ini" "${PLANE_DIR}/config/plane.ini"
-install -m 0644 "${ROOT}/config/gimbal.ini" "${PLANE_DIR}/config/gimbal.ini"
-rm -f -- "${PLANE_DIR}/config/plane.conf"
+rm -f -- "${PLANE_DIR}/config/plane.conf" "${PLANE_DIR}/config/gimbal.ini" "${PLANE_DIR}/config/seekers/"*.ini
+install -m 0644 "${ROOT}/config/seekers/"*.ini "${PLANE_DIR}/config/seekers/"
 install -m 0644 "${ROOT}/config/zenoh.json5" "${PLANE_DIR}/config/zenoh.json5"
 install -m 0644 "${ROOT}/config/profiles/"*.ini "${PLANE_DIR}/config/profiles/"
 
@@ -151,8 +157,9 @@ fi
 rm -f "${PLANE_DIR}"/lib/*
 cp -a "${LIB_STAGE}/private/." "${PLANE_DIR}/lib/"
 
-# 按 SONAME 分发构建时链接的算法库，保证与公共接口匹配。
+# 按 SONAME 分发构建时链接的算法库及配套算法参数 INI，保证与公共接口匹配。
 install -m 0644 "${MIDCOURSE_ALG_LIB}" "${PLANE_DIR}/lib/libmidcourse_alg.so"
+install -m 0644 "${MIDCOURSE_ALG_CONFIG}" "${PLANE_DIR}/lib/midcourse_algorithm.ini"
 
 rm -f "${LDD_SNAPSHOT}"
 rm -rf -- "${LIB_STAGE}"

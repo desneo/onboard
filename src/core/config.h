@@ -24,19 +24,6 @@ inline constexpr std::string_view midcourse_handover_signal_name(MidcourseHandov
     return signal == MidcourseHandoverSignal::Following ? "following" : "handover_ready";
 }
 
-/// 部署文件中的两轴导引头能力；调用中制导算法前再转换为 rad／rad/s。
-struct TwoAxisGimbalDegreesConfig {
-    double mount_yaw_deg = 0.0;
-    double mount_pitch_deg = 0.0;
-    double az_min_deg = 0.0;
-    double az_max_deg = 0.0;
-    double el_min_deg = 0.0;
-    double el_max_deg = 0.0;
-    double az_rate_max_deg_s = 0.0;
-    double el_rate_max_deg_s = 0.0;
-    double state_timeout_s = 0.0;
-};
-
 /// 运行配置；第一版系统参数与 SystemParam 对齐（ARCHITECTURE §7）。
 struct AppConfig {
     plane::model::SystemParam system_param;
@@ -48,8 +35,8 @@ struct AppConfig {
     std::string board_ip;
     std::string pod_local_ip;
     std::string pod_model;
-    std::string gimbal_config_file;
-    std::optional<TwoAxisGimbalDegreesConfig> gimbal_degrees;
+    std::string seeker_config_dir;
+    std::string seeker_config_file;
     std::string pod_video_url;
     std::string pod_control_url;
     bool pod_status_forward_enabled = false;
@@ -90,27 +77,12 @@ struct AppConfig {
     int midcourse_target_history_size = 0;
     int midcourse_target_timeout_ms = 0;
     MidcourseHandoverSignal midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;
-    bool midcourse_use_px4_limits = false;
+    std::string midcourse_config_file = "lib/midcourse_algorithm.ini";
     bool terminal_guidance_enter_on_handover = true;
     int terminal_guidance_status_validity_ms = 200;
     int terminal_guidance_start_timeout_ms = 200;
     int terminal_guidance_status_timeout_ms = 1000;
     int terminal_guidance_stop_timeout_ms = 200;
-    plane::algorithm::MidCourseConfig midcourse_algorithm = [](double tick_period_s) {
-        plane::algorithm::MidCourseConfig config;
-        config.max_horizontal_speed_m_s = 60.0;
-        config.max_climb_speed_m_s = 20.0;
-        config.max_descent_speed_m_s = 20.0;
-        config.cmd_accel_max_m_s2 = 20.0;
-        config.update_dt_s = tick_period_s;
-        config.target_invalid_grace_s = 3.0;
-        config.short_prediction_max_s = 20.0;
-        config.control_output_mode = plane::algorithm::MidcourseControlMode::Velocity;
-        config.yaw_mode = 1;
-        config.enable_internal_terminal_confirmation = false;
-        config.seeker_type = plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
-        return config;
-    }(bt_tick_period_s());
 };
 
 /// 根据机载部署预置中的吊舱品牌，解析中制导算法内部使用的导引头类型。

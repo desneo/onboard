@@ -1,10 +1,14 @@
 #include "task/nodes/midcourse_controller.h"
 
 #include <spdlog/spdlog.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -23,18 +27,121 @@ namespace {
 
 std::int64_t test_now_ms = 1'000'000;
 
-plane::core::TwoAxisGimbalDegreesConfig default_gimbal_degrees() {
-    return {0.0, 90.0, -60.0, 60.0, -80.0, 30.0, 60.0, 60.0, 0.1};
-}
-
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+std::string default_seeker_ini_text() {
+    return "[seeker]\n"
+           "mount_yaw_deg = 0.0\n"
+           "mount_pitch_deg = 90.0\n"
+           "az_min_deg = -60.0\n"
+           "az_max_deg = 60.0\n"
+           "el_min_deg = -80.0\n"
+           "el_max_deg = 30.0\n"
+           "az_rate_max_deg_s = 60.0\n"
+           "el_rate_max_deg_s = 60.0\n"
+           "state_timeout_s = 0.1\n";
+}
+
+std::string make_midcourse_ini_text(const std::string& control_output_mode = "Velocity",
+                                    const std::string& extra_overrides = {}) {
+    return "[midcourse_algorithm]\n"
+           "max_horizontal_speed_m_s = 20.0\n"
+           "max_climb_speed_m_s = 5.0\n"
+           "max_descent_speed_m_s = 5.0\n"
+           "vehicle_mass_kg = 5.0\n"
+           "max_thrust_n = 269.0\n"
+           "cmd_accel_max_m_s2 = 5.0\n"
+           "target_invalid_grace_s = 3.0\n"
+           "control_output_mode = " +
+           control_output_mode +
+           "\n"
+           "hover_brake_accel_m_s2 = 5.0\n"
+           "yaw_mode = 1\n"
+           "yaw_rate_max_deg_s = 30.0\n"
+           "half_fov_deg = 15.0\n"
+           "r_capture_min_m = 5.0\n"
+           "r_capture_max_m = 200.0\n"
+           "r_capture_nominal_m = 120.0\n"
+           "capture_discount = 0.7\n"
+           "sigma_dot_max_deg_s = 5.0\n"
+           "speed_ratio = 1.0\n"
+           "tol_pos_m = 20.0\n"
+           "tol_vel_m = 5.0\n"
+           "tol_accel_m_s2 = 5.0\n"
+           "min_altitude_m = 30.0\n"
+           "use_cost_search = true\n"
+           "w_time = 10.0\n"
+           "w_speed = 1.0\n"
+           "w_accel = 1.0\n"
+           "platform_direction_count = 0\n"
+           "handover_terminal_weight = 1.0\n"
+           "replan_period_s = 1.0\n"
+           "replan_freeze_s = 0.5\n"
+           "short_prediction_max_s = 20.0\n"
+           "mode_hysteresis = 1.4\n"
+           "mode_dwell_s = 3.0\n"
+           "anchor_smooth_max_m = 15.0\n"
+           "anchor_smooth_speed_k = 1.0\n"
+           "track_gain_k = 0.5\n"
+           "track_gain_d = 0.0\n"
+           "track_max_corr = 10.0\n"
+           "recovery_gain_k = 1.0\n"
+           "recovery_margin_m = 2.0\n"
+           "recovery_exit_hold_s = 0.5\n"
+           "recovery_altitude_tolerance_m = 0.3\n"
+           "recovery_vz_deadband_m_s = 0.2\n"
+           "follow_gain_k = 0.1\n"
+           "follow_ref_natural_freq = 0.5\n"
+           "follow_ref_damping_ratio = 1.0\n"
+           "follow_ref_max_accel_m_s2 = 5.0\n"
+           "follow_ref_max_speed_m_s = 0.0\n"
+           "enable_internal_terminal_confirmation = false\n"
+           "confirm_boresight_deg = 5.0\n"
+           "confirm_rate_deg_s = 5.0\n"
+           "confirm_hold_s = 2.0\n"
+           "handover_ready_hold_s = 1.0\n"
+           "handover_ready_exit_scale = 1.1\n" +
+           extra_overrides;
+}
+
+struct TempIniFiles {
+    TempIniFiles() {
+        char tmpl[] = "/tmp/plane-midcourse-ctrl-XXXXXX";
+        char* created = mkdtemp(tmpl);
+        require(created != nullptr, "创建中制导测试临时目录失败");
+        dir = created;
+        seeker_path = dir + "/aisheng-d75.ini";
+        midcourse_path = dir + "/midcourse_algorithm.ini";
+        write_seeker(default_seeker_ini_text());
+        write_midcourse(make_midcourse_ini_text());
+    }
+
+    ~TempIniFiles() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    void write_seeker(const std::string& content) const {
+        std::ofstream out(seeker_path);
+        out << content;
+        require(static_cast<bool>(out), "写入测试导引头 INI 失败");
+    }
+
+    void write_midcourse(const std::string& content) const {
+        std::ofstream out(midcourse_path);
+        out << content;
+        require(static_cast<bool>(out), "写入测试中制导 INI 失败");
+    }
+
+    std::string dir;
+    std::string seeker_path;
+    std::string midcourse_path;
+};
+
 class FakeFlightControl final : public plane::flight_control::FlightControlApi {
    public:
-    bool cached_flight_params_available = true;
-    mutable int cached_flight_params_gets = 0;
     int attitude_calls = 0;
     int velocity_calls = 0;
     int clear_calls = 0;
@@ -67,18 +174,9 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
         ++attitude_calls;
         return true;
     }
-    bool get_cached_flight_control_params(plane::flight_control::FlightControlParams& value,
-                                          std::string& error) const override {
-        ++cached_flight_params_gets;
-        if (!cached_flight_params_available) {
-            error = "PX4 参数缓存未就绪";
-            return false;
-        }
-        value.mpc_xy_vel_max = 15.0;
-        value.mpc_z_vel_max_up = 5.0;
-        value.mpc_z_vel_max_dn = 5.0;
-        value.mpc_acc_hor_max = 6.0;
-        return true;
+    bool get_cached_flight_control_params(plane::flight_control::FlightControlParams&, std::string& error) const override {
+        error = "中制导算法不应读取飞控参数缓存";
+        return false;
     }
     std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_guidance_status() const override {
         return plane::flight_control::TerminalGuidanceStatus{
@@ -150,10 +248,10 @@ struct TimeoutFixture {
         test_now_ms = 1'000'000;
         config.bt_update_rate_hz = 20;
         config.pod_model = "aisheng-d75";
-        config.gimbal_degrees = default_gimbal_degrees();
+        config.seeker_config_file = ini_files.seeker_path;
+        config.midcourse_config_file = ini_files.midcourse_path;
         config.midcourse_target_history_size = target_history_size;
         config.midcourse_target_timeout_ms = 5000;
-        config.midcourse_algorithm.update_dt_s = config.bt_tick_period_s();
         state.value.geoPos = target("", 0).geoPos;
         state.value.startPos = state.value.geoPos;
         state.value.yaw_deg = 42.0F;
@@ -198,6 +296,7 @@ struct TimeoutFixture {
         require(flight.velocity_calls + flight.attitude_calls == before, "超时 tick 不得下发控制");
     }
 
+    TempIniFiles ini_files;
     plane::core::EventBus events;
     plane::core::AppConfig config;
     FakeFlightControl flight;
@@ -411,17 +510,17 @@ int main() {
         test_only_accepted_current_target_refreshes_timeout();
         test_independent_initialization_timeout_and_invalid_config();
         test_now_ms = 1'000'000;
+        TempIniFiles ini_files;
         plane::core::EventBus events;
         plane::core::AppConfig config;
         config.bt_update_rate_hz = 20;
         config.pod_model = "aisheng-d75";
-        config.gimbal_degrees = default_gimbal_degrees();
+        config.seeker_config_file = ini_files.seeker_path;
+        config.midcourse_config_file = ini_files.midcourse_path;
         config.midcourse_init_timeout_ms = 30000;
         config.midcourse_target_history_size = 20;
         config.midcourse_target_timeout_ms = 5000;
-        config.midcourse_algorithm.update_dt_s = config.bt_tick_period_s();
         FakeFlightControl flight;
-        flight.cached_flight_params_available = false;
         FakeStateStore state;
         state.value.geoPos.latitude = 30.0;
         state.value.geoPos.longitude = 120.0;
@@ -444,32 +543,18 @@ int main() {
         controller.stop();
         config.pod_model = "aisheng-d75";
 
-        config.midcourse_algorithm.r_capture_max_m = config.midcourse_algorithm.r_capture_min_m;
-        require(controller.begin("", store.gcs_target_revision(), error), "自动选目标非法配置场景未启动");
+        // 非法导引头 INI 应在无目标历史的首拍立即由 initSeekerFromIni 拦截失败。
+        std::string invalid_seeker = default_seeker_ini_text();
+        invalid_seeker.replace(invalid_seeker.find("state_timeout_s = 0.1"),
+                               std::string("state_timeout_s = 0.1").size(), "state_timeout_s = 0.0");
+        ini_files.write_seeker(invalid_seeker);
+        require(controller.begin("", store.gcs_target_revision(), error), "非法导引头配置场景未启动");
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
-                    error == "中制导配置校验失败: r_capture 窗口非法",
-                "自动模式无目标时应先校验配置而不是等待目标: " + error);
+                    error.rfind("中制导 initSeekerFromIni 失败: ", 0) == 0 &&
+                    error.find("state_timeout_s") != std::string::npos,
+                "非法导引头 INI 应在等待目标历史前立即失败: " + error);
         controller.stop();
-        config.midcourse_algorithm.r_capture_max_m = 500.0;
-
-        config.midcourse_algorithm.follow_ref_natural_freq = 0.0;
-        require(controller.begin("", store.gcs_target_revision(), error), "非法二阶跟随参数场景未启动");
-        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
-                    error == "中制导配置校验失败: follow_ref_natural_freq 必须为有限正数",
-                "非法二阶跟随参数应提前触发配置校验失败: " + error);
-        controller.stop();
-        config.midcourse_algorithm.follow_ref_natural_freq = 0.5;
-        config.midcourse_algorithm.follow_ref_damping_ratio = 1.0;
-        config.midcourse_algorithm.follow_ref_max_accel_m_s2 = 5.0;
-        config.midcourse_algorithm.follow_ref_max_speed_m_s = 0.0;
-
-        config.midcourse_algorithm.short_prediction_max_s = -1.0;
-        require(controller.begin("", store.gcs_target_revision(), error), "非法预测时域上限场景未启动");
-        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
-                    error == "中制导配置校验失败: short_prediction_max_s 必须 ≥ 0",
-                "非法预测时域上限应提前触发配置校验失败: " + error);
-        controller.stop();
-        config.midcourse_algorithm.short_prediction_max_s = 20.0;
+        ini_files.write_seeker(default_seeker_ini_text());
 
         for (int index = 0; index < 20; ++index) {
             events.publish(plane::communication::events::kGcsTargetReceived, target("target", index));
@@ -484,13 +569,11 @@ int main() {
         }
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "使用本次会话 20 帧初始化失败: " + error);
-        require(flight.cached_flight_params_gets == 0 && flight.velocity_calls == 1,
-                "INI 限值模式不应读取 PX4 缓存，且应下发首个纯速度指令");
+        require(flight.velocity_calls == 1, "初始化后应下发首个纯速度指令");
         require(camera.begin_calls == 1 && camera.gimbal_set_calls == 1 && camera.last_angles &&
                     std::isfinite(camera.last_angles->yaw_deg) && std::isfinite(camera.last_angles->pitch_deg),
                 "真实中制导 SO 未逐 tick 生成有限的两轴吊舱角度");
-        const double max_first_step_deg =
-            config.midcourse_algorithm.yaw_rate_max_deg_s * config.midcourse_algorithm.update_dt_s;
+        const double max_first_step_deg = 30.0 * config.bt_tick_period_s();
         require(flight.last_velocity && std::isfinite(flight.last_velocity->yaw_deg) &&
                     std::abs(std::remainder(flight.last_velocity->yaw_deg - 42.0, 360.0)) <=
                         max_first_step_deg + 1e-6,
@@ -526,16 +609,13 @@ int main() {
         require(flight.velocity_calls == 71, "雷达中断期间未逐 tick 执行规划和 NED 速度");
 
         controller.stop();
-        config.midcourse_use_px4_limits = true;
-        config.midcourse_algorithm.control_output_mode = plane::algorithm::MidcourseControlMode::Attitude;
-        flight.cached_flight_params_available = true;
+        ini_files.write_midcourse(make_midcourse_ini_text("Attitude"));
         require(controller.begin("target", store.gcs_target_revision(), error), "重复会话启动失败");
         for (int index = 41; index < 61; ++index) {
             events.publish(plane::communication::events::kGcsTargetReceived, target("target", index));
         }
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "重复会话未从本次新收 20 帧重新初始化: " + error);
-        require(flight.cached_flight_params_gets == 1, "PX4 限值模式未获取飞控参数缓存");
         require(flight.attitude_calls == 1 && flight.velocity_calls == 71, "姿态档未下发姿态指令");
         double norm_squared = 0.0;
         for (double value : flight.last_attitude.quat_body_to_ned) norm_squared += value * value;
@@ -543,24 +623,25 @@ int main() {
                 "姿态档输出的四元数或推力无效");
         controller.stop();
 
-        flight.cached_flight_params_available = false;
-        require(controller.begin("target", store.gcs_target_revision(), error), "参数失败场景未启动");
-        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure,
-                "PX4 参数缓存未就绪应终止中制导");
-        controller.stop();
-
-        config.midcourse_use_px4_limits = false;
-        config.midcourse_algorithm.r_capture_max_m = config.midcourse_algorithm.r_capture_min_m;
-        require(controller.begin("无历史航迹", store.gcs_target_revision(), error), "非法捕获窗口场景未启动");
+        // 非法中制导算法 INI 参数由 initFromIni 拒绝，且不得下发 Offboard 指令。
+        std::string invalid_capture_ini = make_midcourse_ini_text("Velocity");
+        invalid_capture_ini.replace(invalid_capture_ini.find("r_capture_max_m = 200.0"),
+                                    std::string("r_capture_max_m = 200.0").size(), "r_capture_max_m = 5.0");
+        ini_files.write_midcourse(invalid_capture_ini);
+        require(controller.begin("bad-config-target", store.gcs_target_revision(), error), "非法捕获窗口场景未启动");
+        for (int index = 0; index < 20; ++index) {
+            events.publish(plane::communication::events::kGcsTargetReceived, target("bad-config-target", index));
+        }
         error.clear();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
-                    error == "中制导配置校验失败: r_capture 窗口非法",
-                "非法捕获窗口应在等待雷达历史前终止中制导: " + error);
+                    error.rfind("中制导 initFromIni 失败: ", 0) == 0 &&
+                    error.find("r_capture 窗口非法") != std::string::npos,
+                "非法捕获窗口应由 initFromIni 拒绝并终止中制导: " + error);
         require(flight.velocity_calls == 71 && flight.attitude_calls == 1,
-                "中制导配置校验失败后仍下发了 Offboard 指令");
+                "中制导算法 INI 校验失败后仍下发了 Offboard 指令");
         controller.stop();
 
-        config.midcourse_algorithm.r_capture_max_m = 500.0;
+        ini_files.write_midcourse(make_midcourse_ini_text("Velocity"));
         require(controller.begin("bad-init-target", store.gcs_target_revision(), error),
                 "非法初始化量测场景未启动");
         for (int index = 0; index < 20; ++index) {
@@ -569,8 +650,8 @@ int main() {
             events.publish(plane::communication::events::kGcsTargetReceived, init_measurement);
         }
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
-                    error.rfind("中制导 init 失败: ", 0) == 0,
-                "MidcourseAlgorithm::init 拒绝非法历史时应终止中制导: " + error);
+                    error.rfind("中制导 initFromIni 失败: ", 0) == 0,
+                "MidcourseAlgorithm::initFromIni 拒绝非法历史时应终止中制导: " + error);
         require(flight.velocity_calls == 71 && flight.attitude_calls == 1,
                 "算法初始化失败后仍下发了 Offboard 指令");
         controller.stop();
@@ -587,7 +668,7 @@ int main() {
                 "航向校验失败后仍下发了 Offboard 指令");
         controller.stop();
         state.value.yaw_deg = 42.0F;
-        config.midcourse_algorithm.control_output_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
+        ini_files.write_midcourse(make_midcourse_ini_text("VelocityAcceleration"));
 
         require(controller.begin("bad-target", store.gcs_target_revision(), error), "非法增量量测场景未启动");
         for (int index = 0; index < 20; ++index) {

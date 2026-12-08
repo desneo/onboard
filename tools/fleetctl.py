@@ -32,6 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "tests" / "fleet.ini"
 PLANE_CONFIG = "config/plane.ini"
 PROFILE_DIR = "config/profiles"
+SEEKER_DIR = "config/seekers"
+DEFAULT_MIDCOURSE_CONFIG = "lib/midcourse_algorithm.ini"
 SITL_REMOTE_PORT_RANGES = ((14580, 14589), (14280, 14289))
 SERIAL_BAUD_RATES = frozenset(
     (
@@ -415,9 +417,10 @@ def require_local_commands(commands: Iterable[str]) -> None:
 def bundle_problems(bundle: Path) -> list[str]:
     required_files = [
         "plane", "runplane.sh", "stopplane.sh", "install-plane-service.sh", PLANE_CONFIG,
-        "config/gimbal.ini", "config/zenoh.json5",
+        "config/zenoh.json5", DEFAULT_MIDCOURSE_CONFIG,
     ]
     required_files.extend(f"{PROFILE_DIR}/{path.name}" for path in sorted((ROOT / PROFILE_DIR).glob("*.ini")))
+    required_files.extend(f"{SEEKER_DIR}/{path.name}" for path in sorted((ROOT / SEEKER_DIR).glob("*.ini")))
     required_dirs = ["lib"]
     problems = [name for name in required_files if not (bundle / name).is_file()]
     problems.extend(name + "/" for name in required_dirs if not (bundle / name).is_dir())
@@ -1067,35 +1070,39 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
         raise FleetError(f"{plane.plane_id} 读取运行包配置失败: {exc}") from exc
     configuration = PlaneConfiguration(main, profile, profile_text, settings)
     validate_deployment_identity(plane, configuration)
+    if parser.has_section("midcourse_algorithm"):
+        raise FleetError(f"运行包 {PLANE_CONFIG} 不支持 [midcourse_algorithm] 章节，请使用独立算法配置文件")
+    if parser.has_option("deployment", "gimbal_config_file"):
+        raise FleetError(f"运行包 {PLANE_CONFIG} 不支持 deployment.gimbal_config_file，请使用 deployment.seeker_config_dir")
+    algorithm_reference = configuration.get("midcourse", "algorithm_config_file", DEFAULT_MIDCOURSE_CONFIG).strip()
+    if not algorithm_reference:
+        raise FleetError(f"运行包 {PLANE_CONFIG} 的 midcourse.algorithm_config_file 不能为空")
+    algorithm_file = bundle_config_file(bundle, algorithm_reference, "midcourse.algorithm_config_file")
+    algorithm_parser = configparser.ConfigParser(
+        interpolation=None, delimiters=("=",), inline_comment_prefixes=("#", ";")
+    )
+    try:
+        algorithm_parser.read_string(algorithm_file.read_text(encoding="utf-8-sig"), source=str(algorithm_file))
+    except (configparser.Error, OSError, UnicodeError) as exc:
+        raise FleetError(f"读取中制导算法参数文件失败: {exc}") from exc
+    if not algorithm_parser.has_section("midcourse_algorithm"):
+        raise FleetError("中制导算法参数文件缺少 [midcourse_algorithm] 章节")
     if configuration.get("camera", "pod_model") in {"aisheng-d75", "zhongke_d80"}:
-        gimbal_reference = configuration.get("deployment", "gimbal_config_file").strip()
-        if not gimbal_reference:
-            raise FleetError(f"运行包 {PLANE_CONFIG} 的 deployment.gimbal_config_file 缺失或为空")
-        gimbal_file = bundle_config_file(bundle, gimbal_reference, "deployment.gimbal_config_file")
-        gimbal_parser = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+        seeker_dir = configuration.get("deployment", "seeker_config_dir").strip()
+        if not seeker_dir:
+            raise FleetError(f"运行包 {PLANE_CONFIG} 的 deployment.seeker_config_dir 缺失或为空")
+        pod_model = configuration.get("camera", "pod_model")
+        seeker_reference = f"{seeker_dir.rstrip('/')}/{pod_model}.ini"
+        seeker_file = bundle_config_file(bundle, seeker_reference, "deployment.seeker_config_dir")
+        seeker_parser = configparser.ConfigParser(
+            interpolation=None, delimiters=("=",), inline_comment_prefixes=("#", ";")
+        )
         try:
-            gimbal_parser.read_string(gimbal_file.read_text(encoding="utf-8"), source=str(gimbal_file))
+            seeker_parser.read_string(seeker_file.read_text(encoding="utf-8-sig"), source=str(seeker_file))
         except (configparser.Error, OSError, UnicodeError) as exc:
             raise FleetError(f"读取导引头参数文件失败: {exc}") from exc
-        pod_model = configuration.get("camera", "pod_model")
-        if not gimbal_parser.has_section(pod_model):
-            raise FleetError(f"导引头参数文件缺少 [{pod_model}] 章节")
-        required = {
-            "mount_yaw_deg", "mount_pitch_deg", "az_min_deg", "az_max_deg", "el_min_deg", "el_max_deg",
-            "az_rate_max_deg_s", "el_rate_max_deg_s", "state_timeout_s",
-        }
-        section = gimbal_parser[pod_model]
-        if set(section) != required:
-            raise FleetError(f"导引头参数文件 [{pod_model}] 的参数项不完整或含未知项")
-        try:
-            values = {key: float(section[key]) for key in required}
-        except ValueError as exc:
-            raise FleetError(f"导引头参数文件 [{pod_model}] 含非法数值") from exc
-        if (not all(math.isfinite(value) for value in values.values()) or
-            values["az_min_deg"] >= values["az_max_deg"] or
-            values["el_min_deg"] >= values["el_max_deg"] or
-            min(values["az_rate_max_deg_s"], values["el_rate_max_deg_s"], values["state_timeout_s"]) <= 0):
-            raise FleetError(f"导引头参数文件 [{pod_model}] 含非法数值范围")
+        if not seeker_parser.has_section("seeker"):
+            raise FleetError(f"导引头参数文件 {seeker_reference} 缺少 [seeker] 章节")
     return configuration
 
 
@@ -2262,15 +2269,28 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         flight_endpoint = configuration.get("flight_control", "udp_url")
         if configuration.get("flight_control", "link_type") == "serial":
             flight_endpoint = f"serial://{configuration.get('flight_control', 'serial_device')}:{configuration.get('flight_control', 'serial_baud')}"
-        mode = configuration.get("midcourse_algorithm", "control_output_mode", "Velocity")
+        raw_mode = "Velocity"
+        algorithm_reference = configuration.get("midcourse", "algorithm_config_file", DEFAULT_MIDCOURSE_CONFIG).strip()
+        algorithm_ini = deployment.directory / (algorithm_reference or DEFAULT_MIDCOURSE_CONFIG)
+        if algorithm_ini.is_file():
+            algorithm_parser = configparser.ConfigParser(
+                interpolation=None, delimiters=("=",), inline_comment_prefixes=("#", ";")
+            )
+            algorithm_parser.read_string(algorithm_ini.read_text(encoding="utf-8-sig"), source=str(algorithm_ini))
+            raw_mode = algorithm_parser.get("midcourse_algorithm", "control_output_mode", fallback="Velocity").strip()
+        mode = {
+            "velocity": "Velocity",
+            "velocity_acceleration": "VelocityAcceleration",
+            "velocityacceleration": "VelocityAcceleration",
+            "attitude": "Attitude",
+        }.get(raw_mode.lower(), raw_mode)
         midcourse_command = {
             "Velocity": "mode=Velocity value=VelocityAccelerationCommand",
             "VelocityAcceleration": "mode=VelocityAcceleration value=VelocityAccelerationCommand",
             "Attitude": "mode=Attitude value=AttitudeCommand",
         }.get(mode)
         if midcourse_command is None:
-            raise FleetError(f"control_output_mode 无效: {mode}")
-        use_px4_limits = configuration.get("midcourse_algorithm", "use_px4_limits", "false").lower() in {"1", "true", "on"}
+            raise FleetError(f"control_output_mode 无效: {raw_mode}")
         handover_signal = configuration.get("midcourse", "handover_signal", "handover_ready")
         if handover_signal not in {"handover_ready", "following"}:
             raise FleetError(f"midcourse.handover_signal 无效: {handover_signal}（必须为 handover_ready 或 following）")
@@ -2304,7 +2324,6 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         def flight_ready() -> bool:
             text = plane_log("flight-wait")
             return (flight_system_connected(text)
-                    and (not use_px4_limits or "飞控系统参数已缓存" in text)
                     and f"收到有效吊舱遥测: pod_model={pod_model}" in text
                     and (not sitl_auto_target or terminal_guidance_ready(text))
                     and remote.run(plane, "pgrep -x plane >/dev/null", check=False).returncode == 0)
@@ -2631,15 +2650,14 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         running_text = anti_uav_task_log(plane_log("midcourse-sustained"), task_id)
         if "行为树结束: currentBehaviorTree=AntiUav" in running_text:
             raise FleetError("AntiUav 在外部停止前自行结束")
-        cache_index = running_text.find("飞控系统参数已缓存")
-        session_index = running_text.find("中制导会话启动")
-        algorithm_init_index = running_text.find("中制导算法 MidcourseAlgorithm::init 输入")
+        seeker_init_index = running_text.find("中制导算法 MidcourseAlgorithm::initSeekerFromIni 输入")
+        algorithm_init_index = running_text.find("中制导算法 MidcourseAlgorithm::initFromIni 输入")
         algorithm_update_index = running_text.find("中制导算法 MidcourseAlgorithm::update 输入")
         target_update_index = running_text.find("中制导算法首次增量量测更新")
-        if use_px4_limits and not (0 <= cache_index < session_index):
-            raise FleetError("飞控系统参数未在中制导会话启动前完成缓存")
+        if seeker_type == "TwoAxisGimbal" and not (0 <= seeker_init_index < algorithm_init_index):
+            raise FleetError("两轴中制导未在 initFromIni 前调用 initSeekerFromIni")
         if not (0 <= algorithm_init_index < algorithm_update_index < target_update_index):
-            raise FleetError("中制导接口调用顺序不符合 init → update → updateTarget")
+            raise FleetError("中制导接口调用顺序不符合 initFromIni → update → updateTarget")
         passed(
             f"本次任务累计 {target_history_size} 帧、接口调用顺序、第 {target_history_size + 1} 帧更新、"
             f"{mode} Offboard 与持续运行验证通过"

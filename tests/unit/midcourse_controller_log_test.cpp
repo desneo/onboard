@@ -22,14 +22,15 @@ namespace {
 
 std::int64_t test_now_ms = 1'000'000;
 constexpr double kTestPi = 3.14159265358979323846;
-constexpr double kTestRadToDeg = 180.0 / kTestPi;
 
 struct AlgorithmCalls {
+    int init_seeker = 0;
     int init = 0;
     int update = 0;
     int update_gimbal = 0;
     int update_target = 0;
     int get_telemetry = 0;
+    bool fail_init_seeker = false;
     bool fail_update = false;
     bool fail_update_gimbal = false;
     bool invalid_gimbal_output = false;
@@ -37,11 +38,16 @@ struct AlgorithmCalls {
     bool omit_yaw = false;
     bool following = false;
     bool handover_ready = false;
+    plane::algorithm::MidcourseControlMode configured_mode =
+        plane::algorithm::MidcourseControlMode::Velocity;
     plane::algorithm::TwoAxisGimbalControlMode gimbal_mode =
         plane::algorithm::TwoAxisGimbalControlMode::AngleTrack;
     std::optional<plane::algorithm::MidcourseVehicleState> last_gimbal_vehicle;
     std::optional<plane::algorithm::TwoAxisGimbalState> last_gimbal_state;
-    std::optional<plane::algorithm::TwoAxisGimbalConfig> last_init_gimbal;
+    std::string last_seeker_ini_path;
+    std::optional<plane::algorithm::MidcourseSeekerType> last_seeker_type;
+    std::string last_midcourse_ini_path;
+    double last_update_dt_s = 0.0;
     std::int64_t init_advance_ms = 0;
     std::int64_t update_advance_ms = 0;
 } algorithm_calls;
@@ -286,7 +292,7 @@ namespace plane::algorithm {
 
 // 仅在本测试目标内替代算法门面，精确控制失败时机并统计每次调用。
 struct MidcourseAlgorithm::Impl {
-    MidcourseControlMode mode = MidcourseControlMode::VelocityAcceleration;
+    MidcourseControlMode mode = MidcourseControlMode::Velocity;
 };
 
 MidcourseAlgorithm::MidcourseAlgorithm() : impl_(std::make_unique<Impl>()) {}
@@ -294,12 +300,26 @@ MidcourseAlgorithm::~MidcourseAlgorithm() = default;
 MidcourseAlgorithm::MidcourseAlgorithm(MidcourseAlgorithm&&) noexcept = default;
 MidcourseAlgorithm& MidcourseAlgorithm::operator=(MidcourseAlgorithm&&) noexcept = default;
 
-bool MidcourseAlgorithm::init(const std::vector<TargetMeasurement>& history, const plane::model::GeoPoint&,
-                             const MidCourseConfig& config, std::string& error) {
+bool MidcourseAlgorithm::initSeekerFromIni(const std::string& ini_path, MidcourseSeekerType seeker_type,
+                                           std::string& error) {
+    ++algorithm_calls.init_seeker;
+    algorithm_calls.last_seeker_ini_path = ini_path;
+    algorithm_calls.last_seeker_type = seeker_type;
+    if (algorithm_calls.fail_init_seeker) {
+        error = "测试注入的导引头 INI 错误";
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+bool MidcourseAlgorithm::initFromIni(const std::vector<TargetMeasurement>& history, const plane::model::GeoPoint&,
+                                     const std::string& ini_path, double update_dt_s, std::string& error) {
     require(history.size() == 20, "日志测试初始化未获得完整 20 帧历史");
     ++algorithm_calls.init;
-    impl_->mode = config.control_output_mode;
-    algorithm_calls.last_init_gimbal = config.gimbal;
+    impl_->mode = algorithm_calls.configured_mode;
+    algorithm_calls.last_midcourse_ini_path = ini_path;
+    algorithm_calls.last_update_dt_s = update_dt_s;
     test_now_ms += algorithm_calls.init_advance_ms;
     error.clear();
     return true;
@@ -388,6 +408,11 @@ bool MidcourseAlgorithm::getTelemetry(MidcourseTelemetry& output, std::string& e
     return true;
 }
 
+bool MidcourseAlgorithm::notifyHandoverConfirmed(std::string& error) {
+    error.clear();
+    return true;
+}
+
 }  // namespace plane::algorithm
 
 int main() {
@@ -404,35 +429,10 @@ int main() {
         config.terminal_guidance_enter_on_handover = false;
         config.bt_update_rate_hz = 20;
         config.pod_model = "aisheng-d75";
+        config.seeker_config_file = "config/seekers/aisheng-d75.ini";
+        config.midcourse_config_file = "lib/midcourse_algorithm.ini";
         config.midcourse_target_history_size = 20;
         config.midcourse_target_timeout_ms = 5000;
-        config.midcourse_algorithm.update_dt_s = config.bt_tick_period_s();
-        config.midcourse_algorithm.seeker_type = plane::algorithm::MidcourseSeekerType::Strapdown;
-        config.midcourse_algorithm.enable_internal_terminal_confirmation = false;
-        config.midcourse_algorithm.max_horizontal_speed_m_s = 30.126;
-        config.midcourse_algorithm.max_climb_speed_m_s = 5.004;
-        config.midcourse_algorithm.max_descent_speed_m_s = 5.006;
-        config.midcourse_algorithm.cmd_accel_max_m_s2 = 5.126;
-        config.midcourse_algorithm.yaw_rate_max_deg_s = 30.126;
-        config.gimbal_degrees = plane::core::TwoAxisGimbalDegreesConfig{
-            -0.001 * kTestRadToDeg, 1.2 * kTestRadToDeg,
-            -1.1 * kTestRadToDeg, 1.1 * kTestRadToDeg,
-            -1.2 * kTestRadToDeg, 0.4 * kTestRadToDeg,
-            0.8 * kTestRadToDeg, 0.7 * kTestRadToDeg, 0.25};
-        config.midcourse_algorithm.platform_direction_count = 12;
-        config.midcourse_algorithm.handover_terminal_weight = 2.5;
-        config.midcourse_algorithm.short_prediction_max_s = 18.5;
-        config.midcourse_algorithm.mode_hysteresis = 1.8;
-        config.midcourse_algorithm.mode_dwell_s = 4.0;
-        config.midcourse_algorithm.anchor_smooth_max_m = 17.0;
-        config.midcourse_algorithm.anchor_smooth_speed_k = 1.5;
-        config.midcourse_algorithm.follow_gain_k = 0.25;
-        config.midcourse_algorithm.follow_ref_natural_freq = 1.5;
-        config.midcourse_algorithm.follow_ref_damping_ratio = 0.85;
-        config.midcourse_algorithm.follow_ref_max_accel_m_s2 = 6.126;
-        config.midcourse_algorithm.follow_ref_max_speed_m_s = 12.344;
-        config.midcourse_algorithm.handover_ready_hold_s = 0.75;
-        config.midcourse_algorithm.handover_ready_exit_scale = 1.2;
         FakeFlightControl flight;
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
@@ -469,17 +469,12 @@ int main() {
         require(controller.begin("log-target", store.gcs_target_revision(), error), "日志测试会话启动失败");
         publish_session_history();
         tick(0);
-        require(algorithm_calls.last_init_gimbal &&
-                    std::abs(algorithm_calls.last_init_gimbal->mount_yaw_rad + 0.001) < 1e-12 &&
-                    std::abs(algorithm_calls.last_init_gimbal->mount_pitch_rad - 1.2) < 1e-12 &&
-                    std::abs(algorithm_calls.last_init_gimbal->az_min_rad + 1.1) < 1e-12 &&
-                    std::abs(algorithm_calls.last_init_gimbal->az_max_rad - 1.1) < 1e-12 &&
-                    std::abs(algorithm_calls.last_init_gimbal->el_min_rad + 1.2) < 1e-12 &&
-                    std::abs(algorithm_calls.last_init_gimbal->el_max_rad - 0.4) < 1e-12 &&
-                    std::abs(algorithm_calls.last_init_gimbal->az_rate_max_rad_s - 0.8) < 1e-12 &&
-                    std::abs(algorithm_calls.last_init_gimbal->el_rate_max_rad_s - 0.7) < 1e-12 &&
-                    std::abs(algorithm_calls.last_init_gimbal->state_timeout_s - 0.25) < 1e-12,
-                "云台角度配置未在算法初始化前转换为弧度");
+        require(algorithm_calls.init_seeker == 1 &&
+                    algorithm_calls.last_seeker_ini_path == "config/seekers/aisheng-d75.ini" &&
+                    algorithm_calls.last_seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal &&
+                    algorithm_calls.last_midcourse_ini_path == "lib/midcourse_algorithm.ini" &&
+                    std::abs(algorithm_calls.last_update_dt_s - 0.05) < 1e-12,
+                "导引头与中制导算法 INI 路径或周期未正确传入门面");
         require_update_pairs(*sink, {1'000'000});
         for (int index = 1; index <= 9; ++index) {
             test_now_ms = 1'000'000 + index * 50;
@@ -537,43 +532,30 @@ int main() {
         require_fields(gimbal_outputs.front().text,
                        {"返回值=true", "mode=AngleTrack", "az_rad=0.52", "el_rad=-0.79",
                         "pod_angles={yaw_deg=30.00 pitch_deg=-45.00}", "error="});
-        const auto init_input = sink->matching("::init 输入:").front().text;
+        const auto seeker_init_inputs = sink->matching("::initSeekerFromIni 输入:");
+        const auto seeker_init_outputs = sink->matching("::initSeekerFromIni 输出:");
+        require(seeker_init_inputs.size() == 1 && seeker_init_outputs.size() == 1,
+                "两轴型号应成对记录一次 initSeekerFromIni 输入输出");
+        require_fields(seeker_init_inputs.front().text,
+                       {"ini_path=config/seekers/aisheng-d75.ini", "seeker_type=TwoAxisGimbal"});
+        require_fields(seeker_init_outputs.front().text, {"返回值=true", "error="});
+        const auto init_input = sink->matching("::initFromIni 输入:").front().text;
         require_fields(init_input,
                        {"history=[", "timestamp_ms=1800000020000", "timestamp_ms=1800000039000", "ned_ref={",
-                        "max_horizontal_speed_m_s=30.13", "max_climb_speed_m_s=5.00",
-                        "max_descent_speed_m_s=5.01", "cmd_accel_max_m_s2=5.13", "update_dt_s=",
-                        "yaw_rate_max_deg_s=30.13", "recovery_vz_deadband_m_s=0.10",
-                        "recovery_altitude_tolerance_m=0.3", "confirm_hold_s=", "seeker_type=TwoAxisGimbal",
-                        "gimbal.mount_yaw_rad=0.00", "gimbal.mount_pitch_rad=1.20", "gimbal.az_min_rad=-1.10",
-                        "gimbal.az_max_rad=1.10", "gimbal.el_min_rad=-1.20", "gimbal.el_max_rad=0.40",
-                        "gimbal.az_rate_max_rad_s=0.80", "gimbal.el_rate_max_rad_s=0.70",
-                        "gimbal.state_timeout_s=0.25", "platform_direction_count=12",
-                        "handover_terminal_weight=2.5", "short_prediction_max_s=18.5",
-                        "mode_hysteresis=1.8", "mode_dwell_s=4",
-                        "anchor_smooth_max_m=17", "anchor_smooth_speed_k=1.5",
-                        "follow_gain_k=0.25", "follow_ref_natural_freq=1.5",
-                        "follow_ref_damping_ratio=0.85", "follow_ref_max_accel_m_s2=6.13",
-                        "follow_ref_max_speed_m_s=12.34",
-                        "handover_ready_hold_s=0.75", "handover_ready_exit_scale=1.2"});
-        require(init_input.find("v_cruise_m_s=") == std::string::npos &&
-                    init_input.find("approach_brake_k=") == std::string::npos &&
-                    init_input.find("tau_ff_s=") == std::string::npos &&
-                    init_input.find("r_min_m=") == std::string::npos &&
-                    init_input.find("follow_filter_a=") == std::string::npos &&
-                    init_input.find("follow_vel_tau_s=") == std::string::npos,
-                "初始化日志仍包含已移除的中制导配置字段");
+                        "ini_path=lib/midcourse_algorithm.ini", "update_dt_s=0.05", "trackId=log-target",
+                        "seeker_type=TwoAxisGimbal"});
 
         // 新会话不继承上一会话的日志时间，两个输出模式都保留完整字段。
         controller.stop();
-        config.midcourse_algorithm.control_output_mode = plane::algorithm::MidcourseControlMode::Attitude;
+        algorithm_calls.configured_mode = plane::algorithm::MidcourseControlMode::Attitude;
         test_now_ms = 1'001'001;
         require(controller.begin("log-target", store.gcs_target_revision(), error), "姿态日志会话启动失败");
         publish_session_history();
         tick(1001);
         require_update_pairs(*sink, {1'000'000, 1'001'000, 1'001'001});
-        require(algorithm_calls.init == 2 && sink->matching("::init 输入:").size() == 2 &&
-                    sink->matching("::init 输出:").size() == 2,
-                "每次 init 调用都应记录完整输入输出");
+        require(algorithm_calls.init == 2 && sink->matching("::initFromIni 输入:").size() == 2 &&
+                    sink->matching("::initFromIni 输出:").size() == 2,
+                "每次 initFromIni 调用都应记录完整输入输出");
         require_fields(sink->matching("::update 输出:").back().text,
                        {"mode=Attitude", "AttitudeCommand{",
                         "quat_body_to_ned=[0.7071, 0.0000, 0.0000, 0.7071]",
@@ -597,7 +579,7 @@ int main() {
         controller.stop();
         algorithm_calls.fail_update = false;
         algorithm_calls.omit_yaw = true;
-        config.midcourse_algorithm.control_output_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
+        algorithm_calls.configured_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
         test_now_ms = 1'001'003;
         require(controller.begin("log-target", store.gcs_target_revision(), error), "缺省航向日志会话启动失败");
         publish_session_history();
@@ -659,7 +641,7 @@ int main() {
         algorithm_calls.following = true;
         algorithm_calls.handover_ready = false;
         config.midcourse_target_timeout_ms = 5000;
-        config.midcourse_algorithm.control_output_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
+        algorithm_calls.configured_mode = plane::algorithm::MidcourseControlMode::VelocityAcceleration;
         test_now_ms = 1'004'000;
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
@@ -1097,19 +1079,23 @@ int main() {
                 "暂停期间人工机械接管后，丢目标不得恢复算法云台控制");
         controller.stop();
 
-        // 捷联式只执行飞行中制导，不进入两轴云台接口。
+        // 捷联式只执行飞行中制导，不调用 initSeekerFromIni 或进入两轴云台接口。
         config.pod_model = "jielian_a2416a";
+        config.seeker_config_file.clear();
         algorithm_calls.following = false;
         algorithm_calls.handover_ready = false;
         test_now_ms = 1'011'000;
+        const int seeker_init_before_strapdown = algorithm_calls.init_seeker;
         const int gimbal_before_strapdown = algorithm_calls.update_gimbal;
         const int gimbal_begin_before_strapdown = camera.begin_calls;
         require(controller.begin("log-target", store.gcs_target_revision(), error), "捷联式会话启动失败");
         publish_session_history();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
+                    algorithm_calls.init_seeker == seeker_init_before_strapdown &&
                     algorithm_calls.update_gimbal == gimbal_before_strapdown &&
                     camera.begin_calls == gimbal_begin_before_strapdown,
-                "Strapdown 会话不得调用 updateGimbal 或启动任务云台控制");
+                "Strapdown 会话不得调用 initSeekerFromIni、updateGimbal 或启动任务云台控制");
+        require_fields(sink->matching("::initFromIni 输入:").back().text, {"seeker_type=Strapdown"});
         controller.stop();
         require_handover_prompts(*sink);
     } catch (const std::exception& exception) {

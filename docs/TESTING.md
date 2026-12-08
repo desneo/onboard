@@ -132,7 +132,7 @@ ARM64 运行包和测试程序在代码机交叉编译，在 uav1 执行；每�
 3. 重启 SITL，解析飞控地址。
 4. 从本次包内配置生成部署目录，全量同步到 `/home/firefly/plane`，启动并持续分析日志。
 
-程序、动态库、脚本、主配置、Zenoh 原生配置和全部预置均来自本次完整运行包。
+程序、`lib/`（核心动态库与 `lib/midcourse_algorithm.ini`）、脚本、主配置、`config/seekers/*.ini`、Zenoh 原生配置和全部预置均来自本次完整运行包。
 工具不读取板端配置，不为旧配置格式或版本提供迁移、合并及继承路径。
 全量同步覆盖全部预置，删除包外遗留部署文件，只保护 `logs/` 及其中的 `logs/core/`。
 部署前保留整目录回退备份；备份不参与本次配置生成。
@@ -149,7 +149,7 @@ ARM64 运行包和测试程序在代码机交叉编译，在 uav1 执行；每�
 
 ### 2.2 软件出包
 
-运行包包含主程序、启停脚本、`install-plane-service.sh`、核心动态库、`config/plane.ini`、`config/gimbal.ini`、`config/zenoh.json5` 和 `config/profiles/` 下的四份仿真预置。
+运行包包含主程序、启停脚本、`install-plane-service.sh`、`lib/` 下的核心动态库与 `lib/midcourse_algorithm.ini`、`config/plane.ini`、`config/seekers/*.ini`、`config/zenoh.json5` 及 `config/profiles/` 预置。
 
 ## 3. 基础验证
 
@@ -241,8 +241,8 @@ cd build/plane
 
 运行日志检查须确认项目人工编写的消息和业务描述均使用中文，不出现英文句子；API 名、协议名、
 类型名、枚举值、配置键、函数参数名、结构体及其字段名和第三方库原始错误等代码标识保留原文。
-检查 PX4 飞控系统参数缓存日志时，四项键必须为 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、
-`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX`，不得使用中文意译键名。
+检查 PX4 飞控系统参数诊断缓存日志时，四项键必须为 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、
+`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX`，不得使用中文意译键名；断连后缓存失效，重连后重新读取。
 日志级别继续使用 spdlog 的 `[info]`、`[warn]`、`[error]` 等原始英文标识。主程序和 `gcs_sim`
 应使用相同格式，线程 ID 只显示为 `[%t]`，不得带“线程”前缀，且格式中不自动输出英文函数名。
 
@@ -260,13 +260,11 @@ cd build/plane
 `terminal_guidance.enter_on_handover` 的缺省 `true`、显式 `true/false` 和非法输入，以及
 `status_validity_ms`、`start_timeout_ms`、`status_timeout_ms` 和 `stop_timeout_ms` 的默认值、自定义正整数、
 零、负数和非法输入；重新加载失败时保留原有效配置。
-中制导配置测试覆盖三款 `pod_model` 到内部 `MidcourseSeekerType` 的映射、独立文件中艾晟型号章节的全部九项参数、
-deg／deg/s 配置值到算法 rad／rad/s 参数的换算、
-缺少型号章节或参数时加载失败、捷联跳过云台参数，以及平台候选、预测时域与锚点平滑参数、
-重规划周期与冻结时长、固定关闭的内部末端确认、`handover_ready` 去抖与滞回参数、
-`recovery_vz_deadband_m_s`、`recovery_altitude_tolerance_m` 的默认值与自定义值、
-`target_history_size` 的边界值 5 和 30、越界值及非法整数输入、
-`update_dt_s` 与行为树周期一致和不一致的情况，以及省略 `update_dt_s` 时的周期换算。
+中制导与导引头配置测试覆盖三款 `pod_model` 到 `MidcourseSeekerType` 的映射、`[deployment].seeker_config_dir` 按两轴 `pod_model`
+自动解析 `<seeker_config_dir>/<pod_model>.ini` 并校验文件可读且含 `[seeker]` 节（缺失目录、缺失文件或缺少 `[seeker]` 节时加载失败）、
+捷联 `jielian_a2416a` 不要求也不读取导引头 INI 文件、`[midcourse].algorithm_config_file` 缺省及显式路径校验（须可读且含 `[midcourse_algorithm]` 节）、
+主配置拒绝 `[midcourse_algorithm]` 节，以及 `target_history_size` 的边界值 5 和 30、越界值及非法整数输入，
+和 `tree_update_rate_hz` 到行为树 tick 周期 `update_dt_s` 的换算。
 `fleetctl` 单测验证测试清单默认路径、`--config` 覆盖及完整运行包的唯一配置来源：
 板端已有配置损坏、格式陈旧或为空均不影响有效包部署；包内 `profile` 缺失、为空、引用包外文件或预置无效时，
 必须在停止板端程序前拒绝部署。验证包内 `safe_height_m = 20` 覆盖板端的 `30`，
@@ -278,8 +276,9 @@ SITL 使用包内预置端口及清单主机并检查实际监听，串口连接
 `radar_target_filter` 位于 `tools/gcs_sim/tests`，验证不带速度和方位角的雷达航迹、JSON 容错、
 空扫描、coasting 忽略、confirmed 过滤、严格时间戳输入、多友机全局匹配、
 50 米门限、NED 状态外推、过期状态失败关闭，以及“友机未出现在雷达帧时仍转发靶机”。
-`midcourse_controller` 使用真实 ARM64 `libmidcourse_alg.so`，验证任务前历史不参与本次初始化、从反无任务启动起按配置累计 N 帧、增量更新、
-INI／PX4 限值来源、两种输出模式、会话重置和错误路径，以及目标更新超时的初始化、运行和边界场景；
+`midcourse_controller` 使用真实 ARM64 `libmidcourse_alg.so`、`lib/midcourse_algorithm.ini` 与 `config/seekers/*.ini`，
+验证会话首拍两轴型号调用 `initSeekerFromIni`（捷联型号跳过）、任务前历史不参与本次初始化、从反无任务启动起按配置累计 N 帧后以行为树 tick 周期 `update_dt_s` 调用 `initFromIni`、增量更新、
+速度与姿态两类输出模式、会话重置和错误路径，以及目标更新超时的初始化、运行和边界场景；
 独立日志测试使用可控单调时间、日志捕获与算法门面测试替身，验证 1 Hz 成对日志的 500／1000 ms 边界、
 首次调用、失败立即输出、会话重启和逐 tick 调用数量；真实算法库回归用于验证集成行为。
 末制导单元测试使用可控飞控状态和单调时间，验证当前连接代次、200 ms 状态有效期、禁止交班时的持续控制与进入沿提示、
@@ -287,8 +286,7 @@ INI／PX4 限值来源、两种输出模式、会话重置和错误路径，以�
 50 ms `Start` 重试、200 ms 启动确认、1000 ms 状态更新超时，以及清理前缓存的 `NotStarted` 不能确认
 本次 `Stop`。任务停止、替换、接管和异常路径的完整 `Stop/Hold` 顺序由板端集成测试验证。
 `attitude_conversion` 验证四元数归一化与姿态转换。
-按板端 `logs/plane.log` 的时间顺序检查聚合门面初始化、有效中制导控制输出、飞控实际进入或保持 Offboard，以及首次增量更新。
-生效配置应在等待目标历史前完成校验，初始化调用日志记录限值来源和传入的全部字段。
+按板端 `logs/plane.log` 的时间顺序检查两轴型号 `initSeekerFromIni`、聚合门面 `initFromIni`（及算法库自身输出的 `[配置]` 指纹与参数摘要）、有效中制导控制输出、飞控实际进入或保持 Offboard，以及首次增量更新。
 接口失败时保留原始错误字符串。
 
 ```bash
@@ -540,7 +538,7 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
 
 自动化和板端联调必须共同覆盖：
 
-1. `ldd build/plane/plane` 包含 `libmidcourse_alg.so`，不包含 Pluma；算法库可由 `$ORIGIN/lib` 解析。
+1. `ldd build/plane/plane` 包含 `libmidcourse_alg.so`，不包含 Pluma；算法库可由 `$ORIGIN/lib` 解析，且 `build/plane/lib/midcourse_algorithm.ini` 与 `build/plane/config/seekers/{aisheng-d75,zhongke_d80}.ini` 随包就位。
 2. `AntiUav` 根据飞行状态选择 WaitTarget → Midcourse → TerminalGuidance、
    Takeoff → WaitTarget → Midcourse → TerminalGuidance 或
    Arm → Takeoff → WaitTarget → Midcourse → TerminalGuidance。任务启动后零帧或只有已超时帧时停留在 WaitTarget，
@@ -549,18 +547,22 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
 4. `[midcourse].target_history_size` 必填，范围 5～30，同时决定每航迹缓存深度和初始化所需帧数 N。
    机载从进程启动起持续缓存目标，但任务前缓存不参与本次算法初始化。从反无任务启动起为锁定航迹累计
    N 帧有效且时间戳严格递增的数据，Arm／Takeoff 期间收到的数据参与累计；收齐前不得调用
-   `MidcourseAlgorithm::init` 或使用 Offboard，进入 Midcourse 时已收齐且数据未超时则立即初始化并使用 Offboard；
+   `MidcourseAlgorithm::initFromIni` 或使用 Offboard，进入 Midcourse 时已收齐且数据未超时则立即初始化并使用 Offboard；
    第 N+1 帧产生首次增量更新。`MidcourseAlgorithm::update` 每个 50 ms tick 先于本 tick 的 `updateTarget` 调用。
-5. `[midcourse_algorithm]` 默认使用 INI 的四项限值，飞控缓存未就绪仍可校验并初始化聚合算法。
-   `use_px4_limits = true` 时分别使用 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 缓存值，
-   缓存未就绪时任务失败，断连时缓存失效，重连后重新获取。
-   `seeker_type` 不得从 INI 配置；机载必须将 `jielian_a2416a` 映射为 `Strapdown`，将
+5. 主配置 `config/plane.ini` 不包含 `[midcourse_algorithm]` 节，通过 `[midcourse].algorithm_config_file = lib/midcourse_algorithm.ini`
+   指定随包共享算法配置文件（启动时校验包含 `[midcourse_algorithm]` 节）；收齐 N 帧雷达历史后以 `update_dt_s = 1.0 / tree_update_rate_hz`
+   调用 `MidcourseAlgorithm::initFromIni` 加载算法与平台参数并覆盖同名周期。飞控参数缓存未就绪不影响中制导初始化；
+   `Flight Control` 在飞控连接后仍后台读取并缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX`
+   四项 PX4 参数并输出诊断日志，断连时缓存失效，重连后重新读取。
+   机载按部署预置 `pod_model` 确定 `MidcourseSeekerType`：将 `jielian_a2416a` 映射为 `Strapdown`，将
    `aisheng-d75` 和 `zhongke_d80` 映射为 `TwoAxisGimbal`，未知型号不得启动中制导。
-   `config/gimbal.ini` 的 `[aisheng-d75]` 章节采用 D75 静态安装角/限位/角速度的 deg／deg/s 数值，
-   `[zhongke_d80]` 章节采用中科模型的 deg／deg/s 数值；缺项或非法值时配置加载失败。捷联不读取云台章节。
-   中制导初始化日志中的对应算法参数须为换算后的 rad／rad/s 数值。
-   `enable_internal_terminal_confirmation=false`；
-   验证初始化日志中的生效类型与部署预置品牌一致。
+   `[deployment].seeker_config_dir = config/seekers` 下存放 `config/seekers/aisheng-d75.ini` 与 `config/seekers/zhongke_d80.ini`，
+   文件内统一使用 `[seeker]` 节配置 `mount_yaw_deg`、`mount_pitch_deg`、`az_min_deg`、`az_max_deg`、`el_min_deg`、
+   `el_max_deg`、`az_rate_max_deg_s`、`el_rate_max_deg_s`、`state_timeout_s` 九项 deg／deg/s／s 参数；
+   两轴型号启动时校验对应文件可读且含 `[seeker]` 节，并在中制导会话首拍（等待 N 帧雷达历史前）调用
+   `MidcourseAlgorithm::initSeekerFromIni` 由算法库解析并换算为 rad 与 rad/s；捷联型号不要求也不读取导引头 INI 文件，也不调用 `initSeekerFromIni`。
+   `lib/midcourse_algorithm.ini` 中 `enable_internal_terminal_confirmation = false`；
+   验证初始化日志中的 `seeker_type` 与部署预置型号一致。
    `TwoAxisGimbal` 在留在中制导且未人工机械接管的 tick，当导引头未处于有效跟踪状态（`tracking_valid=false` 或遥测未就绪）时
    须调用 `updateGimbal()`，输入实际 body→NED 四元数和吊舱角度／角速度；当 `tracking_valid=true` 时须暂停调用并清除待发角度，
    目标丢失后立即恢复；`Strapdown` 不得调用。验证反馈 yaw/pitch/rates 从 deg／deg/s
@@ -580,11 +582,13 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
    恢复目标更新不得恢复旧任务。持续有有效数据但不足 N 帧时，原 30 秒历史初始化上限仍生效，
    Arm／Takeoff 不受目标更新超时限制。Task Stop、新控制内容和异常退出均停止 Offboard 并重置会话。
 8. GCS 从 Zenoh 获取防守机状态，只过滤 50 米内实际匹配到的雷达航迹；雷达帧没有友机航迹时仍转发靶机，状态缺失或过期时暂停整帧。
-9. 使用非法捕获窗口触发提前配置校验失败，确认不等待 N 帧历史且失败原因保留原始校验错误，
-   会话结束后清空 Offboard 设定值，`gcs_sim` 收到一次关联原 `taskId` 的 `TaskState`，
+9. 两轴型号使用非法导引头参数触发 `MidcourseAlgorithm::initSeekerFromIni` 校验失败时，确认会话首拍即失败、不等待 N 帧历史且失败原因保留算法原始错误；
+   使用非法算法参数（如非法捕获窗口）触发 `MidcourseAlgorithm::initFromIni` 校验失败时，确认收齐 N 帧调用初始化时失败并保留算法原始错误；
+   会话结束后均清空 Offboard 设定值，`gcs_sim` 收到一次关联原 `taskId` 的 `TaskState`，
    其中 `status = "Failed"`、`currentBehaviorTree = "AntiUav"`、`currentNode = "Midcourse"`。
-10. 按调用顺序检查 `[info]` 的算法输入输出日志：`MidcourseAlgorithm::init` 的全部 N 帧 `history`、
-    `ned_ref`、完整 `MidCourseConfig`、返回值和原始 `error`；`MidcourseAlgorithm::update` 的完整
+10. 按调用顺序检查 `[info]` 的算法输入输出日志：两轴型号 `MidcourseAlgorithm::initSeekerFromIni` 的 `ini_path`、`seeker_type`、返回值和原始 `error`；
+    `MidcourseAlgorithm::initFromIni` 的全部 N 帧 `history`、`ned_ref`、`ini_path`、`update_dt_s`、`trackId`、`seeker_type`、返回值和原始 `error`（算法库自身同时输出 `[配置]` 指纹与参数摘要）；
+    `MidcourseAlgorithm::update` 的完整
     `vehicle`（含实际 `yaw_rad`；平台式为实际 body→NED 四元数，捷联式为 `quat_body_to_ned=nullopt`）和 `output`；
     `MidcourseAlgorithm::updateGimbal` 的完整 `vehicle`、`gimbal_state`、返回值、`mode`、`az_rad/el_rad` 和原始 `error`；
     `MidcourseAlgorithm::updateTarget` 的 `measurement`、返回值和原始 `error`。
@@ -605,7 +609,7 @@ PX4 实际遥测的 `armed` 顺序为 `false → true → false`，自检全程�
     检查本项目人工编写的日志摘要中的速度、加速度、角度、角速度和 `eta_seconds` 固定显示 2 位小数，四元数固定显示
     4 位小数，`thrust_body` 固定显示 3 位小数；舍入为零的负数显示正零。协议 JSON、原始数据和
     业务计算保持原值及原格式。
-    `init/updateTarget` 每次调用均记录；`update` 和 `updateGimbal` 输入输出成对按 1 Hz 记录，会话首次调用、
+    `initSeekerFromIni`（仅两轴型号）、`initFromIni` 和 `updateTarget` 每次调用均记录；`update` 和 `updateGimbal` 输入输出成对按 1 Hz 记录，会话首次调用、
     云台模式变化和调用失败立即记录，
     可控时间验证首拍立即记录、500 ms 不增加日志、1000 ms 增加一对日志；不足 1000 ms 时发生 `update` 失败也立即记录，
     stop／begin 后重新首拍记录。算法调用及控制下发仍逐 tick 执行，并通过调用计数核对；
