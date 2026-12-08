@@ -153,7 +153,8 @@ bool CameraControlModule::init() {
         state_.emplace();
         state_->planeId = config_.plane_id;
         state_->model = config_.pod_model;
-        state_->canMove = driver_ && driver_->can_move();
+        state_->seekerType =
+            driver_ ? driver_->seeker_type() : plane::core::seeker_type_for_pod_model(config_.pod_model);
     }
     if (!driver_) {
         set_control_error("吊舱控制无法使用：" + (error.empty() ? std::string("初始化失败") : std::move(error)));

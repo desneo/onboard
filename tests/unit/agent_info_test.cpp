@@ -164,7 +164,7 @@ int main() {
     bool expected_task_received = false;
     const PodState expected_pod_state{config.plane_id,
                                       "zhongke_d80",
-                                      true,
+                                      plane::common::SeekerType::TwoAxisGimbal,
                                       true,
                                       123456,
                                       {{"机械俯仰角（°）", -4.5},
@@ -479,8 +479,9 @@ int main() {
                 "飞行控制或吊舱指令回执有误");
         require(command_count == 1 && task_count == 1, "吊舱操作误入飞行指令或任务流程");
         require(pod_states.back().planeId == expected_pod_state.planeId &&
-                    pod_states.back().model == expected_pod_state.model && pod_states.back().connected &&
-                    pod_states.back().canMove && pod_states.back().timestamp_ms == expected_pod_state.timestamp_ms &&
+                    pod_states.back().model == expected_pod_state.model &&
+                    pod_states.back().seekerType == expected_pod_state.seekerType && pod_states.back().connected &&
+                    pod_states.back().timestamp_ms == expected_pod_state.timestamp_ms &&
                     pod_states.back().fields == expected_pod_state.fields,
                 "吊舱状态及中文键或 JSON 标量类型有误");
         const auto report_span = pod_report_times[2] - pod_report_times[0];

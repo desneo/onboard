@@ -90,5 +90,36 @@ int main() {
     const std::string no_timestamp = R"({"trackId":"old","geoPos":{"latitude":30,"longitude":120,"altitude":100}})";
     assert(!plane::communication::from_payload(no_timestamp, decoded_target, error));
 
+    for (const auto seeker_type : {plane::common::SeekerType::Unknown, plane::common::SeekerType::Strapdown,
+                                   plane::common::SeekerType::TwoAxisGimbal}) {
+        plane::common::PodState pod_source;
+        pod_source.planeId = "uav1";
+        pod_source.model = seeker_type == plane::common::SeekerType::Strapdown ? "jielian_a2416a" : "aisheng-d75";
+        pod_source.seekerType = seeker_type;
+        pod_source.connected = true;
+        pod_source.timestamp_ms = 1234567;
+        pod_source.fields.emplace("跟踪有效", true);
+        assert(plane::communication::to_payload(pod_source, payload, error));
+        assert(payload.find("\"canMove\"") == std::string::npos);
+        assert(payload.find("\"seekerType\"") != std::string::npos);
+
+        plane::common::PodState pod_decoded;
+        assert(plane::communication::from_payload(payload, pod_decoded, error));
+        assert(pod_decoded.planeId == pod_source.planeId);
+        assert(pod_decoded.model == pod_source.model);
+        assert(pod_decoded.seekerType == seeker_type);
+        assert(pod_decoded.connected == pod_source.connected);
+        assert(pod_decoded.timestamp_ms == pod_source.timestamp_ms);
+        assert(pod_decoded.fields == pod_source.fields);
+    }
+
+    plane::common::PodState bad_pod;
+    const std::string missing_seeker_type =
+        R"({"planeId":"uav1","model":"aisheng-d75","connected":true,"timestamp_ms":1,"fields":{}})";
+    assert(!plane::communication::from_payload(missing_seeker_type, bad_pod, error));
+    const std::string invalid_seeker_type =
+        R"({"planeId":"uav1","model":"aisheng-d75","seekerType":"InvalidSeeker","connected":true,"timestamp_ms":1,"fields":{}})";
+    assert(!plane::communication::from_payload(invalid_seeker_type, bad_pod, error));
+
     return 0;
 }

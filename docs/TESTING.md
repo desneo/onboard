@@ -201,7 +201,7 @@ cd build/plane
   覆盖按 `board_ip` 匹配飞机 ID/RTSP、UDP 与串口飞控、单机预置及 `profile` 缺失/为空、读取失败、重复 ID/IP、必填项无效（含 `camera.pod_state_report_hz`、`behavior_tree.tree_update_rate_hz`、`midcourse.target_history_size`、`midcourse.target_timeout_ms`）、零匹配和多匹配。
   覆盖 `pod_local_ip` 正常读取及缺失/格式非法/非本机地址时仍完成主配置加载且不参与身份匹配、不阻塞 `fleetctl` 部署；覆盖状态帧转发缺省/显式关闭、UDP/串口地址及非法值校验；
   覆盖 `midcourse.handover_signal`（缺省 `handover_ready`、显式 `handover_ready`/`following` 及非法值）、`terminal_guidance.enter_on_handover`（缺省 `true`、显式 `true/false` 及非法值）与 `status_validity_ms`、`start_timeout_ms`、`status_timeout_ms`、`stop_timeout_ms`（默认值 `200`/`200`/`1000`/`200` ms、正整数、零、负数及非法值）；
-  覆盖三款 `pod_model` 到 `MidcourseSeekerType` 映射、`[deployment].seeker_config_dir` 两轴 `<pod_model>.ini` 含 `[seeker]` 节校验（捷联 `jielian_a2416a` 不读取）、`[midcourse].algorithm_config_file` 显式配置时含 `[midcourse_algorithm]` 节校验、主配置拒绝 `[midcourse_algorithm]` 节、`target_history_size` 边界 `5` 和 `30` 及越界值，以及 `tree_update_rate_hz` 到 `update_dt_s` 换算。所有重载失败均保留原有效配置，切换预置不残留旧飞控连接或转发地址。
+  覆盖三款 `pod_model` 到 `plane::common::SeekerType` 映射、`[deployment].seeker_config_dir` 两轴 `<pod_model>.ini` 含 `[seeker]` 节校验（捷联 `jielian_a2416a` 不读取）、`[midcourse].algorithm_config_file` 显式配置时含 `[midcourse_algorithm]` 节校验、主配置拒绝 `[midcourse_algorithm]` 节、`target_history_size` 边界 `5` 和 `30` 及越界值，以及 `tree_update_rate_hz` 到 `update_dt_s` 换算。所有重载失败均保留原有效配置，切换预置不残留旧飞控连接或转发地址。
 - `fleetctl` 单测：验证默认清单路径、`--config` 覆盖及完整运行包唯一配置来源（板端旧配置损坏或为空不影响部署；包内 `profile` 无效在停机前拒绝部署；包内 `safe_height_m = 20` 覆盖板端 `30`，
   预置全覆盖、包外遗留文件删除、`logs/` 与 `logs/core/` 保留；SITL 端口及启用的 UDP 状态转发目的端口唯一、不冲突且远端实际监听，串口转发不检查远端 UDP）。
 - `radar_target_filter`（`tools/gcs_sim/tests`）：验证无速度/方位角航迹、JSON 容错、空扫描、`coasting` 忽略、`confirmed` 过滤、严格递增时间戳、多友机全局匹配、`50 米`门限、NED 状态外推、过期状态失败关闭，以及友机未出现在雷达帧时仍转发靶机。
@@ -306,7 +306,7 @@ TCP 另须验证流式拆包/粘包/坏帧重同步、对端断开后的自动�
 
 再分别执行 `--pod-zero-pitch`、`--pod-zero-yaw`、`--pod-rate 8,-5,1500` 和 `--pod-rate-timeout -8,5,1500`，
 以 `PodState` 实测角度和角速度确认到位、另一轴保持及超时停止，并用 `gcs_sim` 日志核对 `plane.ini` 配置的发布频率（随包默认 `5 Hz`）；
-捷联反馈显示 `canMove=false` 并省略机械框架角。点选锁定、自动锁定、取消锁定、目标检测和电锁控制每次单独启动 `gcs_sim`，
+捷联反馈显示 `seekerType="Strapdown"` 并省略机械框架角。点选锁定、自动锁定、取消锁定、目标检测和电锁控制每次单独启动 `gcs_sim`，
 收到 `Ack` 后须等待对应抓包或 `PodState` 状态再执行下一动作：
 
 ```bash

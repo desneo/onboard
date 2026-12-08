@@ -22,7 +22,9 @@ class FakePod final : public plane::camera::PodDriver {
    public:
     explicit FakePod(bool movable = true) : movable(movable) {}
 
-    bool can_move() const override { return movable; }
+    plane::common::SeekerType seeker_type() const override {
+        return movable ? plane::common::SeekerType::TwoAxisGimbal : plane::common::SeekerType::Strapdown;
+    }
     bool start(std::string&) override { return true; }
     std::optional<plane::camera::PodTelemetry> tick(Clock::time_point) override {
         std::lock_guard<std::mutex> lock(mutex);
@@ -156,8 +158,8 @@ int main() {
     if (!camera.init() || !camera.start()) return 12;
     if (!wait_for([&] { return camera.pod_state()->connected; })) return 13;
     const auto connected = camera.pod_state();
-    if (!connected->canMove || connected->planeId != config.plane_id || connected->timestamp_ms <= 0 ||
-        !connected->fields.count("俯仰角（°）")) {
+    if (connected->seekerType != plane::common::SeekerType::TwoAxisGimbal || connected->planeId != config.plane_id ||
+        connected->timestamp_ms <= 0 || !connected->fields.count("俯仰角（°）")) {
         return 14;
     }
     const auto gimbal = camera.gimbal_state();
@@ -446,6 +448,7 @@ int main() {
         !wait_for([&] { return fixed_camera.pod_state()->connected; })) {
         return 33;
     }
+    if (fixed_camera.pod_state()->seekerType != plane::common::SeekerType::Strapdown) return 33;
     set_auto_lock_feedback(*fixed_pod, true, false);
     auto_lock_count = count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget);
     fixed_camera.set_task_auto_lock_enabled(true);
@@ -551,12 +554,24 @@ int main() {
             const auto state = unavailable.pod_state();
             if (!state) return false;
             const auto hint = state->fields.find("控制提示");
-            return !state->connected && hint != state->fields.end() &&
+            return !state->connected && state->seekerType == plane::common::SeekerType::TwoAxisGimbal &&
+                   hint != state->fields.end() &&
                    std::get<std::string>(hint->second).find("吊舱控制无法使用") != std::string::npos;
         })) {
         return 38;
     }
     unavailable.stop();
+
+    auto unknown_model_config = config;
+    unknown_model_config.pod_model = "unknown_pod_model";
+    unknown_model_config.pod_control_url = "udp://192.0.2.2:8001";
+    plane::camera::CameraControlModule unknown_model(unknown_model_config);
+    if (!unknown_model.init() || !unknown_model.start()) return 39;
+    if (const auto state = unknown_model.pod_state();
+        !state || state->connected || state->seekerType != plane::common::SeekerType::Unknown) {
+        return 39;
+    }
+    unknown_model.stop();
 
     auto unavailable_tcp_config = config;
     unavailable_tcp_config.pod_local_ip = "192.0.2.1";

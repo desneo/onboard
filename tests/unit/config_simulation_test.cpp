@@ -82,16 +82,16 @@ int main() {
         return static_cast<bool>(file);
     };
     const plane::core::AppConfig defaults;
-    const auto strapdown = plane::core::midcourse_seeker_type_for_pod_model("jielian_a2416a");
-    const auto aisheng = plane::core::midcourse_seeker_type_for_pod_model("aisheng-d75");
-    const auto zhongke = plane::core::midcourse_seeker_type_for_pod_model("zhongke_d80");
-    if (strapdown != plane::algorithm::MidcourseSeekerType::Strapdown ||
-        aisheng != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
-        zhongke != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
-        plane::core::midcourse_seeker_type_for_pod_model("aisheng_asd2") ||
-        plane::core::midcourse_seeker_type_for_pod_model("aisheng-D75") ||
-        plane::core::midcourse_seeker_type_for_pod_model("two_axis") ||
-        plane::core::midcourse_seeker_type_for_pod_model("")) {
+    const auto strapdown = plane::core::seeker_type_for_pod_model("jielian_a2416a");
+    const auto aisheng = plane::core::seeker_type_for_pod_model("aisheng-d75");
+    const auto zhongke = plane::core::seeker_type_for_pod_model("zhongke_d80");
+    if (strapdown != plane::common::SeekerType::Strapdown ||
+        aisheng != plane::common::SeekerType::TwoAxisGimbal ||
+        zhongke != plane::common::SeekerType::TwoAxisGimbal ||
+        plane::core::seeker_type_for_pod_model("aisheng_asd2") != plane::common::SeekerType::Unknown ||
+        plane::core::seeker_type_for_pod_model("aisheng-D75") != plane::common::SeekerType::Unknown ||
+        plane::core::seeker_type_for_pod_model("two_axis") != plane::common::SeekerType::Unknown ||
+        plane::core::seeker_type_for_pod_model("") != plane::common::SeekerType::Unknown) {
         return 62;
     }
     if (!defaults.plane_id.empty() || !defaults.board_ip.empty() || !defaults.pod_local_ip.empty() ||

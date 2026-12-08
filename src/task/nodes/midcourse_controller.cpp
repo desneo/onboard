@@ -268,8 +268,8 @@ struct MidcourseController::Impl {
 
     bool initialize_locked(std::string& error) {
         if (!seeker_type) {
-            const auto resolved_seeker = plane::core::midcourse_seeker_type_for_pod_model(config.pod_model);
-            if (!resolved_seeker) {
+            const auto resolved_seeker = plane::core::seeker_type_for_pod_model(config.pod_model);
+            if (resolved_seeker == plane::common::SeekerType::Unknown) {
                 error = "无法根据 pod_model 设置中制导导引头类型: pod_model=" +
                         (config.pod_model.empty() ? std::string("<空>") : config.pod_model);
                 return false;
@@ -278,15 +278,15 @@ struct MidcourseController::Impl {
                 error = "缺少中制导算法配置文件路径 midcourse.algorithm_config_file";
                 return false;
             }
-            if (*resolved_seeker == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal &&
+            if (resolved_seeker == plane::common::SeekerType::TwoAxisGimbal &&
                 config.seeker_config_file.empty()) {
                 error = "缺少 pod_model 对应的两轴导引头配置文件路径: pod_model=" + config.pod_model;
                 return false;
             }
-            seeker_type = *resolved_seeker;
+            seeker_type = resolved_seeker;
         }
         if (!seeker_initialized) {
-            if (*seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal) {
+            if (*seeker_type == plane::common::SeekerType::TwoAxisGimbal) {
                 SPDLOG_INFO("中制导算法 MidcourseAlgorithm::initSeekerFromIni 输入: ini_path={} seeker_type={}",
                             config.seeker_config_file, magic_enum::enum_name(*seeker_type));
                 error.clear();
@@ -360,7 +360,7 @@ struct MidcourseController::Impl {
         }
         last_measurement_timestamp_ms = init_history.back().timestamp_ms;
         initialized = true;
-        if (*seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal) {
+        if (*seeker_type == plane::common::SeekerType::TwoAxisGimbal) {
             camera_control.begin_task_gimbal_control();
             task_gimbal_control_started = true;
         }
@@ -390,7 +390,7 @@ struct MidcourseController::Impl {
     }
 
     void update_gimbal_locked(const plane::common::EgoState& vehicle, std::int64_t now) {
-        if (seeker_type != plane::algorithm::MidcourseSeekerType::TwoAxisGimbal ||
+        if (seeker_type != plane::common::SeekerType::TwoAxisGimbal ||
             !task_gimbal_control_started || task_gimbal_manual_override) {
             return;
         }
@@ -524,7 +524,7 @@ struct MidcourseController::Impl {
     std::int64_t last_progress_log_ms = 0;
     std::int64_t last_measurement_timestamp_ms = 0;
     std::vector<plane::common::GcsTarget> pending_targets;
-    std::optional<plane::algorithm::MidcourseSeekerType> seeker_type;
+    std::optional<plane::common::SeekerType> seeker_type;
     bool seeker_initialized = false;
     std::optional<AlgorithmSession> session;
     std::optional<plane::common::MidcourseState> latest_state;
@@ -642,7 +642,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         return TickResult::Failure;
     }
     const bool uses_two_axis_gimbal =
-        impl_->seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal;
+        impl_->seeker_type == plane::common::SeekerType::TwoAxisGimbal;
     const plane::common::EgoState vehicle{
         own.geoPos, own.startPos, own.vn_m_s, own.ve_m_s, own.vd_m_s,
         static_cast<double>(own.yaw_deg) * kDegToRad,

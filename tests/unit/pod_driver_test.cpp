@@ -250,7 +250,8 @@ void test_aisheng() {
     auto& driver = *fixture.driver;
     auto& transport = *fixture.transport;
     auto now = fixture.now;
-    require(driver.can_move(), "艾晟未报告机械转动能力");
+    require(driver.seeker_type() == plane::common::SeekerType::TwoAxisGimbal && driver.can_move(),
+            "艾晟未报告两轴导引头类型或机械转动能力");
     require(!driver.apply(PodCommand{PodCommandType::ZeroPitch}, now, fixture.error), "艾晟接受无遥测归零");
 
     auto bad_frame = aisheng_telemetry(true);
@@ -723,7 +724,8 @@ void test_zhongke() {
     wrong_header[0] = 0x55;
     seal(wrong_header, 0);
     transport.incoming.push_back(wrong_header);
-    require(driver.can_move() && !driver.tick(now), "中科未报告转动能力或接受了错误帧头");
+    require(driver.seeker_type() == plane::common::SeekerType::TwoAxisGimbal && driver.can_move() && !driver.tick(now),
+            "中科未报告两轴导引头类型、转动能力或接受了错误帧头");
     require(transport.outgoing.size() == 1 && transport.outgoing.back().size() == 16 &&
                 transport.outgoing.back()[2] == 0 && transport.outgoing.back().back() == 0x7B,
             "中科未发送空帧保活");
@@ -870,7 +872,8 @@ void test_jielian() {
     seal(frame, 3);
     transport.incoming.push_back(frame);
     const auto telemetry = fixture.driver->tick(now);
-    require(telemetry && !fixture.driver->can_move() && telemetry->fields.count("俯仰角（°）") == 0 &&
+    require(telemetry && fixture.driver->seeker_type() == plane::common::SeekerType::Strapdown &&
+                !fixture.driver->can_move() && telemetry->fields.count("俯仰角（°）") == 0 &&
                 telemetry->fields.count("偏航角（°）") == 0 &&
                 std::get<std::int64_t>(telemetry->fields.at("有效目标数")) == 2 &&
                 std::get<std::int64_t>(telemetry->fields.at("变倍（×）")) == 4 &&

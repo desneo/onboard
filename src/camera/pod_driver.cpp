@@ -458,7 +458,9 @@ class MovingPodDriver : public FramePodDriver {
                     MotionLimits limits, std::unique_ptr<PodFrameForwarder> forwarder)
         : FramePodDriver(std::move(transport), std::move(keepalive), std::move(forwarder)), limits_(limits) {}
 
-    bool can_move() const override { return true; }
+    plane::common::SeekerType seeker_type() const override {
+        return plane::common::SeekerType::TwoAxisGimbal;
+    }
 
     bool apply(const PodCommand& command, Clock::time_point now, std::string& error) override {
         if (is_non_motion_command(command.type)) {
@@ -855,7 +857,9 @@ class JielianA2416aDriver final : public FramePodDriver {
    public:
     using FramePodDriver::FramePodDriver;
 
-    bool can_move() const override { return false; }
+    plane::common::SeekerType seeker_type() const override {
+        return plane::common::SeekerType::Strapdown;
+    }
 
     bool apply(const PodCommand& command, Clock::time_point now, std::string& error) override {
         if (is_non_motion_command(command.type)) {

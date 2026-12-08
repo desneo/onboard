@@ -236,7 +236,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 
 **契约 B：`MidcourseController` 唯一 C++ 接口调用顺序契约**
 
-1. **会话首拍（等待 N 帧雷达历史前）**：按 `pod_model` 映射 `MidcourseSeekerType`；两轴型号
+1. **会话首拍（等待 N 帧雷达历史前）**：按 `pod_model` 映射 `plane::common::SeekerType`；两轴型号
    （`aisheng-d75`、`zhongke_d80` → `TwoAxisGimbal`）调用
    `MidcourseAlgorithm::initSeekerFromIni(ini_path, seeker_type, error)` 加载
    `<seeker_config_dir>/<pod_model>.ini` 的 `[seeker]` 节（算法库内将 deg 与 deg/s 换算为 rad 与 rad/s），

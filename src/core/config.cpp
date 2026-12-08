@@ -612,17 +612,15 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
         } else {
             apply_profile(profile, *local_ipv4_addresses, loaded);
         }
-        if (const auto seeker_type = midcourse_seeker_type_for_pod_model(loaded.pod_model)) {
-            if (*seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal) {
-                if (loaded.seeker_config_dir.empty()) {
-                    throw std::runtime_error("缺少必填配置项 deployment.seeker_config_dir");
-                }
-                loaded.seeker_config_file =
-                    (std::filesystem::path(loaded.seeker_config_dir) / (loaded.pod_model + ".ini"))
-                        .lexically_normal()
-                        .string();
-                require_ini_section(loaded.seeker_config_file, "seeker", "导引头参数文件");
+        if (seeker_type_for_pod_model(loaded.pod_model) == plane::common::SeekerType::TwoAxisGimbal) {
+            if (loaded.seeker_config_dir.empty()) {
+                throw std::runtime_error("缺少必填配置项 deployment.seeker_config_dir");
             }
+            loaded.seeker_config_file =
+                (std::filesystem::path(loaded.seeker_config_dir) / (loaded.pod_model + ".ini"))
+                    .lexically_normal()
+                    .string();
+            require_ini_section(loaded.seeker_config_file, "seeker", "导引头参数文件");
         }
     } catch (const std::exception& error) {
         SPDLOG_ERROR("加载配置失败: path={} {}", profile.empty() ? path : profile, error.what());

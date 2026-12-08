@@ -5,8 +5,8 @@
 #include <string_view>
 #include <vector>
 
-#include "algorithm/midcourse_alg.h"
 #include "core/log.h"
+#include "device/seeker.h"
 #include "model/message.h"
 
 namespace plane::core {
@@ -85,18 +85,17 @@ struct AppConfig {
     int terminal_guidance_stop_timeout_ms = 200;
 };
 
-/// 根据机载部署预置中的吊舱品牌，解析中制导算法内部使用的导引头类型。
-/// 仅支持已接入自动锁定能力的三款导引头；未知型号返回空值。
-inline std::optional<plane::algorithm::MidcourseSeekerType> midcourse_seeker_type_for_pod_model(
-    std::string_view pod_model) {
-    using plane::algorithm::MidcourseSeekerType;
+/// 根据吊舱型号（pod_model）解析公共导引头类型。
+/// 未知或未配置型号返回 plane::common::SeekerType::Unknown。
+inline plane::common::SeekerType seeker_type_for_pod_model(std::string_view pod_model) {
+    using plane::common::SeekerType;
     if (pod_model == "jielian_a2416a") {
-        return MidcourseSeekerType::Strapdown;
+        return SeekerType::Strapdown;
     }
     if (pod_model == "aisheng-d75" || pod_model == "zhongke_d80") {
-        return MidcourseSeekerType::TwoAxisGimbal;
+        return SeekerType::TwoAxisGimbal;
     }
-    return std::nullopt;
+    return SeekerType::Unknown;
 }
 
 /// 加载主配置和必填的部署预置。加载失败时保留原配置并返回 false。

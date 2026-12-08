@@ -169,6 +169,11 @@ bool from_payload(const std::string& payload, plane::common::PodCommand& out, st
 
 bool to_payload(const plane::common::PodState& value, std::string& out, std::string& error) {
     try {
+        const auto seeker_type_name = magic_enum::enum_name(value.seekerType);
+        if (seeker_type_name.empty()) {
+            error = "未知 SeekerType";
+            return false;
+        }
         json fields = json::object();
         for (const auto& [name, field] : value.fields) {
             if (const auto* number = std::get_if<double>(&field); number && !std::isfinite(*number)) {
@@ -179,8 +184,8 @@ bool to_payload(const plane::common::PodState& value, std::string& out, std::str
         }
         out = json{{"planeId", value.planeId},
                    {"model", value.model},
+                   {"seekerType", std::string(seeker_type_name)},
                    {"connected", value.connected},
-                   {"canMove", value.canMove},
                    {"timestamp_ms", value.timestamp_ms},
                    {"fields", std::move(fields)}}
                   .dump();
@@ -208,8 +213,12 @@ bool from_payload(const std::string& payload, plane::common::PodState& out, std:
         plane::common::PodState value;
         value.planeId = in.at("planeId").get<std::string>();
         value.model = in.at("model").get<std::string>();
+        const std::string seeker_type = in.at("seekerType").get<std::string>();
+        if (!enum_from_string(seeker_type, value.seekerType)) {
+            error = "未知 SeekerType: " + seeker_type;
+            return false;
+        }
         value.connected = in.at("connected").get<bool>();
-        value.canMove = in.at("canMove").get<bool>();
         value.timestamp_ms = timestamp.get<std::int64_t>();
         for (auto it = fields.begin(); it != fields.end(); ++it) {
             if (it->is_boolean()) {

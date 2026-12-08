@@ -39,7 +39,8 @@ class PodDriver {
    public:
     virtual ~PodDriver() = default;
 
-    virtual bool can_move() const = 0;
+    virtual plane::common::SeekerType seeker_type() const = 0;
+    virtual bool can_move() const { return seeker_type() == plane::common::SeekerType::TwoAxisGimbal; }
     virtual bool start(std::string& error) = 0;
     /// 处理输入帧和周期协议操作，只在收到新有效帧时返回测量。
     virtual std::optional<PodTelemetry> tick(std::chrono::steady_clock::time_point now) = 0;

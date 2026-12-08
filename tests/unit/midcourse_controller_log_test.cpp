@@ -45,7 +45,7 @@ struct AlgorithmCalls {
     std::optional<plane::common::EgoState> last_gimbal_vehicle;
     std::optional<plane::common::TwoAxisGimbalState> last_gimbal_state;
     std::string last_seeker_ini_path;
-    std::optional<plane::algorithm::MidcourseSeekerType> last_seeker_type;
+    std::optional<plane::common::SeekerType> last_seeker_type;
     std::string last_midcourse_ini_path;
     double last_update_dt_s = 0.0;
     std::int64_t init_advance_ms = 0;
@@ -300,7 +300,7 @@ MidcourseAlgorithm::~MidcourseAlgorithm() = default;
 MidcourseAlgorithm::MidcourseAlgorithm(MidcourseAlgorithm&&) noexcept = default;
 MidcourseAlgorithm& MidcourseAlgorithm::operator=(MidcourseAlgorithm&&) noexcept = default;
 
-bool MidcourseAlgorithm::initSeekerFromIni(const std::string& ini_path, MidcourseSeekerType seeker_type,
+bool MidcourseAlgorithm::initSeekerFromIni(const std::string& ini_path, plane::common::SeekerType seeker_type,
                                            std::string& error) {
     ++algorithm_calls.init_seeker;
     algorithm_calls.last_seeker_ini_path = ini_path;
@@ -479,7 +479,7 @@ int main() {
         tick(0);
         require(algorithm_calls.init_seeker == 1 &&
                     algorithm_calls.last_seeker_ini_path == "config/seekers/aisheng-d75.ini" &&
-                    algorithm_calls.last_seeker_type == plane::algorithm::MidcourseSeekerType::TwoAxisGimbal &&
+                    algorithm_calls.last_seeker_type == plane::common::SeekerType::TwoAxisGimbal &&
                     algorithm_calls.last_midcourse_ini_path == "lib/midcourse_algorithm.ini" &&
                     std::abs(algorithm_calls.last_update_dt_s - 0.05) < 1e-12,
                 "导引头与中制导算法 INI 路径或周期未正确传入门面");
