@@ -332,6 +332,7 @@ if(BUILD_TESTING)
   add_executable(e2e_controller_test
     tests/unit/e2e_controller_test.cpp
     src/task/nodes/e2e_controller.cpp
+    src/task/nodes/e2e_node.cpp
     src/task/command_tree_plan.cpp
     src/core/config.cpp
     src/core/runtime.cpp
@@ -350,6 +351,7 @@ if(BUILD_TESTING)
     plane::common_include
     plane::eventpp
     plane::magic_enum
+    plane::behaviortree
     plane::e2e_alg
     spdlog::spdlog
   )

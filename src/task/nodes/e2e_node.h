@@ -24,6 +24,8 @@ class E2eGuidanceNode final : public FlightActionNode {
     BT::NodeStatus checkFinish() override;
     void onHalted() override;
     bool timeout_enabled() const override;
+    std::int64_t node_timeout_ms() const override;
+    void onTimeout() override;
 
    private:
     const SuicideTaskContext* context_;

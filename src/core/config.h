@@ -115,11 +115,12 @@ struct AppConfig {
     }(bt_tick_period_s());
 
     std::string e2e_guidance_mode = "midcourse";
-    std::string e2e_config_json = "config/e2e/config/gazebo_sim.json";
+    std::string e2e_config_json = "config/e2e/config/gazebo_sim_aisheng_d75.json";
     double e2e_control_hz = 60.0;
     double e2e_warmup_s = 2.0;
     double e2e_v_max_m_s = 40.0;
     double e2e_auto_track_distance_m = 200.0;
+    std::int64_t e2e_timeout_ms = 300000;
     bool e2e_gaze_assist_enable = true;
     double e2e_caged_pitch_deg = -52.0;
     std::string e2e_log_dir = "logs/e2e";

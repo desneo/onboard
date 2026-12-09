@@ -173,6 +173,9 @@ if [ -n "${E2E_ALG_LIB}" ] && [ -f "${E2E_ALG_LIB}" ]; then
     cp -f "${E2E_ROOT}/config/"*.json "${PLANE_DIR}/config/e2e/config/" 2>/dev/null || true
     [ -f "${E2E_ROOT}/config/README.md" ] && cp -f "${E2E_ROOT}/config/README.md" "${PLANE_DIR}/config/e2e/config/" || true
     cp -f "${E2E_ROOT}/models/"*.e2ewgt "${PLANE_DIR}/config/e2e/models/" 2>/dev/null || true
+    if [ -d "${ROOT}/config/e2e" ]; then
+      cp -f "${ROOT}/config/e2e/"*.json "${PLANE_DIR}/config/e2e/config/" 2>/dev/null || true
+    fi
   fi
 fi
 

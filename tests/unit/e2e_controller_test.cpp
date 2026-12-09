@@ -29,6 +29,7 @@
 #include "target/target_store.h"
 #include "task/command_tree_plan.h"
 #include "task/nodes/e2e_controller.h"
+#include "task/nodes/e2e_node.h"
 
 #ifndef PLANE_SOURCE_DIR
 #define PLANE_SOURCE_DIR "."
@@ -195,6 +196,7 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
 
     int rate_calls() const { return rate_calls_.load(); }
     int hold_calls() const { return hold_calls_.load(); }
+    int clear_calls() const { return clear_calls_.load(); }
 
    private:
     mutable std::mutex mu_;
@@ -379,9 +381,10 @@ void test_plane_ini_and_validation() {
         require(cfg.plane_id == "uav2", "uav2 身份匹配错误");
         require(cfg.pod_model == "aisheng-d75", "默认 pod_model 应为 aisheng-d75");
         require(cfg.e2e_guidance_mode == "e2e", "e2e 分支默认 guidance_mode 应为 e2e");
-        require(cfg.e2e_config_json == "config/e2e/config/gazebo_sim.json",
-                "默认 config_json 应为 config/e2e/config/gazebo_sim.json");
+        require(cfg.e2e_config_json == "config/e2e/config/gazebo_sim_aisheng_d75.json",
+                "默认 config_json 应为 config/e2e/config/gazebo_sim_aisheng_d75.json");
         require(std::abs(cfg.e2e_auto_track_distance_m - 200.0) < 1e-6, "默认 auto_track_distance_m 应为 200.0");
+        require(cfg.e2e_timeout_ms == 300000, "默认 e2e.timeout_ms 应为 300000（5 分钟）");
 
         const auto tmp_dir = std::filesystem::temp_directory_path() / "e2e_cfg_test";
         std::filesystem::create_directories(tmp_dir / "config" / "profiles");
@@ -406,6 +409,21 @@ void test_plane_ini_and_validation() {
         require(!plane::core::load_config(bad_ini.string(), preserved, &uav2_ips),
                 "负数 auto_track_distance_m 应被拒绝");
         require(std::abs(preserved.e2e_auto_track_distance_m - 200.0) < 1e-6, "加载失败应保留原有效配置");
+
+        const auto bad_timeout_ini = tmp_dir / "config" / "bad_timeout.ini";
+        {
+            std::ofstream out(bad_timeout_ini);
+            out << "[deployment]\n"
+                << "profile = config/profiles/sitl_aisheng-d75.ini\n"
+                << "gimbal_config_file = config/gimbal.ini\n"
+                << "[camera]\npod_state_report_hz = 5\n"
+                << "[behavior_tree]\ntree_update_rate_hz = 20\n"
+                << "[midcourse]\ntarget_history_size = 20\ntarget_timeout_ms = 5000\n"
+                << "[e2e]\ntimeout_ms = -1\n";
+        }
+        require(!plane::core::load_config(bad_timeout_ini.string(), preserved, &uav2_ips),
+                "负数 e2e.timeout_ms 应被拒绝");
+        require(preserved.e2e_timeout_ms == 300000, "加载失败应保留原 e2e_timeout_ms");
         std::filesystem::current_path(prev_cwd);
         std::filesystem::remove_all(tmp_dir);
     }
@@ -568,6 +586,70 @@ void test_runtime_reverse_destruction_and_idle_stop() {
     ctrl.reset();
 }
 
+void test_e2e_node_timeout_and_aisheng_d75_config() {
+    const std::string e2e_dir = resolve_e2e_data_dir();
+    std::string cfg_json = e2e_dir + "/config/gazebo_sim_aisheng_d75.json";
+    if (!std::filesystem::exists(cfg_json)) {
+        cfg_json = e2e_dir + "/config/gazebo_sim.json";
+    }
+    require(std::filesystem::exists(cfg_json), "未找到 E2E 配置: " + cfg_json);
+
+    const auto log_dir = std::filesystem::temp_directory_path() / "e2e_node_timeout_ut_logs";
+    std::filesystem::create_directories(log_dir);
+
+    plane::core::EventBus bus;
+    plane::core::AppConfig cfg;
+    cfg.bt_update_rate_hz = 20;
+    cfg.midcourse_target_history_size = 20;
+    cfg.midcourse_target_timeout_ms = 5000;
+    cfg.e2e_guidance_mode = "e2e";
+    cfg.e2e_config_json = cfg_json;
+    cfg.e2e_control_hz = 60.0;
+    cfg.e2e_warmup_s = 0.05;
+    cfg.e2e_v_max_m_s = 40.0;
+    cfg.e2e_auto_track_distance_m = 200.0;
+    cfg.e2e_timeout_ms = 120;
+    cfg.e2e_log_dir = log_dir.string();
+
+    FakeFlightControl fc;
+    FakeStateStore state_store;
+    plane::target::TargetStore target_store(bus, cfg);
+    require(target_store.init() && target_store.start(), "TargetStore 启动失败");
+    FakeCameraControl camera;
+    plane::task::E2eController ctrl(bus, cfg, fc, state_store, target_store, &camera);
+    ctrl.start();
+
+    plane::task::SuicideTaskContext ctx;
+    ctx.targetTrackId = "T-TIMEOUT";
+    BT::NodeConfig node_cfg;
+    node_cfg.blackboard = BT::Blackboard::create();
+    plane::task::E2eGuidanceNode node("E2e", node_cfg, &fc, &state_store, &cfg, &ctx, &ctrl);
+
+    require(node.executeTick() == BT::NodeStatus::RUNNING, "E2e 节点首次 tick 应返回 RUNNING");
+    std::this_thread::sleep_for(160ms);
+    require(node.executeTick() == BT::NodeStatus::FAILURE, "超过 e2e.timeout_ms 后 E2e 节点应返回 FAILURE");
+    std::string detail;
+    require(node_cfg.blackboard->get(plane::task::FlightActionNode::kFailureDetail, detail) &&
+                detail.find("超时") != std::string::npos,
+            "E2e 超时应写入中文超时失败原因");
+    require(fc.clear_calls() >= 1 && fc.hold_calls() >= 1, "E2e 超时应调用 clear_offboard() 并切回 Hold");
+    std::string tick_err;
+    require(ctrl.tick(tick_err) == plane::task::E2eController::TickResult::Failure,
+            "E2e 超时后控制器线程应已停止");
+
+    // timeout_ms = 0 时不触发超时
+    cfg.e2e_timeout_ms = 0;
+    plane::task::E2eGuidanceNode node_no_timeout("E2e", node_cfg, &fc, &state_store, &cfg, &ctx, &ctrl);
+    require(node_no_timeout.executeTick() == BT::NodeStatus::RUNNING, "timeout_ms=0 首次 tick 应返回 RUNNING");
+    std::this_thread::sleep_for(80ms);
+    require(node_no_timeout.executeTick() == BT::NodeStatus::RUNNING, "timeout_ms=0 时不应超时失败");
+    node_no_timeout.haltNode();
+
+    target_store.stop();
+    target_store.release();
+    std::filesystem::remove_all(log_dir);
+}
+
 }  // namespace
 
 int main() {
@@ -577,6 +659,7 @@ int main() {
     test_pod_fast_decode_misalignment();
     test_horizontal_distance_auto_track_and_handover();
     test_runtime_reverse_destruction_and_idle_stop();
+    test_e2e_node_timeout_and_aisheng_d75_config();
     SPDLOG_INFO("e2e_controller_test 全部断言通过");
     return 0;
 }

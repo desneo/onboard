@@ -692,6 +692,13 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             if (!std::isfinite(out.e2e_auto_track_distance_m) || out.e2e_auto_track_distance_m < 0.0) {
                 throw std::invalid_argument("e2e.auto_track_distance_m 不能为负数");
             }
+        } else if (key == "e2e.timeout_ms") {
+            std::size_t pos = 0;
+            const long long parsed = std::stoll(value, &pos);
+            if (pos != value.size() || parsed < 0) {
+                throw std::invalid_argument("e2e.timeout_ms 必须为非负整数");
+            }
+            out.e2e_timeout_ms = static_cast<std::int64_t>(parsed);
         } else if (key == "e2e.gaze_assist_enable") {
             out.e2e_gaze_assist_enable = parse_bool(value);
         } else if (key == "e2e.caged_pitch_deg") {
@@ -780,11 +787,12 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
     loaded.midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;
     loaded.terminal_guidance_enter_on_handover = true;
     loaded.e2e_guidance_mode = "midcourse";
-    loaded.e2e_config_json = "config/e2e/config/gazebo_sim.json";
+    loaded.e2e_config_json = "config/e2e/config/gazebo_sim_aisheng_d75.json";
     loaded.e2e_control_hz = 60.0;
     loaded.e2e_warmup_s = 2.0;
     loaded.e2e_v_max_m_s = 40.0;
     loaded.e2e_auto_track_distance_m = 200.0;
+    loaded.e2e_timeout_ms = 300000;
     loaded.e2e_gaze_assist_enable = true;
     loaded.e2e_caged_pitch_deg = -52.0;
     loaded.e2e_log_dir = "logs/e2e";

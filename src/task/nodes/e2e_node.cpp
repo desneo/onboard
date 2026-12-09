@@ -32,6 +32,17 @@ void E2eGuidanceNode::onHalted() {
     flight_control_->clear_offboard();
 }
 
-bool E2eGuidanceNode::timeout_enabled() const { return false; }
+bool E2eGuidanceNode::timeout_enabled() const { return app_config_->e2e_timeout_ms > 0; }
+
+std::int64_t E2eGuidanceNode::node_timeout_ms() const { return app_config_->e2e_timeout_ms; }
+
+void E2eGuidanceNode::onTimeout() {
+    controller_->stop();
+    flight_control_->clear_offboard();
+    std::string hold_err;
+    if (!flight_control_->hold(hold_err) && !hold_err.empty()) {
+        SPDLOG_WARN("E2E 节点超时后切回 Hold 失败: {}", hold_err);
+    }
+}
 
 }  // namespace plane::task
