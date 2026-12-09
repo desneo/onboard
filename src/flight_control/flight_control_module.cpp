@@ -953,6 +953,8 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
 
 void FlightControlModule::suppress_raw_unused_streams_if_needed() {
     std::shared_ptr<mavsdk::MavlinkPassthrough> link;
+    std::uint64_t generation = 0;
+    std::uint64_t link_gen = 0;
     {
         std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         if (!connected_ || self_check_action_ || !self_check_link_ || raw_unused_streams_suppressed_ ||
@@ -961,11 +963,15 @@ void FlightControlModule::suppress_raw_unused_streams_if_needed() {
             return;
         }
         raw_unused_streams_suppressed_ = true;
+        generation = connection_generation_.load();
+        link_gen = link_generation_;
         link = self_check_link_;
     }
 
     // GPS_RAW_INT (24) 在 MAVSDK TelemetryImpl 内与 _gps_info_rate_hz (默认 0.0) 取 std::max，
-    // 经 set_rate_raw_gps_async(-1.0) 会被夹断为 0.0（恢复默认速率），因此直接通过原生指令停发。
+    // 经 set_rate_raw_gps_async(-1.0) 会被夹断为 0.0（恢复默认速率）；其余 6 项在 Telemetry 插件中
+    // 无独立速率接口。统一通过 MavlinkPassthrough::send_command_long 经由 MAVSDK 命令队列发送
+    // MAV_CMD_SET_MESSAGE_INTERVAL，确保飞控返回的 COMMAND_ACK 被正常匹配消费。
     static constexpr std::array<std::uint16_t, 7> kSuppressedMsgIds = {
         MAVLINK_MSG_ID_GPS_RAW_INT,
         MAVLINK_MSG_ID_SERVO_OUTPUT_RAW,
@@ -978,21 +984,53 @@ void FlightControlModule::suppress_raw_unused_streams_if_needed() {
 
     const std::uint8_t target_system_id = link->get_target_sysid();
     const std::uint8_t target_component_id = link->get_target_compid();
+    bool interrupted_by_self_check = false;
+    bool aborted_by_link = false;
+    std::size_t accepted_count = 0;
+    std::size_t rejected_count = 0;
     for (const std::uint16_t msgid : kSuppressedMsgIds) {
-        const auto result = link->queue_message(
-            [target_system_id, target_component_id, msgid](MavlinkAddress address, std::uint8_t channel) {
-                mavlink_message_t message{};
-                mavlink_msg_command_long_pack_chan(address.system_id, address.component_id, channel, &message,
-                                                   target_system_id, target_component_id,
-                                                   MAV_CMD_SET_MESSAGE_INTERVAL, 0, static_cast<float>(msgid),
-                                                   kDisableMessageIntervalUs, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F);
-                return message;
-            });
-        if (result != mavsdk::MavlinkPassthrough::Result::Success) {
-            SPDLOG_DEBUG("发送飞控机载链路遥测停发报文失败: msgid={} ({})", msgid, result_text(result));
+        {
+            std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+            if (!running_ || !connected_ || connection_generation_ != generation || link_generation_ != link_gen) {
+                aborted_by_link = true;
+                break;
+            }
+            if (self_check_action_) {
+                interrupted_by_self_check = true;
+                break;
+            }
+        }
+        mavsdk::MavlinkPassthrough::CommandLong command{};
+        command.target_sysid = target_system_id;
+        command.target_compid = target_component_id;
+        command.command = MAV_CMD_SET_MESSAGE_INTERVAL;
+        command.param1 = static_cast<float>(msgid);
+        command.param2 = kDisableMessageIntervalUs;
+        const auto result = link->send_command_long(command);
+        if (result == mavsdk::MavlinkPassthrough::Result::Success) {
+            ++accepted_count;
+            continue;
+        }
+        ++rejected_count;
+        SPDLOG_DEBUG("裁剪飞控机载链路遥测流未生效: msgid={} ({})", msgid, result_text(result));
+        if (result == mavsdk::MavlinkPassthrough::Result::ConnectionError ||
+            result == mavsdk::MavlinkPassthrough::Result::CommandNoSystem ||
+            result == mavsdk::MavlinkPassthrough::Result::CommandTimeout) {
+            aborted_by_link = true;
+            break;
         }
     }
-    SPDLOG_INFO("飞控机载链路冗余高频遥测流裁剪已下发");
+    if (interrupted_by_self_check) {
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (running_ && connected_ && connection_generation_ == generation && link_generation_ == link_gen) {
+            raw_unused_streams_suppressed_ = false;
+        }
+        return;
+    }
+    if (aborted_by_link) {
+        return;
+    }
+    SPDLOG_INFO("飞控机载链路冗余高频遥测流裁剪已下发（成功 {} 项，未生效 {} 项）", accepted_count, rejected_count);
 }
 
 void FlightControlModule::invalidate_flight_control_params_cache(const std::string& reason) {
