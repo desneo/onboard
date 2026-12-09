@@ -209,24 +209,6 @@ void require_aisheng_command(const MemoryTransport& transport, std::size_t begin
     require_aisheng_command_at(transport, begin, command, parameter1, parameter2, detail);
 }
 
-void require_aisheng_burst_at(const MemoryTransport& transport, std::size_t begin, std::uint8_t command,
-                              std::uint16_t parameter1, std::uint16_t parameter2, const char* detail) {
-    require(transport.outgoing.size() >= begin + 3, detail);
-    const auto& first = transport.outgoing[begin];
-    require(first.size() == 45 && first[3] == command && first[4] == static_cast<std::uint8_t>(parameter1) &&
-                first[5] == static_cast<std::uint8_t>(parameter1 >> 8) &&
-                first[6] == static_cast<std::uint8_t>(parameter2) &&
-                first[7] == static_cast<std::uint8_t>(parameter2 >> 8) && first.back() == frame_checksum(first, 3) &&
-                transport.outgoing[begin + 1] == first && transport.outgoing[begin + 2] == first,
-            detail);
-}
-
-void require_aisheng_burst(const MemoryTransport& transport, std::size_t begin, std::uint8_t command,
-                           std::uint16_t parameter1, std::uint16_t parameter2, const char* detail) {
-    require(transport.outgoing.size() == begin + 3, detail);
-    require_aisheng_burst_at(transport, begin, command, parameter1, parameter2, detail);
-}
-
 void require_zhongke_command_at(const MemoryTransport& transport, std::size_t begin, std::uint8_t command,
                                 std::int16_t parameter1, std::int16_t parameter2, const char* detail) {
     require(transport.outgoing.size() >= begin + 1, detail);
@@ -271,7 +253,8 @@ void test_aisheng() {
                 telemetry->gimbal->yaw_deg == 7.0 && telemetry->gimbal->pitch_rate_deg_s == -3.25 &&
                 telemetry->gimbal->yaw_rate_deg_s == 4.5 &&
                 std::get<std::string>(telemetry->fields.at("活动镜头")) == "广角" &&
-                std::get<std::string>(telemetry->fields.at("伺服状态")) == "电锁",
+                std::get<std::string>(telemetry->fields.at("伺服状态")) == "电锁" &&
+                telemetry->fields.count("目标类型") == 0,
             "艾晟机械角、镜头或电锁解码错误");
 
     transport.incoming.push_back(aisheng_telemetry(false, 0, 0, /*lens=*/2, /*servo_override=*/5));
@@ -613,25 +596,20 @@ void test_aisheng_auto_lock() {
 }
 
 void test_repeat_send_failure() {
-    for (std::size_t failed_frame = 1; failed_frame <= 3; ++failed_frame) {
+    {
         DriverFixture fixture("jielian_a2416a");
         auto& transport = *fixture.transport;
         transport.incoming.push_back(aisheng_telemetry(false));
         fixture.driver->tick(fixture.now);
         const auto begin = transport.outgoing.size();
         const auto attempts_before = transport.send_attempts;
-        transport.fail_on_send_attempt = attempts_before + failed_frame;
+        transport.fail_on_send_attempt = attempts_before + 1;
         require(!fixture.driver->apply(PodCommand{PodCommandType::EnableDetection}, fixture.now + 1ms,
                                        fixture.error) &&
                     fixture.error == "模拟吊舱发送失败" &&
-                    transport.outgoing.size() == begin + failed_frame - 1 &&
-                    transport.send_attempts == attempts_before + failed_frame,
-                "离散指令三连发未在指定帧发送失败时立即停止并透传错误");
-        for (auto index = begin; index < transport.outgoing.size(); ++index) {
-            const auto& frame = transport.outgoing[index];
-            require(frame[3] == 0x3F && frame.back() == frame_checksum(frame, 3),
-                    "离散指令发送失败前已发帧内容错误");
-        }
+                    transport.outgoing.size() == begin &&
+                    transport.send_attempts == attempts_before + 1 && !fixture.driver->has_pending_commands(),
+                "捷联单帧离散指令发送失败时未立即停止并透传错误");
     }
 
     {
@@ -641,12 +619,30 @@ void test_repeat_send_failure() {
         fixture.driver->tick(fixture.now);
         const auto begin = transport.outgoing.size();
         const auto attempts_before = transport.send_attempts;
-        transport.fail_on_send_attempt = attempts_before + 2;
+        transport.fail_on_send_attempt = attempts_before + 1;
         require(!fixture.driver->apply(PodCommand{PodCommandType::AutoLockTarget}, fixture.now + 1ms,
                                        fixture.error) &&
-                    transport.outgoing.size() == begin + 1 && transport.outgoing.back()[3] == 0x3F &&
-                    transport.send_attempts == attempts_before + 2,
-                "捷联自动锁定开启检测失败后仍发送了自动锁定帧");
+                    transport.outgoing.size() == begin && transport.send_attempts == attempts_before + 1 &&
+                    !fixture.driver->has_pending_commands(),
+                "捷联自动锁定开启识别失败后未清空待发自动锁定帧");
+        fixture.driver->tick(fixture.now + 300ms);
+        require(transport.outgoing.size() == begin, "捷联自动锁定首帧失败后仍发送了后续帧");
+    }
+
+    {
+        DriverFixture fixture("jielian_a2416a");
+        auto& transport = *fixture.transport;
+        transport.incoming.push_back(aisheng_telemetry(false));
+        fixture.driver->tick(fixture.now);
+        require(fixture.driver->apply(PodCommand{PodCommandType::AutoLockTarget}, fixture.now + 1ms, fixture.error),
+                "捷联未接受自动锁定");
+        require(transport.outgoing.size() == 1 && transport.outgoing.back()[3] == 0x3F &&
+                    fixture.driver->has_pending_commands(),
+                "捷联自动锁定未立即发 0x3F 并排队 0x5F");
+        transport.fail_on_send_attempt = transport.send_attempts + 1;
+        fixture.driver->tick(fixture.now + 260ms);
+        require(transport.outgoing.size() == 1 && !fixture.driver->has_pending_commands(),
+                "捷联节拍发送 0x5F 失败后未清空队列");
     }
 
     {
@@ -861,94 +857,197 @@ void test_zhongke() {
 
 void test_jielian() {
     DriverFixture fixture("jielian_a2416a");
+    auto& driver = *fixture.driver;
     auto& transport = *fixture.transport;
-    const auto now = fixture.now;
+    auto now = fixture.now;
     auto frame = aisheng_telemetry(false);
+    frame[4] = 0x49;  // bit0=跟踪有效, bit4..3=01 可见光, bit6..5=10 飞机/车辆, bit7=0
+    frame[27] = 1;    // 0x3F 自主识别已启用
     frame[28] = 4;
     frame[40] = 4;
-    frame[4] |= 0x01;
-    frame[27] = 1;
-    frame[76] = 3 | (3 << 2);  // 变倍 4×，自动锁定模式
+    frame[76] = 0;    // 实机 1.1.06 恒为 0
     seal(frame, 3);
     transport.incoming.push_back(frame);
-    const auto telemetry = fixture.driver->tick(now);
-    require(telemetry && fixture.driver->seeker_type() == plane::common::SeekerType::Strapdown &&
-                !fixture.driver->can_move() && telemetry->fields.count("俯仰角（°）") == 0 &&
+    const auto telemetry = driver.tick(now);
+    require(transport.outgoing.empty(), "捷联 TCP 驱动不应发送 0x00 心跳帧");
+    require(telemetry && driver.seeker_type() == plane::common::SeekerType::Strapdown &&
+                !driver.can_move() && telemetry->fields.count("俯仰角（°）") == 0 &&
                 telemetry->fields.count("偏航角（°）") == 0 &&
+                telemetry->fields.count("自动锁定已启用") == 0 &&
+                telemetry->fields.count("导引头模式") == 0 &&
+                telemetry->fields.count("变倍（×）") == 0 &&
+                std::get<bool>(telemetry->fields.at("自主识别已启用")) &&
+                std::get<std::string>(telemetry->fields.at("目标类型")) == "飞机/车辆" &&
                 std::get<std::int64_t>(telemetry->fields.at("有效目标数")) == 2 &&
-                std::get<std::int64_t>(telemetry->fields.at("变倍（×）")) == 4 &&
-                std::get<std::string>(telemetry->fields.at("导引头模式")) == "自动锁定" &&
-                telemetry->auto_lock_enabled == true && telemetry->tracking_valid,
-            "捷联机械角、目标状态或变倍解码错误");
-    require(!fixture.driver->apply(PodCommand{PodCommandType::SetRate, 1, 1}, now, fixture.error) &&
-                transport.outgoing.size() == 1 && transport.outgoing.back()[3] == 0,
+                !telemetry->auto_lock_enabled.has_value() && telemetry->tracking_valid,
+            "捷联实机遥测解码错误");
+
+    auto idle_frame = aisheng_telemetry(false);
+    idle_frame[4] = 0x08;  // 未跟踪，固定目标
+    idle_frame[27] = 0;
+    idle_frame[76] = 0;
+    seal(idle_frame, 3);
+    transport.incoming.push_back(idle_frame);
+    const auto idle_telemetry = driver.tick(now + 10ms);
+    require(idle_telemetry && !idle_telemetry->tracking_valid &&
+                !std::get<bool>(idle_telemetry->fields.at("自主识别已启用")) &&
+                std::get<std::string>(idle_telemetry->fields.at("目标类型")) == "固定目标",
+            "捷联空闲态遥测解码错误");
+
+    require(!driver.apply(PodCommand{PodCommandType::SetRate, 1, 1}, now + 10ms, fixture.error) &&
+                transport.outgoing.empty(),
             "捷联机械指令被转发");
 
-    auto begin = transport.outgoing.size();
-    require(fixture.driver->apply(point_command(0.5, 0.5), now + 1ms, fixture.error), "捷联拒绝点选锁定");
-    require_aisheng_burst(transport, begin, 0xB7, 960, 540, "捷联点选锁定坐标或三连发错误");
-    begin = transport.outgoing.size();
-    require(fixture.driver->apply(PodCommand{PodCommandType::UnlockTarget}, now + 2ms, fixture.error),
-            "捷联拒绝取消锁定");
-    require(transport.outgoing.size() == begin + 6, "捷联取消锁定控制帧数量错误");
-    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "捷联取消锁定前未退出自动锁定");
-    require_aisheng_burst_at(transport, begin + 3, 0x8E, 0, 0, "捷联取消锁定三连发错误");
-    begin = transport.outgoing.size();
-    require(fixture.driver->apply(PodCommand{PodCommandType::EnableDetection}, now + 3ms, fixture.error),
-            "捷联拒绝开启目标检测");
-    require_aisheng_burst(transport, begin, 0x3F, 0, 0, "捷联开启目标检测三连发错误");
-    begin = transport.outgoing.size();
-    require(fixture.driver->apply(PodCommand{PodCommandType::DisableDetection}, now + 4ms, fixture.error),
-            "捷联拒绝关闭目标检测");
-    require_aisheng_burst(transport, begin, 0xF3, 0, 0, "捷联关闭目标检测三连发错误");
-
-    const auto apply_auto_lock = [&](Clock::time_point at) {
-        const auto offset = transport.outgoing.size();
-        require(fixture.driver->apply(PodCommand{PodCommandType::AutoLockTarget}, at, fixture.error),
-                "捷联拒绝自动锁定");
-        require(transport.outgoing.size() == offset + 6, "捷联自动锁定控制帧数量错误");
-        require_aisheng_burst_at(transport, offset, 0x3F, 0, 0, "捷联自动锁定未先开启检测");
-        require_aisheng_burst_at(transport, offset + 3, 0x5F, 0, 0, "捷联自动锁定帧错误");
+    // 每次测试前刷新遥测保活，按 250 ms 离散节拍推进时间
+    auto refresh_and_tick = [&](Clock::time_point at) {
+        transport.incoming.push_back(idle_frame);
+        driver.tick(at);
     };
 
-    apply_auto_lock(now + 5ms);
-    begin = transport.outgoing.size();
-    require(fixture.driver->apply(point_command(0.5, 0.5), now + 6ms, fixture.error),
-            "捷联自动锁定后拒绝人工点选");
-    require(transport.outgoing.size() == begin + 6, "捷联人工点选退出自动锁定帧数量错误");
-    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "捷联人工点选前未退出自动锁定");
-    require_aisheng_burst_at(transport, begin + 3, 0xB7, 960, 540, "捷联人工点选帧错误");
+    now += 20ms;
+    auto begin = transport.outgoing.size();
+    require(driver.apply(point_command(0.5, 0.5), now, fixture.error), "捷联拒绝点选锁定");
+    require_aisheng_command(transport, begin, 0xB7, 960, 540, "捷联点选锁定坐标或单帧发送错误");
 
-    apply_auto_lock(now + 7ms);
+    // 紧接着下发取消锁定：距上帧未满 250 ms，先排队；满 250 ms 发 0xF5，再满 250 ms 发 0x8E
+    now += 20ms;
     begin = transport.outgoing.size();
-    require(fixture.driver->apply(PodCommand{PodCommandType::DisableDetection}, now + 8ms, fixture.error),
+    require(driver.apply(PodCommand{PodCommandType::UnlockTarget}, now, fixture.error), "捷联拒绝取消锁定");
+    require(transport.outgoing.size() == begin && driver.has_pending_commands(), "捷联 250 ms 冷却内未排队取消锁定");
+    refresh_and_tick(now + 200ms);
+    require(transport.outgoing.size() == begin, "捷联未满 250 ms 提前发送了 0xF5");
+    refresh_and_tick(now + 230ms);
+    require_aisheng_command(transport, begin, 0xF5, 0, 0, "捷联取消锁定首帧未发送 0xF5");
+    require(driver.has_pending_commands(), "捷联取消锁定首帧后 0x8E 未留在队列");
+    // 队列中已有 0x8E 时重复调用 UnlockTarget 不应打断重来
+    require(driver.apply(PodCommand{PodCommandType::UnlockTarget}, now + 350ms, fixture.error),
+            "捷联重复调用取消锁定失败");
+    refresh_and_tick(now + 470ms);
+    require(transport.outgoing.size() == begin + 1, "捷联 0xF5 到 0x8E 未满 250 ms 提前发送");
+    refresh_and_tick(now + 480ms);
+    require_aisheng_command(transport, begin + 1, 0x8E, 0, 0, "捷联取消锁定第二帧未发送 0x8E");
+    require(!driver.has_pending_commands(), "捷联取消锁定完成后队列未清空");
+
+    now += 800ms;
+    refresh_and_tick(now);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::EnableDetection}, now, fixture.error), "捷联拒绝开启目标检测");
+    require_aisheng_command(transport, begin, 0x3F, 0, 0, "捷联开启目标检测单帧错误");
+
+    now += 300ms;
+    refresh_and_tick(now);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::DisableDetection}, now, fixture.error), "捷联拒绝关闭目标检测");
+    require_aisheng_command(transport, begin, 0xF3, 0, 0, "捷联关闭目标检测单帧错误");
+
+    const auto apply_auto_lock = [&](Clock::time_point& at) {
+        at += 300ms;
+        refresh_and_tick(at);
+        const auto offset = transport.outgoing.size();
+        require(driver.apply(PodCommand{PodCommandType::AutoLockTarget}, at, fixture.error), "捷联拒绝自动锁定");
+        require_aisheng_command(transport, offset, 0x3F, 0, 0, "捷联自动锁定未先发送单帧 0x3F");
+        require(driver.has_pending_commands(), "捷联自动锁定 0x5F 未进入节拍队列");
+        // 在 0x5F 尚未发送前重复调用 AutoLockTarget 不得清空队列饿死 0x5F
+        at += 120ms;
+        refresh_and_tick(at);
+        require(driver.apply(PodCommand{PodCommandType::AutoLockTarget}, at, fixture.error),
+                "捷联待发期间重复自动锁定失败");
+        require(transport.outgoing.size() == offset + 1, "捷联未满 250 ms 提前发送了 0x5F");
+        at += 130ms;
+        refresh_and_tick(at);
+        require_aisheng_command(transport, offset + 1, 0x5F, 0, 0, "捷联自动锁定间隔 250 ms 后未发送 0x5F");
+        require(!driver.has_pending_commands(), "捷联自动锁定完成后队列未清空");
+    };
+
+    apply_auto_lock(now);
+    now += 300ms;
+    refresh_and_tick(now);
+    begin = transport.outgoing.size();
+    require(driver.apply(point_command(0.5, 0.5), now, fixture.error), "捷联自动锁定后拒绝人工点选");
+    require_aisheng_command(transport, begin, 0xF5, 0, 0, "捷联人工点选前未先发单帧 0xF5");
+    now += 250ms;
+    refresh_and_tick(now);
+    require_aisheng_command(transport, begin + 1, 0xB7, 960, 540, "捷联人工点选间隔 250 ms 后未发单帧 0xB7");
+
+    apply_auto_lock(now);
+    now += 300ms;
+    refresh_and_tick(now);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::DisableDetection}, now, fixture.error),
             "捷联自动锁定后拒绝关闭检测");
-    require(transport.outgoing.size() == begin + 6, "捷联关闭检测退出自动锁定帧数量错误");
-    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "捷联关闭检测前未退出自动锁定");
-    require_aisheng_burst_at(transport, begin + 3, 0xF3, 0, 0, "捷联关闭检测帧错误");
+    require_aisheng_command(transport, begin, 0xF5, 0, 0, "捷联关闭检测前未先发单帧 0xF5");
+    now += 250ms;
+    refresh_and_tick(now);
+    require_aisheng_command(transport, begin + 1, 0xF3, 0, 0, "捷联关闭检测间隔 250 ms 后未发单帧 0xF3");
 
-    apply_auto_lock(now + 9ms);
+    apply_auto_lock(now);
+    now += 300ms;
+    refresh_and_tick(now);
     begin = transport.outgoing.size();
-    require(!fixture.driver->apply(PodCommand{PodCommandType::EnableElectricLock}, now + 10ms, fixture.error) &&
+    require(!driver.apply(PodCommand{PodCommandType::EnableElectricLock}, now, fixture.error) &&
                 fixture.error == "捷联 A2416A 不支持电锁控制",
             "捷联错误接受电锁控制");
-    require_aisheng_burst(transport, begin, 0xF5, 0, 0, "捷联拒绝电锁前未退出自动锁定");
+    require_aisheng_command(transport, begin, 0xF5, 0, 0, "捷联拒绝电锁前未退出自动锁定");
 
-    apply_auto_lock(now + 11ms);
+    apply_auto_lock(now);
+    now += 300ms;
+    refresh_and_tick(now);
     begin = transport.outgoing.size();
-    require(fixture.driver->apply(PodCommand{PodCommandType::UnlockTarget}, now + 12ms, fixture.error),
+    require(driver.apply(PodCommand{PodCommandType::UnlockTarget}, now, fixture.error),
             "捷联自动锁定后拒绝取消锁定");
-    require(transport.outgoing.size() == begin + 6, "捷联取消自动锁定帧数量错误");
-    require_aisheng_burst_at(transport, begin, 0xF5, 0, 0, "捷联取消锁定前未退出自动锁定");
-    require_aisheng_burst_at(transport, begin + 3, 0x8E, 0, 0, "捷联取消跟踪帧错误");
+    require_aisheng_command(transport, begin, 0xF5, 0, 0, "捷联取消自动锁定首帧错误");
+    now += 250ms;
+    refresh_and_tick(now);
+    require_aisheng_command(transport, begin + 1, 0x8E, 0, 0, "捷联取消自动锁定第二帧错误");
 
+    now += 300ms;
+    refresh_and_tick(now);
     const auto supported_size = transport.outgoing.size();
-    require(!fixture.driver->apply(PodCommand{PodCommandType::EnableElectricLock}, now + 13ms, fixture.error) &&
+    require(!driver.apply(PodCommand{PodCommandType::EnableElectricLock}, now, fixture.error) &&
                 fixture.error == "捷联 A2416A 不支持电锁控制" && transport.outgoing.size() == supported_size,
             "捷联接受电锁控制或发送了控制帧");
-    require(!fixture.driver->apply(point_command(0.5, 0.5), now + 1001ms, fixture.error) &&
+    require(!driver.apply(point_command(0.5, 0.5), now + 1001ms, fixture.error) &&
                 fixture.error == "吊舱遥测未就绪" && transport.outgoing.size() == supported_size,
             "捷联在遥测过期后接受了点选锁定");
+}
+
+void test_jielian_stream_framing() {
+    DriverFixture fixture("jielian_a2416a", /*with_forwarder=*/true);
+    auto& transport = *fixture.transport;
+    auto& forwarder = *fixture.forwarder;
+    const auto now = fixture.now;
+
+    auto frame1 = aisheng_telemetry(false);
+    frame1[4] = 0x48;
+    frame1[27] = 1;
+    frame1[76] = 0;
+    seal(frame1, 3);
+
+    auto frame2 = aisheng_telemetry(false);
+    frame2[4] = 0x49;
+    frame2[27] = 1;
+    frame2[76] = 0;
+    seal(frame2, 3);
+
+    auto bad_checksum = frame1;
+    bad_checksum.back() ^= 0xFF;
+
+    PodFrame stream{0x00, 0x55, 0xAA, 0x00};
+    stream.insert(stream.end(), bad_checksum.begin(), bad_checksum.end());
+    stream.insert(stream.end(), frame1.begin(), frame1.end());
+    stream.insert(stream.end(), frame2.begin(), frame2.end());
+
+    transport.incoming.emplace_back(stream.begin(), stream.begin() + 90);
+    transport.incoming.emplace_back(stream.begin() + 90, stream.begin() + 215);
+    transport.incoming.emplace_back(stream.begin() + 215, stream.end());
+
+    const auto telemetry = fixture.driver->tick(now);
+    require(telemetry && telemetry->tracking_valid &&
+                std::get<bool>(telemetry->fields.at("自主识别已启用")) &&
+                std::get<std::string>(telemetry->fields.at("目标类型")) == "飞机/车辆",
+            "捷联流式拆帧或粘包重同步解码错误");
+    require(forwarder.frames == std::vector<PodFrame>({frame1, frame2}),
+            "捷联流式拆帧未按序仅转发有效 104 字节帧");
 }
 
 void require_valid_frames_are_forwarded(const char* model, PodFrame first, PodFrame second) {
@@ -1222,6 +1321,66 @@ void test_tcp() {
     ::close(reconnected_fd);
     driver->stop();
 
+    // 验证捷联 A2416A 真实回环 TCP 流式收发（无 0x00 心跳，单帧离散控制）
+    {
+        LocalTcpServer jielian_server(local.address);
+        const std::string jielian_url =
+            "tcp://" + local.text + ":" + std::to_string(ntohs(jielian_server.address.sin_port));
+        auto jielian_transport = make_pod_transport(jielian_url, local.text, error);
+        require(jielian_transport && jielian_transport->is_stream(), "创建捷联 TCP 传输失败");
+        auto jielian_forwarder_owned = std::make_unique<MemoryForwarder>();
+        auto* jielian_forwarder = jielian_forwarder_owned.get();
+        auto jielian_driver = make_pod_driver("jielian_a2416a", std::move(jielian_transport), error,
+                                              std::move(jielian_forwarder_owned));
+        require(jielian_driver && jielian_driver->start(error), "启动捷联 TCP 驱动失败");
+
+        sockaddr_in jielian_peer{};
+        int jielian_fd = jielian_server.accept_client(jielian_peer);
+        require(jielian_fd >= 0 && jielian_peer.sin_addr.s_addr == local.address.s_addr,
+                "捷联 TCP 客户端未连接或未使用配置的 pod_local_ip");
+
+        auto jl1 = aisheng_telemetry(false);
+        jl1[4] = 0x48;
+        jl1[27] = 1;
+        jl1[76] = 0;
+        seal(jl1, 3);
+        auto jl2 = aisheng_telemetry(false);
+        jl2[4] = 0x49;
+        jl2[27] = 1;
+        jl2[76] = 0;
+        seal(jl2, 3);
+        PodFrame jl_combined = jl1;
+        jl_combined.insert(jl_combined.end(), jl2.begin(), jl2.end());
+        require(::send(jielian_fd, jl_combined.data(), 50, 0) == 50, "捷联 TCP 发送分片 1 失败");
+        require(::send(jielian_fd, jl_combined.data() + 50, jl_combined.size() - 50, 0) ==
+                    static_cast<ssize_t>(jl_combined.size() - 50),
+                "捷联 TCP 发送分片 2 失败");
+
+        std::optional<plane::camera::PodTelemetry> jl_telemetry;
+        const auto jl_deadline = Clock::now() + 1s;
+        while (!jl_telemetry && Clock::now() < jl_deadline) {
+            jl_telemetry = jielian_driver->tick(Clock::now());
+            if (!jl_telemetry) {
+                std::this_thread::sleep_for(5ms);
+            }
+        }
+        require(jl_telemetry && jl_telemetry->tracking_valid && !jl_telemetry->auto_lock_enabled.has_value() &&
+                    std::get<bool>(jl_telemetry->fields.at("自主识别已启用")) &&
+                    jielian_forwarder->frames == std::vector<PodFrame>({jl1, jl2}),
+                "捷联 TCP 实链路流式接收或原始帧转发失败");
+
+        require(jielian_driver->apply(PodCommand{PodCommandType::EnableDetection}, Clock::now(), error),
+                "捷联 TCP 实链路发送 0x3F 失败");
+        pollfd jl_readable{jielian_fd, POLLIN, 0};
+        require(::poll(&jl_readable, 1, 500) == 1, "捷联 TCP 服务端未收到控制帧");
+        std::array<std::uint8_t, 64> jl_rx{};
+        const ssize_t jl_len = ::recv(jielian_fd, jl_rx.data(), jl_rx.size(), 0);
+        require(jl_len == 45 && jl_rx[0] == 0xAA && jl_rx[1] == 0x55 && jl_rx[2] == 0x2D && jl_rx[3] == 0x3F,
+                "捷联 TCP 服务端收到的单帧 45 字节控制帧错误");
+        ::close(jielian_fd);
+        jielian_driver->stop();
+    }
+
     auto unavailable = make_pod_transport(url, "192.0.2.1", error);
     require(unavailable && !unavailable->start(error) &&
                 error.find("绑定吊舱 TCP 本地地址失败") == 0,
@@ -1484,6 +1643,7 @@ int main() {
     test_aisheng_stream_framing();
     test_zhongke();
     test_jielian();
+    test_jielian_stream_framing();
     test_repeat_send_failure();
     test_valid_frames_are_forwarded();
     test_udp();

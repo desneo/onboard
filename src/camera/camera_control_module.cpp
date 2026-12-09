@@ -431,6 +431,7 @@ void CameraControlModule::worker_loop() {
         if (active_rate && now - active_rate->received_at >= kRateTimeout) {
             send_stop(now);
         }
+        const bool had_pending_commands = opened && driver_->has_pending_commands();
         for (const auto& input : commands) {
             if (input.task_gimbal) {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -543,6 +544,9 @@ void CameraControlModule::worker_loop() {
                 }
             }
         }
+        const bool has_pending_commands = opened && driver_->has_pending_commands();
+        const bool completed_pending_tx =
+            opened && driver_->consume_pending_tx_completed() && had_pending_commands && !has_pending_commands;
 
         std::optional<bool> task_auto_lock_desired;
         std::uint64_t task_auto_lock_generation = 0;
@@ -564,10 +568,18 @@ void CameraControlModule::worker_loop() {
             continue;
         }
 
-        const bool confirmed = task_auto_lock_command_sent && task_auto_lock_feedback_valid &&
-                               task_auto_lock_feedback_sequence > task_auto_lock_command_feedback_sequence &&
-                               task_auto_lock_confirmed(config_.pod_model, *task_auto_lock_desired,
-                                                        task_auto_lock_feedback);
+        if (completed_pending_tx && task_auto_lock_command_sent && !task_auto_lock_confirmed_state) {
+            task_auto_lock_command_feedback_sequence = task_auto_lock_feedback_sequence;
+            if (now >= task_auto_lock_next_retry) {
+                task_auto_lock_next_retry = now + kTaskAutoLockRetryPeriod;
+            }
+        }
+        const bool feedback_matches = task_auto_lock_command_sent && task_auto_lock_feedback_valid &&
+                                      task_auto_lock_feedback_sequence > task_auto_lock_command_feedback_sequence &&
+                                      task_auto_lock_confirmed(config_.pod_model, *task_auto_lock_desired,
+                                                               task_auto_lock_feedback);
+        const bool confirmed =
+            task_auto_lock_confirmed_state ? feedback_matches : (feedback_matches && !has_pending_commands);
         if (confirmed && !task_auto_lock_confirmed_state) {
             task_auto_lock_confirmed_state = true;
             SPDLOG_INFO("任务吊舱自动锁定状态已确认: pod_model={} enabled={}", config_.pod_model,
@@ -591,7 +603,9 @@ void CameraControlModule::worker_loop() {
             SPDLOG_WARN("任务吊舱自动锁定状态失效，开始重新下发: pod_model={}", config_.pod_model);
         }
 
-        if (!task_auto_lock_confirmed_state && opened && last_telemetry && now >= task_auto_lock_next_retry) {
+        const bool allow_task_auto_lock_apply = !task_auto_lock_command_sent || !has_pending_commands;
+        if (!task_auto_lock_confirmed_state && opened && last_telemetry && now >= task_auto_lock_next_retry &&
+            allow_task_auto_lock_apply) {
             common::PodCommand command;
             command.type = *task_auto_lock_desired ? common::PodCommandType::AutoLockTarget
                                                    : common::PodCommandType::UnlockTarget;
@@ -618,8 +632,10 @@ void CameraControlModule::worker_loop() {
         }
     }
     if (opened) {
+        bool should_flush = false;
         if (active_rate) {
             send_stop(Clock::now());
+            should_flush = true;
         }
         bool task_auto_lock_pending = false;
         {
@@ -632,14 +648,17 @@ void CameraControlModule::worker_loop() {
             unlock.type = common::PodCommandType::UnlockTarget;
             if (driver_->apply(unlock, Clock::now(), error)) {
                 SPDLOG_INFO("相机模块停止前已尽力关闭任务自动锁定: pod_model={}", config_.pod_model);
+                should_flush = true;
             } else {
                 SPDLOG_WARN("相机模块停止前关闭任务自动锁定失败: pod_model={} {}", config_.pod_model, error);
             }
         }
-        const auto flush_deadline = Clock::now() + 200ms;
-        while (driver_->has_pending_commands() && Clock::now() < flush_deadline) {
-            std::this_thread::sleep_for(10ms);
-            driver_->tick(Clock::now(), /*include_fields=*/false);
+        if (should_flush) {
+            const auto flush_deadline = Clock::now() + 600ms;
+            while (driver_->has_pending_commands() && Clock::now() < flush_deadline) {
+                std::this_thread::sleep_for(10ms);
+                driver_->tick(Clock::now(), /*include_fields=*/false);
+            }
         }
         driver_->stop();
     }

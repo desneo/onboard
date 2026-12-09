@@ -31,6 +31,9 @@ class FakePod final : public plane::camera::PodDriver {
         if (pending_ticks > 0) {
             --pending_ticks;
             ++flushed_ticks;
+            if (pending_ticks == 0) {
+                pending_tx_completed = true;
+            }
         }
         if (!telemetry_enabled) return std::nullopt;
         plane::camera::PodTelemetry telemetry;
@@ -47,6 +50,9 @@ class FakePod final : public plane::camera::PodDriver {
         if (failed.count(command.type) != 0) {
             error = failure;
             return false;
+        }
+        if (command.type == plane::common::PodCommandType::AutoLockTarget && auto_lock_pending_ticks > 0) {
+            pending_ticks = auto_lock_pending_ticks;
         }
         if (command.type == plane::common::PodCommandType::UnlockTarget && unlock_needs_flush) {
             pending_ticks = 2;
@@ -75,14 +81,22 @@ class FakePod final : public plane::camera::PodDriver {
         std::lock_guard<std::mutex> lock(mutex);
         return pending_ticks > 0;
     }
+    bool consume_pending_tx_completed() override {
+        std::lock_guard<std::mutex> lock(mutex);
+        const bool completed = pending_tx_completed;
+        pending_tx_completed = false;
+        return completed;
+    }
     void stop() override {}
 
     mutable std::mutex mutex;
     bool movable = true;
     bool telemetry_enabled = true;
     bool unlock_needs_flush = false;
+    int auto_lock_pending_ticks = 0;
     int pending_ticks = 0;
     int flushed_ticks = 0;
+    bool pending_tx_completed = false;
     std::optional<bool> auto_lock_enabled = false;
     bool tracking_valid = false;
     int moving = 0;
@@ -449,7 +463,11 @@ int main() {
         return 33;
     }
     if (fixed_camera.pod_state()->seekerType != plane::common::SeekerType::Strapdown) return 33;
-    set_auto_lock_feedback(*fixed_pod, true, false);
+    set_auto_lock_feedback(*fixed_pod, std::nullopt, false);
+    {
+        std::lock_guard<std::mutex> lock(fixed_pod->mutex);
+        fixed_pod->auto_lock_pending_ticks = 18;
+    }
     auto_lock_count = count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget);
     fixed_camera.set_task_auto_lock_enabled(true);
     if (!wait_for([&] {
@@ -457,13 +475,23 @@ int main() {
         })) {
         return 49;
     }
+    // 驱动仍有待发节拍帧期间，250 ms 任务重试不得重复打断下发；排空后再经过一个重试周期才重试
     auto_lock_count = count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget);
+    std::this_thread::sleep_for(280ms);
+    if (count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget) != auto_lock_count) {
+        return 49;
+    }
     if (!wait_for([&] {
             return count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
-        }, 600ms)) {
+        }, 1200ms)) {
         return 50;
     }
-    set_auto_lock_feedback(*fixed_pod, true, true);
+    {
+        std::lock_guard<std::mutex> lock(fixed_pod->mutex);
+        fixed_pod->auto_lock_pending_ticks = 0;
+        fixed_pod->pending_ticks = 0;
+    }
+    set_auto_lock_feedback(*fixed_pod, std::nullopt, true);
     std::this_thread::sleep_for(80ms);
     auto_lock_count = count_applied(*fixed_pod, plane::common::PodCommandType::AutoLockTarget);
     std::this_thread::sleep_for(320ms);
@@ -474,7 +502,7 @@ int main() {
             [&] { return count_applied(*fixed_pod, plane::common::PodCommandType::UnlockTarget) > unlock_count; })) {
         return 52;
     }
-    set_auto_lock_feedback(*fixed_pod, true, false);
+    set_auto_lock_feedback(*fixed_pod, std::nullopt, false);
     std::this_thread::sleep_for(80ms);
     unlock_count = count_applied(*fixed_pod, plane::common::PodCommandType::UnlockTarget);
     std::this_thread::sleep_for(320ms);
@@ -594,7 +622,13 @@ int main() {
         bool is_stream() const override { return false; }
         bool start(std::string&) override { return true; }
         void stop() override {}
-        bool send(const plane::camera::PodFrame&, std::string&) override { return true; }
+        bool send(const plane::camera::PodFrame& frame, std::string&) override {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (frame.size() > 3) {
+                sent_commands.push_back(frame[3]);
+            }
+            return true;
+        }
         bool receive(plane::camera::PodFrame& frame) override {
             std::lock_guard<std::mutex> lock(mutex);
             if (frames.empty()) {
@@ -620,9 +654,36 @@ int main() {
             }
         }
 
+        std::vector<std::uint8_t> sent_commands_snapshot() {
+            std::lock_guard<std::mutex> lock(mutex);
+            return sent_commands;
+        }
+
         std::mutex mutex;
         std::deque<plane::camera::PodFrame> frames;
+        std::vector<std::uint8_t> sent_commands;
         std::function<void()> notify;
+    };
+
+    auto make_aisheng_frame = [](unsigned servo, unsigned mode, bool tracking) {
+        plane::camera::PodFrame frame(104, 0);
+        frame[0] = 0x55;
+        frame[1] = 0xAA;
+        frame[2] = 0x68;
+        frame[3] = 1;
+        frame[4] = static_cast<std::uint8_t>(0x88 | (tracking ? 0x01 : 0x00));
+        frame[5] = static_cast<std::uint8_t>(-1200 & 0xFF);
+        frame[6] = static_cast<std::uint8_t>((-1200 >> 8) & 0xFF);
+        frame[7] = static_cast<std::uint8_t>(750 & 0xFF);
+        frame[8] = static_cast<std::uint8_t>((750 >> 8) & 0xFF);
+        frame[26] = static_cast<std::uint8_t>((servo & 0x07) << 5);
+        frame[76] = static_cast<std::uint8_t>(((mode & 0x03) << 2) | 1U);
+        unsigned sum = 0;
+        for (std::size_t idx = 3; idx + 1 < frame.size(); ++idx) {
+            sum += frame[idx];
+        }
+        frame.back() = static_cast<std::uint8_t>(sum);
+        return frame;
     };
 
     std::string real_driver_error;
@@ -635,24 +696,7 @@ int main() {
     plane::camera::CameraControlModule lazy_camera(lazy_config, std::move(real_driver));
     if (!lazy_camera.init() || !lazy_camera.start()) return 76;
 
-    plane::camera::PodFrame aisheng_raw(104, 0);
-    aisheng_raw[0] = 0x55;
-    aisheng_raw[1] = 0xAA;
-    aisheng_raw[2] = 0x68;
-    aisheng_raw[3] = 1;
-    aisheng_raw[4] = 0x89;
-    aisheng_raw[5] = static_cast<std::uint8_t>(-1200 & 0xFF);
-    aisheng_raw[6] = static_cast<std::uint8_t>((-1200 >> 8) & 0xFF);
-    aisheng_raw[7] = static_cast<std::uint8_t>(750 & 0xFF);
-    aisheng_raw[8] = static_cast<std::uint8_t>((750 >> 8) & 0xFF);
-    aisheng_raw[26] = static_cast<std::uint8_t>(4U << 5);
-    aisheng_raw[76] = static_cast<std::uint8_t>((3U << 2) | 1U);
-    unsigned sum = 0;
-    for (std::size_t idx = 3; idx + 1 < aisheng_raw.size(); ++idx) {
-        sum += aisheng_raw[idx];
-    }
-    aisheng_raw.back() = static_cast<std::uint8_t>(sum);
-    raw_transport->push(aisheng_raw);
+    raw_transport->push(make_aisheng_frame(/*servo=*/4, /*mode=*/3, /*tracking=*/true));
 
     if (!wait_for([&] {
             const auto gimbal = lazy_camera.gimbal_state();
@@ -666,7 +710,8 @@ int main() {
             return gimbal->yaw_deg == 7.5 && gimbal->pitch_deg == -12.0 &&
                    yaw_it != state->fields.end() && std::get<double>(yaw_it->second) == 7.5 &&
                    servo_it != state->fields.end() && std::get<std::string>(servo_it->second) == "自稳" &&
-                   mode_it != state->fields.end() && std::get<std::string>(mode_it->second) == "自动锁定";
+                   mode_it != state->fields.end() && std::get<std::string>(mode_it->second) == "自动锁定" &&
+                   state->fields.count("目标类型") == 0;
         })) {
         return 77;
     }
@@ -674,6 +719,75 @@ int main() {
     if (const auto stopped_state = lazy_camera.pod_state();
         !stopped_state || stopped_state->connected || !stopped_state->fields.empty()) {
         return 78;
+    }
+
+    // D75 回归 1：电锁态任务 AutoLockTarget 排队 0x5F 期间被任务取消（set_task_auto_lock_enabled(false)），
+    // 新代次 UnlockTarget 必须立即放行并清除待发 0x5F，不得发送 0x5F。
+    {
+        auto transport_owned = std::make_unique<RawFrameTransport>();
+        auto* transport = transport_owned.get();
+        auto driver = plane::camera::make_pod_driver("aisheng-d75", std::move(transport_owned), real_driver_error);
+        if (!driver) return 79;
+        plane::camera::CameraControlModule d75_cam(lazy_config, std::move(driver));
+        if (!d75_cam.init() || !d75_cam.start()) return 80;
+        transport->push(make_aisheng_frame(/*servo=*/1, /*mode=*/0, /*tracking=*/false));
+        if (!wait_for([&] { return d75_cam.pod_state()->connected; })) return 81;
+
+        d75_cam.set_task_auto_lock_enabled(true);
+        if (!wait_for([&] {
+                const auto cmds = transport->sent_commands_snapshot();
+                return !cmds.empty() && cmds.front() == 0x3F;
+            })) {
+            return 82;
+        }
+        // 在 0x5F 仍在电锁队列中尚未发出时立即退出自动锁定
+        d75_cam.set_task_auto_lock_enabled(false);
+        // 推送就绪态遥测确认 0x5F 已被取消，最终仅发出 0xF5 和 0x8E
+        std::this_thread::sleep_for(60ms);
+        transport->push(make_aisheng_frame(/*servo=*/4, /*mode=*/0, /*tracking=*/false));
+        if (!wait_for([&] {
+                const auto cmds = transport->sent_commands_snapshot();
+                return std::find(cmds.begin(), cmds.end(), 0xF5) != cmds.end() &&
+                       std::find(cmds.begin(), cmds.end(), 0x8E) != cmds.end();
+            })) {
+            return 83;
+        }
+        const auto cmds = transport->sent_commands_snapshot();
+        if (std::find(cmds.begin(), cmds.end(), 0x5F) != cmds.end()) {
+            return 84;
+        }
+        d75_cam.stop();
+    }
+
+    // D75 回归 2：电锁态残留普通人工 SetAngles（无 task_auto_lock）时 stop() 不应等待 600 ms 或继续发 0x9E。
+    {
+        auto transport_owned = std::make_unique<RawFrameTransport>();
+        auto* transport = transport_owned.get();
+        auto driver = plane::camera::make_pod_driver("aisheng-d75", std::move(transport_owned), real_driver_error);
+        if (!driver) return 85;
+        plane::camera::CameraControlModule d75_cam(lazy_config, std::move(driver));
+        if (!d75_cam.init() || !d75_cam.start()) return 86;
+        transport->push(make_aisheng_frame(/*servo=*/1, /*mode=*/0, /*tracking=*/false));
+        if (!wait_for([&] { return d75_cam.pod_state()->connected; })) return 87;
+
+        plane::common::PodCommand manual_angles;
+        manual_angles.type = plane::common::PodCommandType::SetAngles;
+        manual_angles.yaw_deg = 10.0;
+        manual_angles.pitch_deg = -5.0;
+        d75_cam.submit_command(manual_angles, Clock::now());
+        if (!wait_for([&] {
+                const auto cmds = transport->sent_commands_snapshot();
+                return !cmds.empty() && cmds.front() == 0x9E;
+            })) {
+            return 88;
+        }
+        const auto unlock_before_stop = transport->sent_commands_snapshot().size();
+        const auto stop_begin = Clock::now();
+        d75_cam.stop();
+        const auto stop_elapsed = Clock::now() - stop_begin;
+        if (stop_elapsed >= 300ms || transport->sent_commands_snapshot().size() != unlock_before_stop) {
+            return 89;
+        }
     }
     return 0;
 }

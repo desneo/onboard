@@ -85,6 +85,18 @@ test -x plane && test -f config/plane.ini && test -d lib
 
 每次部署均以本次完整运行包为唯一来源：部署前在包内 `config/plane.ini` 设置非空的包内相对路径 `[deployment].profile`；同步时全量覆盖程序、`lib/`、脚本与 `config/` 并清理包外遗留部署文件，仅保护运行目录下的 `logs/`（保留历史日志与 `logs/core/`），不读取、合并或继承板端旧配置（整目录回退备份独立存放）。交付与同步细则见 [`docs/ARCHITECTURE.md#8-验证与交付`](docs/ARCHITECTURE.md#8-验证与交付)。
 
+- **板卡网卡与真实导引头网段准备（自动部署前必查）**：TCP/UDP 吊舱强制绑定 `pod_local_ip`。使用 `real_test.ini` 连接 `192.168.8.2` 真实导引头时（例如 `uav1` 绑定 `192.168.8.120`、`uav4` 绑定 `192.168.8.123`），必须先确认目标板卡 `eth0` 已持久化配置对应 `192.168.8.x/24` 辅助 IPv4 地址（否则 `TcpPodTransport` 绑定本地地址会失败）；未配置时通过 NetworkManager 持久化添加并激活（以 `uav4` 的 `192.168.8.123/24` 为例，保留既有 `192.168.1.x` 地址）：
+
+```bash
+# 查看当前活动以太网连接名与地址
+nmcli -t -f NAME,DEVICE con show --active
+ip -br addr show dev eth0
+
+# 持久化追加导引头网段辅助 IP（请将连接名替换为实际值）
+sudo nmcli con mod "Wired connection 1" +ipv4.addresses 192.168.8.123/24
+sudo nmcli con up "Wired connection 1"
+```
+
 ### 安装开机自启服务
 
 在 Ubuntu 22.04 板卡的独立运行目录中先停止已有手动进程，再安装 `plane.service`：
@@ -183,10 +195,10 @@ pgrep -a -x plane
 | 随包预置文件 | 地面站 IP | 飞控链路（`uav1`～`uav4`） | 吊舱型号与控制/视频端点 | 原始状态帧转发 |
 | --- | --- | --- | --- | --- |
 | `sitl_aisheng-d75.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 艾晟 D75（`aisheng-d75`，安装直径 `75 mm`），`tcp://...:8001~8004`，RTSP `8554~8557` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
-| `sitl_jielian_a2416a.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 捷联固定光轴（`jielian_a2416a`），`udp://...:8001~8004`，RTSP `8554~8557` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
+| `sitl_jielian_a2416a.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 捷联固定光轴（`jielian_a2416a`），`tcp://...:8001~8004`，RTSP `8554~8557` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
 | `sitl_zhongke_d80.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 中科两轴（`zhongke_d80`），`udp://...:8880~8883`，RTSP `8566~8569` | 开启（`32` 字节帧 → `udp://192.168.1.56:9000~9003`） |
 | `sitl_two_axis.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 通用两轴（`two_axis`），`udp://...:8770~8773`，RTSP `8555` | 关闭（`false`） |
-| `real_test.ini` | `192.168.1.200` | `serial:///dev/ttyS7:115200` | `aisheng-d75`（`uav1` 本地源 `192.168.8.120` → `tcp://192.168.8.2:8001`，RTSP `:554/H264Stream`） | 关闭（`false`） |
+| `real_test.ini` | `192.168.1.200` | `serial:///dev/ttyS7:115200` | `uav1` 艾晟（`aisheng-d75`，`192.168.8.120` → `tcp://192.168.8.2:8001`）；`uav4` 捷联（`jielian_a2416a`，`192.168.8.123` → `tcp://192.168.8.2:8001`），RTSP `:554/H264Stream` | 关闭（`false`） |
 
 ### 两轴导引头静态参数（`config/seekers/<pod_model>.ini`）
 

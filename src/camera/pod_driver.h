@@ -60,8 +60,10 @@ class PodDriver {
         command.pitch_deg = pitch_deg;
         return apply(command, now, error);
     }
-    /// 是否仍有待按节拍发送的离散控制帧（用于正常退出前短暂排空）。
+    /// 是否仍有待按节拍发送的离散控制帧（用于正常退出前短暂排空与防重复重试）。
     virtual bool has_pending_commands() const { return false; }
+    /// 消费“待发离散队列刚通过实际发送完成排空”边沿（超时丢弃、发送失败或清队取消返回 false）。
+    virtual bool consume_pending_tx_completed() { return false; }
     /// 注册收到新遥测数据时的异步唤醒回调（转发至底层传输层）。
     virtual void set_rx_notify(std::function<void()> /*callback*/) {}
     virtual void stop() = 0;

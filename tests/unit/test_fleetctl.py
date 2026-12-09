@@ -115,6 +115,16 @@ class FleetCtlTest(unittest.TestCase):
                     entry = profile[f"uav{index}"]
                     self.assertEqual(entry["pod_status_forward_enabled"], "true")
                     self.assertEqual(entry["pod_status_forward_url"], f"udp://192.168.1.56:{8999 + index}")
+                    if filename == "sitl_jielian_a2416a.ini":
+                        self.assertEqual(entry["pod_model"], "jielian_a2416a")
+                        self.assertEqual(entry["pod_control_url"], f"tcp://192.168.1.56:{8000 + index}")
+
+        real_profile = configparser.ConfigParser(interpolation=None)
+        real_profile.read(ROOT / fleetctl.PROFILE_DIR / "real_test.ini", encoding="utf-8")
+        self.assertEqual(real_profile["uav4"]["pod_model"], "jielian_a2416a")
+        self.assertEqual(real_profile["uav4"]["pod_local_ip"], "192.168.8.123")
+        self.assertEqual(real_profile["uav4"]["pod_control_url"], "tcp://192.168.8.2:8001")
+        self.assertEqual(real_profile["uav4"]["pod_video_url"], "rtsp://192.168.8.2:554/H264Stream")
 
         for filename in ("real_test.ini", "sitl_two_axis.ini"):
             with self.subTest(filename=filename):

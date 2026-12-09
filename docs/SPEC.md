@@ -221,7 +221,7 @@
 
 - **型号能力与断流保护**：艾晟 D75（`aisheng-d75`，TCP 客户端，支持流式切帧与断线重连）与中科 D80（`zhongke_d80`，UDP）支持双轴连续速度（`SetRate`，
   `500` ms 无新输入自动停车）、单轴归零（`ZeroPitch`/`ZeroYaw`，保持另一轴最新实测角）、双轴指定角度（`SetAngles`）及框架电锁开关；捷联 A2416A
-  （`jielian_a2416a`，UDP）为固定光轴，不支持机械转向与电锁（拒绝时通过 `PodState.fields["控制提示"]` 反馈原因）。三款型号均支持左上原点 `[0, 1]`
+  （`jielian_a2416a`，TCP 客户端，支持流式切帧与断线重连）为固定光轴，不支持机械转向与电锁（拒绝时通过 `PodState.fields["控制提示"]` 反馈原因）。三款型号均支持左上原点 `[0, 1]`
   归一化图像坐标点选锁定（`LockClickTarget`）、自动锁定（`AutoLockTarget`，先开启检测再自动锁定）、取消锁定（`UnlockTarget`，退出自动模式并取消锁定）与
   目标检测开关。`PodState.seekerType` 上报公共 `plane::common::SeekerType` 枚举名（`TwoAxisGimbal` / `Strapdown` / `Unknown`），供地面站判断可执行的操作能力。
 - **自动锁定退出规则**：自动锁定模式下，人工点选锁定、人工机械控制（含地面站 `SetAngles`，连续速度控制仅首帧执行一次退出动作）、关闭目标检测和打开电锁
