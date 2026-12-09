@@ -33,6 +33,7 @@ DEFAULT_CONFIG = ROOT / "tests" / "fleet.ini"
 PLANE_CONFIG = "config/plane.ini"
 PROFILE_DIR = "config/profiles"
 SEEKER_DIR = "config/seekers"
+COMMON_SEEKER_SOURCE_DIR = ROOT.parent / "common" / "config" / "seekers"
 DEFAULT_MIDCOURSE_CONFIG = "lib/midcourse_algorithm.ini"
 SITL_REMOTE_PORT_RANGES = ((14580, 14589), (14280, 14289))
 SERIAL_BAUD_RATES = frozenset(
@@ -420,10 +421,14 @@ def bundle_problems(bundle: Path) -> list[str]:
         "config/zenoh.json5", DEFAULT_MIDCOURSE_CONFIG,
     ]
     required_files.extend(f"{PROFILE_DIR}/{path.name}" for path in sorted((ROOT / PROFILE_DIR).glob("*.ini")))
-    required_files.extend(f"{SEEKER_DIR}/{path.name}" for path in sorted((ROOT / SEEKER_DIR).glob("*.ini")))
-    required_dirs = ["lib"]
+    common_seekers = sorted(COMMON_SEEKER_SOURCE_DIR.glob("*.ini"))
+    if common_seekers:
+        required_files.extend(f"{SEEKER_DIR}/{path.name}" for path in common_seekers)
+    required_dirs = ["lib", SEEKER_DIR]
     problems = [name for name in required_files if not (bundle / name).is_file()]
     problems.extend(name + "/" for name in required_dirs if not (bundle / name).is_dir())
+    if not common_seekers:
+        problems.append(f"公共导引头目录缺少 *.ini（{COMMON_SEEKER_SOURCE_DIR}）")
     if (bundle / "lib").is_dir() and not any(path.is_file() for path in (bundle / "lib").rglob("*")):
         problems.append("lib/（为空）")
     return problems

@@ -164,8 +164,8 @@
 
 ### 5.2 导引头与中制导初始化
 
-- **导引头型号与静态参数**：按部署预置 `pod_model` 区分导引头类型——`jielian_a2416a` 为固定光轴捷联导引头，不要求也不读取导引头 INI 文件；
-  `aisheng-d75` 与 `zhongke_d80` 为两轴导引头，启动加载及进入 `"Midcourse"` 首拍（等待 N 帧历史前）读取 `[deployment].seeker_config_dir`
+- **导引头型号与静态参数**：按部署预置 `pod_model` 区分导引头类型（映射定义在 `../common/common_include/device/seeker.h`，参数真源在 `../common/config/seekers/<pod_model>.ini` 并随包分发至 `config/seekers/`）——`jielian_a2416a` 为固定光轴捷联导引头，不要求也不读取导引头 INI 文件；
+  `aisheng-d75` 与 `zhongke_d80` 为两轴导引头，启动加载、吊舱驱动初始化（加载机械角度限位与最大角速度）及进入 `"Midcourse"` 首拍（等待 N 帧历史前）读取 `[deployment].seeker_config_dir`
   （两轴必填非空，代码默认空，随包 `config/seekers`）下 `<pod_model>.ini` 的 `[seeker]` 节，须包含 `mount_yaw_deg`、`mount_pitch_deg`、`az_min_deg`、`az_max_deg`、
   `el_min_deg`、`el_max_deg`、`az_rate_max_deg_s`、`el_rate_max_deg_s`、`state_timeout_s` 共 9 项必填参数。未知、留空或通用 `two_axis` 的 `pod_model` 在进入
   `"Midcourse"` 首拍立即失败（不等收齐 N 帧），上报 `TaskState(currentBehaviorTree = "AntiUav", currentNode = "Midcourse", status = "Failed")`。

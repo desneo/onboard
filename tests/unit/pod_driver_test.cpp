@@ -15,6 +15,8 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -28,15 +30,27 @@
 namespace {
 
 using namespace std::chrono_literals;
+using plane::camera::load_pod_motion_limits_from_ini;
 using plane::camera::make_pod_driver;
 using plane::camera::make_pod_transport;
 using plane::camera::PodDriver;
 using plane::camera::PodFrame;
 using plane::camera::PodFrameForwarder;
+using plane::camera::PodMotionLimits;
 using plane::camera::PodTransport;
 using plane::common::PodCommand;
 using plane::common::PodCommandType;
 using Clock = std::chrono::steady_clock;
+
+std::optional<PodMotionLimits> default_test_limits(std::string_view model) {
+    if (model == "aisheng-d75") {
+        return PodMotionLimits{-60.0, 60.0, -80.0, 30.0, 60.0, 60.0};
+    }
+    if (model == "zhongke_d80") {
+        return PodMotionLimits{-90.0, 90.0, -90.0, 30.0, 20.0, 20.0};
+    }
+    return std::nullopt;
+}
 
 void require(bool condition, const char* detail) {
     if (!condition) {
@@ -100,7 +114,8 @@ class MemoryForwarder final : public PodFrameForwarder {
 };
 
 struct DriverFixture {
-    explicit DriverFixture(const char* model, bool enable_forwarding = false) {
+    explicit DriverFixture(const char* model, bool enable_forwarding = false,
+                           std::optional<PodMotionLimits> custom_limits = std::nullopt) {
         auto memory = std::make_unique<MemoryTransport>();
         transport = memory.get();
         std::unique_ptr<MemoryForwarder> forwarding;
@@ -108,7 +123,8 @@ struct DriverFixture {
             forwarding = std::make_unique<MemoryForwarder>();
             forwarder = forwarding.get();
         }
-        driver = make_pod_driver(model, std::move(memory), error, std::move(forwarding));
+        driver = make_pod_driver(model, std::move(memory), error, std::move(forwarding),
+                                 custom_limits ? custom_limits : default_test_limits(model));
         require(driver && driver->start(error), "启动内存吊舱驱动失败");
     }
 
@@ -1258,7 +1274,8 @@ void test_tcp() {
 
     auto forwarder_owned = std::make_unique<MemoryForwarder>();
     auto* forwarder = forwarder_owned.get();
-    auto driver = make_pod_driver("aisheng-d75", std::move(transport), error, std::move(forwarder_owned));
+    auto driver = make_pod_driver("aisheng-d75", std::move(transport), error, std::move(forwarder_owned),
+                                  default_test_limits("aisheng-d75"));
     require(driver && driver->start(error), "启动艾晟 TCP 驱动失败");
 
     sockaddr_in peer{};
@@ -1435,7 +1452,8 @@ void test_serial() {
         require(transport && transport->is_stream(), "串口传输未支持空 pod_local_ip 或未声明流式模式");
         auto forwarder_owned = std::make_unique<MemoryForwarder>();
         auto* forwarder = forwarder_owned.get();
-        auto driver = make_pod_driver("aisheng-d75", std::move(transport), error, std::move(forwarder_owned));
+        auto driver = make_pod_driver("aisheng-d75", std::move(transport), error, std::move(forwarder_owned),
+                                  default_test_limits("aisheng-d75"));
         require(driver && driver->start(error), "启动艾晟串口驱动失败");
 
         const int slave = ::open(device, O_RDWR | O_NOCTTY | O_CLOEXEC);
@@ -1498,7 +1516,8 @@ void test_serial() {
         require(transport && transport->is_stream(), "创建中科串口传输失败");
         auto forwarder_owned = std::make_unique<MemoryForwarder>();
         auto* forwarder = forwarder_owned.get();
-        auto driver = make_pod_driver("zhongke_d80", std::move(transport), error, std::move(forwarder_owned));
+        auto driver = make_pod_driver("zhongke_d80", std::move(transport), error, std::move(forwarder_owned),
+                                      default_test_limits("zhongke_d80"));
         require(driver && driver->start(error), "启动中科串口驱动失败");
 
         auto zk1 = zhongke_telemetry();
@@ -1551,7 +1570,8 @@ void test_rx_notify_immediate_wakeup() {
     std::string error;
     auto transport = make_pod_transport("serial://" + std::string(device) + ":230400", "", error);
     require(transport != nullptr, "创建异步通知测试串口传输失败");
-    auto driver = make_pod_driver("aisheng-d75", std::move(transport), error);
+    auto driver =
+        make_pod_driver("aisheng-d75", std::move(transport), error, nullptr, default_test_limits("aisheng-d75"));
     require(driver != nullptr, "创建异步通知测试驱动失败");
 
     std::mutex notify_mutex;
@@ -1600,12 +1620,14 @@ void test_lazy_fields_decoding() {
         std::string error;
         auto fast_transport_owned = std::make_unique<MemoryTransport>();
         auto* fast_transport = fast_transport_owned.get();
-        auto fast_driver = make_pod_driver(model, std::move(fast_transport_owned), error);
+        auto fast_driver =
+            make_pod_driver(model, std::move(fast_transport_owned), error, nullptr, default_test_limits(model));
         require(fast_driver && fast_driver->start(error), "启动快速解码测试驱动失败");
 
         auto full_transport_owned = std::make_unique<MemoryTransport>();
         auto* full_transport = full_transport_owned.get();
-        auto full_driver = make_pod_driver(model, std::move(full_transport_owned), error);
+        auto full_driver =
+            make_pod_driver(model, std::move(full_transport_owned), error, nullptr, default_test_limits(model));
         require(full_driver && full_driver->start(error), "启动完整解码测试驱动失败");
 
         const auto now = Clock::now();
@@ -1634,9 +1656,127 @@ void test_lazy_fields_decoding() {
     verify_model("zhongke_d80", zhongke_telemetry());
 }
 
+void test_motion_limits_from_ini() {
+    std::string error;
+    // 两轴型号缺失或非法机械限位时必须拒绝构造，捷联型号允许空限位。
+    for (const char* model : {"aisheng-d75", "zhongke_d80"}) {
+        require(!make_pod_driver(model, std::make_unique<MemoryTransport>(), error),
+                "两轴吊舱驱动接受了缺失的机械限位配置");
+        require(!error.empty(), "两轴吊舱缺少限位失败时未返回错误信息");
+        const PodMotionLimits invalid_limits{10.0, 10.0, -50.0, 20.0, 30.0, 30.0};
+        require(!make_pod_driver(model, std::make_unique<MemoryTransport>(), error, nullptr, invalid_limits),
+                "两轴吊舱驱动接受了非法的机械限位配置");
+    }
+    require(make_pod_driver("jielian_a2416a", std::make_unique<MemoryTransport>(), error) != nullptr,
+            "捷联驱动不应要求机械限位配置");
+
+    char tmpl[] = "/tmp/plane-pod-limits-XXXXXX";
+    const int fd = mkstemp(tmpl);
+    require(fd >= 0, "创建导引头限位测试临时文件失败");
+    ::close(fd);
+    struct TempFileGuard {
+        std::string path;
+        ~TempFileGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } guard{tmpl};
+
+    const auto write_ini = [&](const std::string& content) {
+        std::ofstream out(guard.path, std::ios::binary | std::ios::trunc);
+        out << content;
+        require(static_cast<bool>(out), "写入导引头限位测试 INI 失败");
+    };
+
+    // 支持 UTF-8 BOM、行内注释与非 [seeker] 节忽略，并解析不对称方位角与分轴角速度上限。
+    write_ini("\xEF\xBB\xBF[optics]\nhfov_deg = 37.0\n\n[seeker]\n"
+              "mount_yaw_deg = 0.0\nmount_pitch_deg = 90.0\n"
+              "az_min_deg = -45.0 # 方位下限\naz_max_deg = 70.0\n"
+              "el_min_deg = -50.0\nel_max_deg = 25.0\n"
+              "az_rate_max_deg_s = 30.0 ; 方位最大角速度\nel_rate_max_deg_s = 15.0\n"
+              "state_timeout_s = 0.1\n");
+    PodMotionLimits loaded;
+    require(load_pod_motion_limits_from_ini(guard.path, loaded, error) && error.empty(),
+            "解析合法导引头 INI 机械限位失败");
+    require(loaded.min_yaw_deg == -45.0 && loaded.max_yaw_deg == 70.0 && loaded.min_pitch_deg == -50.0 &&
+                loaded.max_pitch_deg == 25.0 && loaded.max_yaw_rate_deg_s == 30.0 &&
+                loaded.max_pitch_rate_deg_s == 15.0,
+            "解析出的导引头机械限位数值与 INI 不符");
+
+    const auto decode_i16 = [](const PodFrame& frame, std::size_t offset) {
+        const int value = static_cast<int>(frame[offset] | (frame[offset + 1] << 8));
+        return value >= 0x8000 ? value - 0x10000 : value;
+    };
+
+    // 验证不对称角度限位与分轴角速度限幅在驱动中实际生效（艾晟与中科）。
+    {
+        DriverFixture fixture("aisheng-d75", false, loaded);
+        fixture.transport->incoming.push_back(aisheng_telemetry(false));
+        require(fixture.driver->tick(fixture.now).has_value(), "艾晟自定义限位测试未收到初始遥测");
+        require(!fixture.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 0, -46.0}, fixture.now + 60ms,
+                                       fixture.error) &&
+                    fixture.error == "指定吊舱角度超出机械限位",
+                "艾晟未拦截低于自定义 az_min_deg 的方位角");
+        require(fixture.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 25.0, 70.0}, fixture.now + 120ms,
+                                      fixture.error),
+                "艾晟拒绝了自定义限位边界内的合法角度");
+        require(!fixture.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 26.0, 0.0}, fixture.now + 180ms,
+                                       fixture.error),
+                "艾晟未拦截超出自定义 el_max_deg 的俯仰角");
+        fixture.transport->outgoing.clear();
+        require(fixture.driver->apply(PodCommand{PodCommandType::SetRate, 40.0, -50.0}, fixture.now + 240ms,
+                                      fixture.error) &&
+                    fixture.transport->outgoing.size() == 1,
+                "艾晟自定义角速度限幅下发失败");
+        const auto& frame = fixture.transport->outgoing.back();
+        const int raw_yaw = decode_i16(frame, 4);
+        const int raw_pitch = decode_i16(frame, 6);
+        require(raw_yaw == -50 && raw_pitch == 25, "艾晟未按自定义 az_rate_max_deg_s / el_rate_max_deg_s 分轴限幅");
+    }
+    {
+        DriverFixture fixture("zhongke_d80", false, loaded);
+        fixture.transport->incoming.push_back(zhongke_telemetry());
+        require(fixture.driver->tick(fixture.now).has_value(), "中科自定义限位测试未收到初始遥测");
+        require(!fixture.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 0, -46.0}, fixture.now + 10ms,
+                                       fixture.error),
+                "中科未拦截低于自定义 az_min_deg 的方位角");
+        require(fixture.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 25.0, 70.0}, fixture.now + 20ms,
+                                      fixture.error),
+                "中科拒绝了自定义限位边界内的合法角度");
+        fixture.transport->outgoing.clear();
+        require(fixture.driver->apply(PodCommand{PodCommandType::SetRate, -30.0, 50.0}, fixture.now + 30ms,
+                                      fixture.error) &&
+                    fixture.transport->outgoing.size() == 1,
+                "中科自定义角速度限幅下发失败");
+        const auto& frame = fixture.transport->outgoing.back();
+        const int raw_yaw = decode_i16(frame, 3);
+        const int raw_pitch = decode_i16(frame, 5);
+        require(raw_yaw == 300 && raw_pitch == -150,
+                "中科未按自定义 az_rate_max_deg_s / el_rate_max_deg_s 分轴限幅");
+    }
+
+    // 校验缺失文件、缺节、缺键、重复键与非法值失败且不破坏已有输出。
+    const PodMotionLimits saved = loaded;
+    require(!load_pod_motion_limits_from_ini(guard.path + ".missing", loaded, error) &&
+                loaded.min_yaw_deg == saved.min_yaw_deg,
+            "缺失文件时 load_pod_motion_limits_from_ini 应失败");
+    write_ini("[optics]\nhfov_deg = 37.0\n");
+    require(!load_pod_motion_limits_from_ini(guard.path, loaded, error), "缺少 [seeker] 节时应失败");
+    write_ini("[seeker]\naz_min_deg = -60\naz_max_deg = 60\nel_min_deg = -80\nel_max_deg = 30\naz_rate_max_deg_s = 60\n");
+    require(!load_pod_motion_limits_from_ini(guard.path, loaded, error), "缺少 el_rate_max_deg_s 时应失败");
+    write_ini("[seeker]\naz_min_deg = -60\naz_min_deg = -50\naz_max_deg = 60\n"
+              "el_min_deg = -80\nel_max_deg = 30\naz_rate_max_deg_s = 60\nel_rate_max_deg_s = 60\n");
+    require(!load_pod_motion_limits_from_ini(guard.path, loaded, error), "重复键时应失败");
+    write_ini("[seeker]\naz_min_deg = -60\naz_max_deg = 60\n"
+              "el_min_deg = -80\nel_max_deg = 100\naz_rate_max_deg_s = 60\nel_rate_max_deg_s = 60\n");
+    require(!load_pod_motion_limits_from_ini(guard.path, loaded, error) && loaded.max_pitch_deg == saved.max_pitch_deg,
+            "俯仰越界时应失败且保留原值");
+}
+
 }  // namespace
 
 int main() {
+    test_motion_limits_from_ini();
     test_aisheng();
     test_aisheng_discrete_commands();
     test_aisheng_auto_lock();

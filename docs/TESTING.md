@@ -435,7 +435,7 @@ LD_LIBRARY_PATH=/home/firefly/plane/lib ./midcourse_controller_log_test
 
 自动化与板端联调必须逐项通过以下量化核对清单：
 
-- [ ] **运行包与配置就位**：`ldd build/plane/plane` 包含 `libmidcourse_alg.so` 且可由 `$ORIGIN/lib` 解析，不包含 `Pluma`；`build/plane/lib/midcourse_algorithm.ini`（其中 `enable_internal_terminal_confirmation = false`）与 `build/plane/config/seekers/{aisheng-d75,zhongke_d80}.ini` 随包就位；主配置 `config/plane.ini` 不含 `[midcourse_algorithm]` 节，未知 `pod_model` 拒绝启动中制导；飞控参数缓存未就绪不阻塞中制导初始化。
+- [ ] **运行包与配置就位**：`ldd build/plane/plane` 包含 `libmidcourse_alg.so` 且可由 `$ORIGIN/lib` 解析，不包含 `Pluma`；`build/plane/lib/midcourse_algorithm.ini`（其中 `enable_internal_terminal_confirmation = false`）与从 `../common/config/seekers/` 收集的 `build/plane/config/seekers/{aisheng-d75,zhongke_d80,jielian_a2416a}.ini` 随包就位；主配置 `config/plane.ini` 不含 `[midcourse_algorithm]` 节，未知 `pod_model` 拒绝启动中制导；飞控参数缓存未就绪不阻塞中制导初始化。
 - [ ] **前置等待与目标锁定**：`AntiUav` 按飞行状态展开前置节点；指定 `trackId` 锁定该目标，未指定时只允许唯一候选且不得跨目标自动跳换。任务启动后零帧或只有已超时帧时停留在 `WaitTarget`（要求本次任务首帧在 `5 秒`内到达且最新接收时间未超时），超时失败且日志中不得出现 `"中制导会话启动"`、算法调用或 Offboard 设定值。
 - [ ] **历史累计与超时边界**：任务前缓存及重复、乱序、其他航迹数据不计入本次 `N` 帧（`[midcourse].target_history_size`，范围 `5～30`）且不刷新计时；从任务启动起（含 `Arm`/`Takeoff` 期间数据，该阶段不受目标更新超时限制）累计 `N` 帧时间戳严格递增数据后，以 `update_dt_s = 1.0 / tree_update_rate_hz` 调用 `initFromIni`（收齐前禁调 `initFromIni` 或启动 Offboard，进入 `Midcourse` 时已收齐且未超时则立即初始化），第 `N+1` 帧产生首次增量 `updateTarget`，每个 `50 ms` tick 先调用 `update` 再调用 `updateTarget`。
   持续有数据但满 `30 秒`仍不足 `N` 帧时初始化超时失败；`3 秒`预测宽限期结束后至 `target_timeout_ms` 前保持算法控制，未更新时长恰好等于 `target_timeout_ms` 时继续，严格超过 `target_timeout_ms` 后下一次 `50 ms` tick 失败且失败拍不再调用算法或下发控制；慢 `initFromIni` 或慢 `update` 耗时跨过 `target_timeout_ms` 时当拍拦截后续算法调用与控制下发。

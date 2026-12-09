@@ -4,11 +4,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
+#include <fstream>
 #include <spdlog/spdlog.h>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -446,17 +451,44 @@ class FramePodDriver : public PodDriver {
     std::vector<PodFrame> rx_frames_;
 };
 
-struct MotionLimits {
-    double max_yaw_deg;
-    double min_pitch_deg;
-    double max_pitch_deg;
-    double max_rate_deg_s;
-};
+std::string trim_ini(const std::string& text) {
+    const auto begin = text.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos) {
+        return {};
+    }
+    const auto end = text.find_last_not_of(" \t\r\n");
+    return text.substr(begin, end - begin + 1);
+}
+
+std::string strip_ini_comment(const std::string& text) {
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        if ((text[index] == '#' || text[index] == ';') &&
+            (index == 0 || std::isspace(static_cast<unsigned char>(text[index - 1])))) {
+            return text.substr(0, index);
+        }
+    }
+    return text;
+}
+
+bool parse_ini_double(const std::string& text, double& out) {
+    if (text.empty()) {
+        return false;
+    }
+    errno = 0;
+    const char* begin = text.c_str();
+    char* end = nullptr;
+    const double parsed = std::strtod(begin, &end);
+    if (end == begin || *end != '\0' || errno == ERANGE || !std::isfinite(parsed)) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
 
 class MovingPodDriver : public FramePodDriver {
    public:
     MovingPodDriver(std::unique_ptr<PodTransport> transport, std::optional<SessionKeepalive> keepalive,
-                    MotionLimits limits, std::unique_ptr<PodFrameForwarder> forwarder)
+                    PodMotionLimits limits, std::unique_ptr<PodFrameForwarder> forwarder)
         : FramePodDriver(std::move(transport), std::move(keepalive), std::move(forwarder)), limits_(limits) {}
 
     plane::common::SeekerType seeker_type() const override {
@@ -476,9 +508,10 @@ class MovingPodDriver : public FramePodDriver {
                 error = "吊舱遥测未就绪";
                 return false;
             }
-            const double limit = limits_.max_rate_deg_s;
-            return set_rate(std::clamp(command.yawRate_deg_s, -limit, limit),
-                            std::clamp(command.pitchRate_deg_s, -limit, limit), now, error);
+            return set_rate(
+                std::clamp(command.yawRate_deg_s, -limits_.max_yaw_rate_deg_s, limits_.max_yaw_rate_deg_s),
+                std::clamp(command.pitchRate_deg_s, -limits_.max_pitch_rate_deg_s, limits_.max_pitch_rate_deg_s), now,
+                error);
         }
 
         if (!fresh(now)) {
@@ -524,7 +557,7 @@ class MovingPodDriver : public FramePodDriver {
             error = "吊舱遥测未就绪";
             return false;
         }
-        if (!std::isfinite(yaw) || !std::isfinite(pitch) || std::abs(yaw) > limits_.max_yaw_deg ||
+        if (!std::isfinite(yaw) || !std::isfinite(pitch) || yaw < limits_.min_yaw_deg || yaw > limits_.max_yaw_deg ||
             pitch < limits_.min_pitch_deg || pitch > limits_.max_pitch_deg) {
             error = "指定吊舱角度超出机械限位";
             return false;
@@ -536,7 +569,7 @@ class MovingPodDriver : public FramePodDriver {
     virtual bool set_angles(double yaw, double pitch, Clock::time_point now, std::string& error,
                             bool exit_auto_lock_if_active) = 0;
 
-    MotionLimits limits_;
+    PodMotionLimits limits_;
     double measured_yaw_ = 0.0;
     double measured_pitch_ = 0.0;
 };
@@ -544,9 +577,8 @@ class MovingPodDriver : public FramePodDriver {
 class AishengD75Driver final : public MovingPodDriver {
    public:
     AishengD75Driver(std::unique_ptr<PodTransport> transport, std::optional<SessionKeepalive> keepalive,
-                      std::unique_ptr<PodFrameForwarder> forwarder)
-        : MovingPodDriver(std::move(transport), std::move(keepalive), {60.0, -80.0, 30.0, 60.0},
-                          std::move(forwarder)) {}
+                      PodMotionLimits limits, std::unique_ptr<PodFrameForwarder> forwarder)
+        : MovingPodDriver(std::move(transport), std::move(keepalive), limits, std::move(forwarder)) {}
 
     bool has_pending_commands() const override { return !tx_queue_.empty(); }
 
@@ -1045,9 +1077,8 @@ class JielianA2416aDriver final : public FramePodDriver {
 class ZhongkeD80Driver final : public MovingPodDriver {
    public:
     ZhongkeD80Driver(std::unique_ptr<PodTransport> transport, std::optional<SessionKeepalive> keepalive,
-                     std::unique_ptr<PodFrameForwarder> forwarder)
-        : MovingPodDriver(std::move(transport), std::move(keepalive), {90.0, -90.0, 30.0, 20.0},
-                          std::move(forwarder)) {}
+                     PodMotionLimits limits, std::unique_ptr<PodFrameForwarder> forwarder)
+        : MovingPodDriver(std::move(transport), std::move(keepalive), limits, std::move(forwarder)) {}
 
    private:
     void extract_frames(PodFrame& chunk, std::vector<PodFrame>& out) override {
@@ -1176,22 +1207,168 @@ class ZhongkeD80Driver final : public MovingPodDriver {
 
 }  // namespace
 
+bool validate_pod_motion_limits(const PodMotionLimits& limits, std::string& error) {
+    if (!std::isfinite(limits.min_yaw_deg) || !std::isfinite(limits.max_yaw_deg) ||
+        limits.max_yaw_deg <= limits.min_yaw_deg) {
+        error = "云台方位角限位非法，须满足 az_min_deg < az_max_deg";
+        return false;
+    }
+    if (limits.min_yaw_deg < -180.0 || limits.max_yaw_deg > 180.0) {
+        error = "云台方位角限位须在 [-180, 180] 度内";
+        return false;
+    }
+    if (!std::isfinite(limits.min_pitch_deg) || !std::isfinite(limits.max_pitch_deg) ||
+        limits.max_pitch_deg <= limits.min_pitch_deg) {
+        error = "云台俯仰角限位非法，须满足 el_min_deg < el_max_deg";
+        return false;
+    }
+    if (limits.min_pitch_deg < -90.0 || limits.max_pitch_deg > 90.0) {
+        error = "云台俯仰角限位须在 [-90, 90] 度内";
+        return false;
+    }
+    if (!std::isfinite(limits.max_yaw_rate_deg_s) || limits.max_yaw_rate_deg_s <= 0.0 ||
+        !std::isfinite(limits.max_pitch_rate_deg_s) || limits.max_pitch_rate_deg_s <= 0.0) {
+        error = "云台最大角速度必须为有限正数";
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+bool load_pod_motion_limits_from_ini(const std::string& ini_path, PodMotionLimits& out, std::string& error) {
+    error.clear();
+    std::ifstream file(ini_path);
+    if (!file.is_open()) {
+        error = "无法打开导引头参数文件: " + ini_path;
+        return false;
+    }
+
+    bool found_section = false;
+    bool in_section = false;
+    std::unordered_set<std::string> seen;
+    PodMotionLimits parsed;
+    std::string line;
+    int line_number = 0;
+
+    const auto fail = [&](int current_line, const std::string& message) {
+        error = ini_path + ":" + std::to_string(current_line) + ": " + message;
+        return false;
+    };
+
+    while (std::getline(file, line)) {
+        ++line_number;
+        if (line_number == 1 && line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.erase(0, 3);
+        }
+        line = trim_ini(line);
+        if (line.empty() || line.front() == '#' || line.front() == ';') {
+            continue;
+        }
+        if (line.front() == '[') {
+            const auto close = line.find(']');
+            if (close == std::string::npos) {
+                return fail(line_number, "配置节缺少 ']'");
+            }
+            const std::string trailing = trim_ini(line.substr(close + 1));
+            if (!trailing.empty() && trailing.front() != '#' && trailing.front() != ';') {
+                return fail(line_number, "配置节格式无效");
+            }
+            const std::string section = trim_ini(line.substr(1, close - 1));
+            in_section = (section == "seeker");
+            found_section = found_section || in_section;
+            continue;
+        }
+        if (!in_section) {
+            continue;
+        }
+        const auto separator = line.find('=');
+        if (separator == std::string::npos) {
+            return fail(line_number, "缺少 '='");
+        }
+        const std::string key = trim_ini(line.substr(0, separator));
+        const std::string value = trim_ini(strip_ini_comment(line.substr(separator + 1)));
+        if (key.empty()) {
+            return fail(line_number, "配置键为空");
+        }
+        if (value.empty()) {
+            return fail(line_number, "配置键 '" + key + "' 的值为空");
+        }
+        if (!seen.insert(key).second) {
+            return fail(line_number, "重复配置键 '" + key + "'");
+        }
+        double number = 0.0;
+        if (key == "az_min_deg") {
+            if (!parse_ini_double(value, number)) return fail(line_number, "az_min_deg 不是有效数字");
+            parsed.min_yaw_deg = number;
+        } else if (key == "az_max_deg") {
+            if (!parse_ini_double(value, number)) return fail(line_number, "az_max_deg 不是有效数字");
+            parsed.max_yaw_deg = number;
+        } else if (key == "el_min_deg") {
+            if (!parse_ini_double(value, number)) return fail(line_number, "el_min_deg 不是有效数字");
+            parsed.min_pitch_deg = number;
+        } else if (key == "el_max_deg") {
+            if (!parse_ini_double(value, number)) return fail(line_number, "el_max_deg 不是有效数字");
+            parsed.max_pitch_deg = number;
+        } else if (key == "az_rate_max_deg_s") {
+            if (!parse_ini_double(value, number)) return fail(line_number, "az_rate_max_deg_s 不是有效数字");
+            parsed.max_yaw_rate_deg_s = number;
+        } else if (key == "el_rate_max_deg_s") {
+            if (!parse_ini_double(value, number)) return fail(line_number, "el_rate_max_deg_s 不是有效数字");
+            parsed.max_pitch_rate_deg_s = number;
+        }
+    }
+    if (file.bad()) {
+        error = "读取导引头参数文件失败: " + ini_path;
+        return false;
+    }
+    if (!found_section) {
+        error = ini_path + ": 缺少 [seeker] 章节";
+        return false;
+    }
+    static constexpr std::array<const char*, 6> kRequiredKeys{
+        "az_min_deg", "az_max_deg", "el_min_deg", "el_max_deg", "az_rate_max_deg_s", "el_rate_max_deg_s",
+    };
+    for (const char* required : kRequiredKeys) {
+        if (seen.count(required) == 0) {
+            error = ini_path + ": 缺少导引头配置项 '" + std::string(required) + "'";
+            return false;
+        }
+    }
+    std::string validation_error;
+    if (!validate_pod_motion_limits(parsed, validation_error)) {
+        error = ini_path + ": " + validation_error;
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
 std::unique_ptr<PodDriver> make_pod_driver(std::string_view model, std::unique_ptr<PodTransport> transport,
-                                          std::string& error, std::unique_ptr<PodFrameForwarder> forwarder) {
+                                          std::string& error, std::unique_ptr<PodFrameForwarder> forwarder,
+                                          std::optional<PodMotionLimits> motion_limits) {
     if (!transport) {
         error = "吊舱驱动缺少有效传输";
         return nullptr;
     }
-    if (model == "aisheng-d75") {
-        return std::make_unique<AishengD75Driver>(std::move(transport), std::nullopt, std::move(forwarder));
-    }
-    if (model == "jielian_a2416a") {
-        return std::make_unique<JielianA2416aDriver>(std::move(transport), std::nullopt, std::move(forwarder));
-    }
-    if (model == "zhongke_d80") {
+    if (model == plane::common::kSeekerModelAishengD75 || model == plane::common::kSeekerModelZhongkeD80) {
+        if (!motion_limits) {
+            error = "两轴吊舱驱动缺少导引头机械限位配置";
+            return nullptr;
+        }
+        if (!validate_pod_motion_limits(*motion_limits, error)) {
+            return nullptr;
+        }
+        if (model == plane::common::kSeekerModelAishengD75) {
+            return std::make_unique<AishengD75Driver>(std::move(transport), std::nullopt, *motion_limits,
+                                                      std::move(forwarder));
+        }
         return std::make_unique<ZhongkeD80Driver>(std::move(transport),
-                                                 SessionKeepalive{zhongke_frame::encode(0), 200ms},
+                                                 SessionKeepalive{zhongke_frame::encode(0), 200ms}, *motion_limits,
                                                  std::move(forwarder));
+    }
+    if (model == plane::common::kSeekerModelJielianA2416a) {
+        return std::make_unique<JielianA2416aDriver>(std::move(transport), std::nullopt, std::move(forwarder));
     }
     error = "未接入的 pod_model：" + std::string(model);
     return nullptr;

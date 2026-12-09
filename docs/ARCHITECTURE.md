@@ -54,7 +54,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 
 ## 3. 模块边界
 
-- `Camera Control` 管理吊舱生命周期与指令调度，按 `pod_model` 选择 `PodDriver` 封装型号协议，由 `PodTransport` 负责帧收发、`PodFrameForwarder` 将已校验的原始状态帧异步输出到 UDP 或串口；控制业务规则见 [`SPEC.md#61-相机与吊舱控制`](SPEC.md#61-相机与吊舱控制)，型号协议见 [`POD_PROTOCOLS.md#3-型号映射`](POD_PROTOCOLS.md#3-型号映射)。
+- `Camera Control` 管理吊舱生命周期与指令调度，按 `pod_model` 选择 `PodDriver` 封装型号协议（两轴型号启动时从 `config/seekers/<pod_model>.ini` 的 `[seeker]` 节读取机械角度与角速度限位），由 `PodTransport` 负责帧收发、`PodFrameForwarder` 将已校验的原始状态帧异步输出到 UDP 或串口；控制业务规则见 [`SPEC.md#61-相机与吊舱控制`](SPEC.md#61-相机与吊舱控制)，型号协议见 [`POD_PROTOCOLS.md#3-型号映射`](POD_PROTOCOLS.md#3-型号映射)。
 - `Midcourse Controller` 通过 `../common/common_include` 唯一公共接口直接链接 `libmidcourse_alg.so`；`AntiUav` 行为树编排 `Arm`／`Takeoff`／`WaitTarget`／`Midcourse`／`TerminalGuidance`，不实现飞控内部末制导算法；任务状态机见 [`SPEC.md#5-反无人机任务`](SPEC.md#5-反无人机任务)。
 - `Plugin Management` 保留在 `src/plugin` 作为通用扩展入口，当前为空实现，仅接入模块生命周期。
 - `tools/gcs_sim` 是适配 `7790` 雷达 UDP 与 Zenoh 的独立可执行程序，与主程序复用 `plane_protocol` 静态库的报文编解码、查询及 Zenoh 传输，并直接使用 `common_include/model/message.h` 定义的 `plane::common::GcsTarget`；雷达过滤与转发规则见 [`SPEC.md#7-通信`](SPEC.md#7-通信)。
@@ -156,7 +156,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 | `src/target` | 地面站／雷达目标存储与接收监测 |
 | `src/camera` | 吊舱控制、型号驱动、`plane::asio` 传输与原始帧转发器 |
 | `src/geo` | GeographicLib 地理计算封装 |
-| `config` | 默认运行配置（`plane.ini`、`zenoh.json5`）、两轴导引头参数（`seekers/*.ini`）与机群预置（`profiles/*.ini`） |
+| `config` | 默认运行配置（`plane.ini`、`zenoh.json5`）与机群预置（`profiles/*.ini`） |
 | `tests/fleet.ini` | `fleetctl.py` 的测试环境与仿真主机清单 |
 | `tests/unit` | 模块、协议、配置及部署工具单元测试 |
 | `tests/harness` | 测试与仿真公共辅助脚本 |
@@ -170,7 +170,8 @@ Radar UDP :7790 ── gcs_sim ──┘
 
 | 路径 | 职责 |
 | --- | --- |
-| `../common/common_include` | 跨工程公共报文、地理类型与算法 C++ 接口 |
+| `../common/common_include` | 跨工程公共报文、地理类型、导引头类型映射与算法 C++ 接口 |
+| `../common/config/seekers` | 跨工程导引头静态硬件参数真源（随包打包至 `config/seekers/*.ini`） |
 | `../../../3rdparty/common` | 本地预编译第三方库根目录 |
 | `../algorithm/midcourse_alg/build/libmidcourse_alg.so` | 中制导 AArch64 预编译动态库 |
 | `../algorithm/midcourse_alg/config/midcourse_algorithm.ini` | 随包打包至 `lib/midcourse_algorithm.ini` 的中制导共享配置 |

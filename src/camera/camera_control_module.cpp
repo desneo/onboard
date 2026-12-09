@@ -8,6 +8,7 @@
 
 #include "camera/pod_driver.h"
 #include "camera/pod_frame_forwarder.h"
+#include "core/log_value.h"
 #include "core/time_utils.h"
 
 namespace plane::camera {
@@ -64,18 +65,19 @@ struct AutoLockFeedback {
 
 bool task_auto_lock_confirmed(const std::string& pod_model, bool desired, const AutoLockFeedback& feedback) {
     if (desired) {
-        if (pod_model == "aisheng-d75") {
+        if (pod_model == common::kSeekerModelAishengD75) {
             return feedback.enabled.value_or(false);
         }
-        if (pod_model == "jielian_a2416a" || pod_model == "zhongke_d80") {
+        if (pod_model == common::kSeekerModelJielianA2416a || pod_model == common::kSeekerModelZhongkeD80) {
             return feedback.tracking;
         }
         return false;
     }
-    if (pod_model == "aisheng-d75") {
+    if (pod_model == common::kSeekerModelAishengD75) {
         return feedback.enabled.has_value() && !*feedback.enabled;
     }
-    return (pod_model == "jielian_a2416a" || pod_model == "zhongke_d80") && !feedback.tracking;
+    return (pod_model == common::kSeekerModelJielianA2416a || pod_model == common::kSeekerModelZhongkeD80) &&
+           !feedback.tracking;
 }
 
 void log_discrete_command(const std::string& pod_model, const common::PodCommand& command) {
@@ -134,9 +136,38 @@ bool CameraControlModule::init() {
                             forward_error.empty() ? std::string("初始化失败") : forward_error);
             }
         }
-        auto transport = make_pod_transport(config_.pod_control_url, config_.pod_local_ip, error);
-        if (transport) {
-            driver_ = make_pod_driver(config_.pod_model, std::move(transport), error, std::move(forwarder));
+        std::optional<PodMotionLimits> motion_limits;
+        bool limits_ready = true;
+        if (plane::core::seeker_type_for_pod_model(config_.pod_model) == common::SeekerType::TwoAxisGimbal) {
+            if (config_.seeker_config_file.empty()) {
+                error = "缺少两轴导引头参数文件路径";
+                limits_ready = false;
+            } else {
+                PodMotionLimits parsed_limits;
+                if (!load_pod_motion_limits_from_ini(config_.seeker_config_file, parsed_limits, error)) {
+                    limits_ready = false;
+                } else {
+                    motion_limits = parsed_limits;
+                    SPDLOG_INFO(
+                        "吊舱驱动已加载导引头机械限位: pod_model={} seeker_config_file={} az_min_deg={:.2f} "
+                        "az_max_deg={:.2f} el_min_deg={:.2f} el_max_deg={:.2f} az_rate_max_deg_s={:.2f} "
+                        "el_rate_max_deg_s={:.2f}",
+                        config_.pod_model, config_.seeker_config_file,
+                        core::normalize_log_zero(parsed_limits.min_yaw_deg, 2),
+                        core::normalize_log_zero(parsed_limits.max_yaw_deg, 2),
+                        core::normalize_log_zero(parsed_limits.min_pitch_deg, 2),
+                        core::normalize_log_zero(parsed_limits.max_pitch_deg, 2),
+                        core::normalize_log_zero(parsed_limits.max_yaw_rate_deg_s, 2),
+                        core::normalize_log_zero(parsed_limits.max_pitch_rate_deg_s, 2));
+                }
+            }
+        }
+        if (limits_ready) {
+            auto transport = make_pod_transport(config_.pod_control_url, config_.pod_local_ip, error);
+            if (transport) {
+                driver_ = make_pod_driver(config_.pod_model, std::move(transport), error, std::move(forwarder),
+                                          motion_limits);
+            }
         }
     }
     if (driver_) {

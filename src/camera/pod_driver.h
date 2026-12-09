@@ -34,6 +34,22 @@ struct PodTelemetry {
     std::optional<PodGimbalTelemetry> gimbal;
 };
 
+/// 两轴吊舱机械角度与角速度限位（单位：° 与 °/s），来自导引头 INI 的 [seeker] 节。
+struct PodMotionLimits {
+    double min_yaw_deg = 0.0;
+    double max_yaw_deg = 0.0;
+    double min_pitch_deg = 0.0;
+    double max_pitch_deg = 0.0;
+    double max_yaw_rate_deg_s = 0.0;
+    double max_pitch_rate_deg_s = 0.0;
+};
+
+/// 校验两轴吊舱机械限位与最大角速度是否有效；无效时通过 error 返回中文原因。
+bool validate_pod_motion_limits(const PodMotionLimits& limits, std::string& error);
+
+/// 从导引头 INI 的 [seeker] 节读取两轴机械限位与最大角速度。
+bool load_pod_motion_limits_from_ini(const std::string& ini_path, PodMotionLimits& out, std::string& error);
+
 /// 单个型号的吊舱驱动，由相机工作线程串行调用。
 class PodDriver {
    public:
@@ -71,6 +87,7 @@ class PodDriver {
 
 std::unique_ptr<PodDriver> make_pod_driver(std::string_view model, std::unique_ptr<PodTransport> transport,
                                           std::string& error,
-                                          std::unique_ptr<PodFrameForwarder> forwarder = nullptr);
+                                          std::unique_ptr<PodFrameForwarder> forwarder = nullptr,
+                                          std::optional<PodMotionLimits> motion_limits = std::nullopt);
 
 }  // namespace plane::camera

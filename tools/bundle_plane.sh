@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 组装 build/plane 独立运行目录（供 CMake 构建时自动调用）。
-# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs] [midcourse_alg_config]
+# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs] [midcourse_alg_config] [seeker_config_dir]
 set -euo pipefail
 
 BUILD_DIR="${1:?需要 build 目录}"
@@ -8,10 +8,23 @@ ROOT="${2:?需要工程根目录}"
 MIDCOURSE_ALG_LIB="${3:?需要构建使用的中制导算法库路径}"
 EXTRA_LIB_DIRS="${4:-}"
 MIDCOURSE_ALG_CONFIG="${5:-$(dirname "${MIDCOURSE_ALG_LIB}")/../config/midcourse_algorithm.ini}"
+SEEKER_CONFIG_DIR="${6:-${ROOT}/../common/config/seekers}"
 PLANE_DIR="${BUILD_DIR}/plane"
 
 if [ ! -f "${MIDCOURSE_ALG_CONFIG}" ]; then
   echo "未找到中制导算法配置文件: ${MIDCOURSE_ALG_CONFIG}" >&2
+  exit 1
+fi
+
+if [ ! -d "${SEEKER_CONFIG_DIR}" ]; then
+  echo "未找到公共导引头参数目录: ${SEEKER_CONFIG_DIR}" >&2
+  exit 1
+fi
+shopt -s nullglob
+SEEKER_INI_FILES=("${SEEKER_CONFIG_DIR}/"*.ini)
+shopt -u nullglob
+if [ "${#SEEKER_INI_FILES[@]}" -eq 0 ]; then
+  echo "公共导引头参数目录为空（缺少 *.ini）: ${SEEKER_CONFIG_DIR}" >&2
   exit 1
 fi
 
@@ -34,10 +47,10 @@ rm -f -- "${PLANE_DIR}/plane-service.sh"
 # 清理旧版本遗留的图像插件、模型及配置，当前版本不再分发。
 rm -rf -- "${PLANE_DIR}/plugins" "${PLANE_DIR}/models" "${PLANE_DIR}/configs" "${PLANE_DIR}/rknn"
 
-# 配置文件：每次从工程生成。
+# 配置文件：每次从工程及 common 导引头目录生成。
 install -m 0644 "${ROOT}/config/plane.ini" "${PLANE_DIR}/config/plane.ini"
 rm -f -- "${PLANE_DIR}/config/plane.conf" "${PLANE_DIR}/config/gimbal.ini" "${PLANE_DIR}/config/seekers/"*.ini
-install -m 0644 "${ROOT}/config/seekers/"*.ini "${PLANE_DIR}/config/seekers/"
+install -m 0644 "${SEEKER_INI_FILES[@]}" "${PLANE_DIR}/config/seekers/"
 install -m 0644 "${ROOT}/config/zenoh.json5" "${PLANE_DIR}/config/zenoh.json5"
 install -m 0644 "${ROOT}/config/profiles/"*.ini "${PLANE_DIR}/config/profiles/"
 

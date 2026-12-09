@@ -21,7 +21,6 @@
 src/                  机载主程序与业务模块源码
 config/plane.ini      主运行配置
 config/profiles/      机群部署预置（按本机 IPv4 匹配飞机身份与链路）
-config/seekers/       两轴导引头静态安装与限位参数
 config/zenoh.json5    Zenoh 传输层原生配置
 scripts/              独立运行包启停与 systemd 自启安装脚本
 tools/                运行包组装脚本、fleetctl 集群工具与 gcs_sim 联调工具
@@ -37,6 +36,7 @@ docs/                 需求规格、架构规范、测试方法与吊舱协议�
 项目全部使用本地离线依赖，构建过程不会在线下载；依赖缺失时请按以下相对工程根目录的默认路径补充，或通过对应 CMake 缓存变量指定路径：
 
 - 公共数据模型与算法门面头文件：`../common/common_include`（CMake 变量 `PLANE_COMMON_INCLUDE_DIR`）
+- 公共导引头硬件参数目录：`../common/config/seekers`（CMake 变量 `PLANE_COMMON_SEEKERS_DIR`，构建打包时自动复制全部 `*.ini` 至 `build/plane/config/seekers/`）
 - 中制导算法动态库：`../algorithm/midcourse_alg/build/libmidcourse_alg.so`（CMake 变量 `PLANE_MIDCOURSE_ALG_LIBRARY`，可提供预编译产物或从同级 `../algorithm/midcourse_alg` 仓库交叉构建）
 - 中制导算法与平台共享配置：`../algorithm/midcourse_alg/config/midcourse_algorithm.ini`（CMake 变量 `PLANE_MIDCOURSE_ALG_CONFIG`）
 - 预编译第三方库根目录：`../../../3rdparty/common`（CMake 变量 `PLANE_3RDPARTY_DIR`，按目标架构自动匹配 `arm64/ubuntu22.04` 或 `x64/ubuntu22.04`，包含 MAVSDK、Zenoh `zenohc`/`zenohcxx`、BehaviorTree.CPP、Standalone Asio、eventpp、GeographicLib、spdlog、fmt、nlohmann-json、magic_enum）
@@ -200,9 +200,9 @@ pgrep -a -x plane
 | `sitl_two_axis.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 通用两轴（`two_axis`），`udp://...:8770~8773`，RTSP `8555` | 关闭（`false`） |
 | `real_test.ini` | `192.168.1.200` | `serial:///dev/ttyS7:115200` | `uav1` 艾晟（`aisheng-d75`，`192.168.8.120` → `tcp://192.168.8.2:8001`）；`uav4` 捷联（`jielian_a2416a`，`192.168.8.123` → `tcp://192.168.8.2:8001`），RTSP `:554/H264Stream` | 关闭（`false`） |
 
-### 两轴导引头静态参数（`config/seekers/<pod_model>.ini`）
+### 导引头静态硬件参数（真源 `../common/config/seekers/*.ini`，随包 `config/seekers/<pod_model>.ini`）
 
-两轴平台式型号在 `[seeker]` 节维护全部 9 项必填参数；捷联 `jielian_a2416a` 为固定光轴，不读取导引头 INI 文件。
+两轴平台式型号（`aisheng-d75`、`zhongke_d80`）在 `[seeker]` 节维护全部 9 项必填参数，供中制导算法 `initSeekerFromIni` 与机载两轴吊舱驱动共同读取；三款型号均在 `[optics]` 节维护全视场角参数（`aisheng-d75` 广角 `38.0°×22.0°` / 长焦 `12.7°×7.0°`，`zhongke_d80` `7.03°×3.95°`，`jielian_a2416a` `37.0°×21.0°`）。捷联 `jielian_a2416a` 为固定光轴（`[seeker]` 节留空），运行期不要求读取导引头 INI 文件。
 
 | `[seeker]` 参数 | `aisheng-d75.ini` | `zhongke_d80.ini` | 说明 |
 | --- | --- | --- | --- |

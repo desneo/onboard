@@ -320,6 +320,7 @@ endif()
 add_custom_target(package_plane ALL
   COMMAND bash "${CMAKE_SOURCE_DIR}/tools/bundle_plane.sh" "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}"
     "${PLANE_MIDCOURSE_ALG_LIBRARY}" "${PLANE_BUNDLE_LIB_DIRS}" "${PLANE_MIDCOURSE_ALG_CONFIG}"
+    "${PLANE_COMMON_SEEKERS_DIR}"
   DEPENDS plane
   COMMENT "组装 build/plane 独立运行目录（三方库 + rpath）"
   VERBATIM

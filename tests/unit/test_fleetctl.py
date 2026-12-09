@@ -214,7 +214,7 @@ class FleetCtlTest(unittest.TestCase):
             (bundle / filename).write_text("包内文件 " + filename, encoding="utf-8")
         for preset in (ROOT / fleetctl.PROFILE_DIR).glob("*.ini"):
             (bundle / fleetctl.PROFILE_DIR / preset.name).write_text("包内未选中预置 " + preset.name, encoding="utf-8")
-        for seeker in (ROOT / fleetctl.SEEKER_DIR).glob("*.ini"):
+        for seeker in fleetctl.COMMON_SEEKER_SOURCE_DIR.glob("*.ini"):
             (bundle / fleetctl.SEEKER_DIR / seeker.name).write_text(
                 seeker.read_text(encoding="utf-8"), encoding="utf-8"
             )
@@ -454,6 +454,32 @@ class FleetCtlTest(unittest.TestCase):
             (bundle / fleetctl.DEFAULT_MIDCOURSE_CONFIG).write_text("[other]\n", encoding="utf-8")
             with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[midcourse_algorithm\\] 章节"):
                 fleetctl.read_bundle_config(plane, remote, bundle)
+
+    def test_common_seeker_configs_match_profile_models(self):
+        expected = {"aisheng-d75.ini", "zhongke_d80.ini", "jielian_a2416a.ini"}
+        actual = {path.name for path in fleetctl.COMMON_SEEKER_SOURCE_DIR.glob("*.ini")}
+        self.assertTrue(expected.issubset(actual))
+
+        d75 = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+        d75.read(fleetctl.COMMON_SEEKER_SOURCE_DIR / "aisheng-d75.ini", encoding="utf-8")
+        self.assertTrue(d75.has_section("seeker"))
+        self.assertEqual(d75.getfloat("optics", "hfov_deg"), 38.0)
+        self.assertEqual(d75.getfloat("optics", "vfov_deg"), 22.0)
+        self.assertEqual(d75.getfloat("optics", "tele_hfov_deg"), 12.7)
+        self.assertEqual(d75.getfloat("optics", "tele_vfov_deg"), 7.0)
+
+        d80 = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+        d80.read(fleetctl.COMMON_SEEKER_SOURCE_DIR / "zhongke_d80.ini", encoding="utf-8")
+        self.assertTrue(d80.has_section("seeker"))
+        self.assertEqual(d80.getfloat("optics", "hfov_deg"), 7.03)
+        self.assertEqual(d80.getfloat("optics", "vfov_deg"), 3.95)
+
+        jielian = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+        jielian.read(fleetctl.COMMON_SEEKER_SOURCE_DIR / "jielian_a2416a.ini", encoding="utf-8")
+        self.assertTrue(jielian.has_section("seeker"))
+        self.assertEqual(dict(jielian.items("seeker")), {})
+        self.assertEqual(jielian.getfloat("optics", "hfov_deg"), 37.0)
+        self.assertEqual(jielian.getfloat("optics", "vfov_deg"), 21.0)
 
     def test_ensure_bundle_runs_package_dependency_check_before_returning(self):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
@@ -902,6 +928,11 @@ class FleetCtlTest(unittest.TestCase):
             bundle = Path(directory) / "plane"
             (bundle / "lib").mkdir(parents=True)
             subprocess.run(["cp", "-a", str(ROOT / "config"), str(bundle / "config")], check=True)
+            (bundle / fleetctl.SEEKER_DIR).mkdir(parents=True, exist_ok=True)
+            for seeker in fleetctl.COMMON_SEEKER_SOURCE_DIR.glob("*.ini"):
+                (bundle / fleetctl.SEEKER_DIR / seeker.name).write_text(
+                    seeker.read_text(encoding="utf-8"), encoding="utf-8"
+                )
             midcourse_ini = ROOT.parent / "algorithm" / "midcourse_alg" / "config" / "midcourse_algorithm.ini"
             (bundle / fleetctl.DEFAULT_MIDCOURSE_CONFIG).write_text(
                 midcourse_ini.read_text(encoding="utf-8"), encoding="utf-8"

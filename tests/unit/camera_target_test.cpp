@@ -689,7 +689,9 @@ int main() {
     std::string real_driver_error;
     auto raw_transport_owned = std::make_unique<RawFrameTransport>();
     auto* raw_transport = raw_transport_owned.get();
-    auto real_driver = plane::camera::make_pod_driver("aisheng-d75", std::move(raw_transport_owned), real_driver_error);
+    const plane::camera::PodMotionLimits d75_limits{-60.0, 60.0, -80.0, 30.0, 60.0, 60.0};
+    auto real_driver = plane::camera::make_pod_driver("aisheng-d75", std::move(raw_transport_owned), real_driver_error,
+                                                      nullptr, d75_limits);
     if (!real_driver) return 75;
     auto lazy_config = config;
     lazy_config.pod_model = "aisheng-d75";
@@ -726,7 +728,8 @@ int main() {
     {
         auto transport_owned = std::make_unique<RawFrameTransport>();
         auto* transport = transport_owned.get();
-        auto driver = plane::camera::make_pod_driver("aisheng-d75", std::move(transport_owned), real_driver_error);
+        auto driver = plane::camera::make_pod_driver("aisheng-d75", std::move(transport_owned), real_driver_error,
+                                                     nullptr, d75_limits);
         if (!driver) return 79;
         plane::camera::CameraControlModule d75_cam(lazy_config, std::move(driver));
         if (!d75_cam.init() || !d75_cam.start()) return 80;
@@ -763,7 +766,8 @@ int main() {
     {
         auto transport_owned = std::make_unique<RawFrameTransport>();
         auto* transport = transport_owned.get();
-        auto driver = plane::camera::make_pod_driver("aisheng-d75", std::move(transport_owned), real_driver_error);
+        auto driver = plane::camera::make_pod_driver("aisheng-d75", std::move(transport_owned), real_driver_error,
+                                                     nullptr, d75_limits);
         if (!driver) return 85;
         plane::camera::CameraControlModule d75_cam(lazy_config, std::move(driver));
         if (!d75_cam.init() || !d75_cam.start()) return 86;
@@ -787,6 +791,26 @@ int main() {
         const auto stop_elapsed = Clock::now() - stop_begin;
         if (stop_elapsed >= 300ms || transport->sent_commands_snapshot().size() != unlock_before_stop) {
             return 89;
+        }
+    }
+    // D75 回归 3：两轴型号未提供导引头参数文件时，CameraControlModule 降级报告控制提示且不阻塞初始化。
+    {
+        auto missing_seeker_config = config;
+        missing_seeker_config.pod_model = "aisheng-d75";
+        missing_seeker_config.pod_local_ip = "127.0.0.1";
+        missing_seeker_config.pod_control_url = "tcp://127.0.0.1:8001";
+        missing_seeker_config.seeker_config_file.clear();
+        plane::camera::CameraControlModule degraded_camera(missing_seeker_config);
+        if (!degraded_camera.init()) return 90;
+        const auto degraded_state = degraded_camera.pod_state();
+        if (!degraded_state || degraded_state->connected ||
+            degraded_state->seekerType != plane::common::SeekerType::TwoAxisGimbal) {
+            return 91;
+        }
+        const auto hint = degraded_state->fields.find("控制提示");
+        if (hint == degraded_state->fields.end() ||
+            std::get<std::string>(hint->second).find("缺少两轴导引头参数文件路径") == std::string::npos) {
+            return 92;
         }
     }
     return 0;

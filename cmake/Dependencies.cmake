@@ -4,6 +4,8 @@ set(PLANE_3RDPARTY_DIR "${CMAKE_SOURCE_DIR}/../../../3rdparty/common"
     CACHE PATH "本地三方库根目录（相对 plane 工程根）")
 set(PLANE_COMMON_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../common/common_include"
     CACHE PATH "与外部交互的公共头文件目录（相对 plane 工程根）")
+set(PLANE_COMMON_SEEKERS_DIR "${CMAKE_SOURCE_DIR}/../common/config/seekers"
+    CACHE PATH "公共导引头硬件参数目录（相对 plane 工程根）")
 set(PLANE_MIDCOURSE_ALG_LIBRARY
     "${CMAKE_SOURCE_DIR}/../algorithm/midcourse_alg/build/libmidcourse_alg.so"
     CACHE FILEPATH "中制导算法 aarch64 动态库")
@@ -46,7 +48,7 @@ endif()
 set(PLANE_PLATFORM_DIR "${PLANE_PLATFORM_ARCH}/ubuntu22.04"
     CACHE STRING "三方库平台子目录（按 CPU 架构自动选择，可覆盖）")
 
-foreach(_dir "${PLANE_3RDPARTY_DIR}" "${PLANE_COMMON_INCLUDE_DIR}")
+foreach(_dir "${PLANE_3RDPARTY_DIR}" "${PLANE_COMMON_INCLUDE_DIR}" "${PLANE_COMMON_SEEKERS_DIR}")
   if(NOT EXISTS "${_dir}")
     message(FATAL_ERROR "依赖目录不存在: ${_dir}；请按 README.md 的依赖说明补充后重试")
   endif()

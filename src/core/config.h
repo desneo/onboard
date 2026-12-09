@@ -88,14 +88,7 @@ struct AppConfig {
 /// 根据吊舱型号（pod_model）解析公共导引头类型。
 /// 未知或未配置型号返回 plane::common::SeekerType::Unknown。
 inline plane::common::SeekerType seeker_type_for_pod_model(std::string_view pod_model) {
-    using plane::common::SeekerType;
-    if (pod_model == "jielian_a2416a") {
-        return SeekerType::Strapdown;
-    }
-    if (pod_model == "aisheng-d75" || pod_model == "zhongke_d80") {
-        return SeekerType::TwoAxisGimbal;
-    }
-    return SeekerType::Unknown;
+    return plane::common::seeker_type_for_model(pod_model);
 }
 
 /// 加载主配置和必填的部署预置。加载失败时保留原配置并返回 false。

@@ -1,7 +1,9 @@
 # 导引头控制协议
 
 本文记录机载相机控制模块使用的厂商协议来源、公共指令映射和型号能力边界。产品行为见
-[`SPEC.md`](SPEC.md)，板端验收方法见 [`TESTING.md`](TESTING.md)。
+[`SPEC.md`](SPEC.md)，板端验收方法见 [`TESTING.md`](TESTING.md)，导引头硬件静态参数见
+[`../../common/config/seekers/`](../../common/config/seekers/)，规范型号标识与 `SeekerType` 映射见
+[`../../common/common_include/device/seeker.h`](../../common/common_include/device/seeker.h)。
 
 ## 1. 协议来源
 
@@ -23,7 +25,7 @@
 退出自动模式并取消当前目标跟踪。点选坐标为左上原点的归一化图像坐标，`targetX` 向右、`targetY`
 向下，两个值都必须是 `[0, 1]` 内的有限数值。
 
-两轴型号（`aisheng-d75`、`zhongke_d80`）支持中制导任务内部下发 `SetAngles`（方位向右为正、俯仰向上为正，不交换轴或反号），且任务 `SetAngles` 不退出已启用的自动锁定（艾晟不发送 `0xF5`，中科不发送 `0x0E`）；固定光轴 `jielian_a2416a` 不支持机械转向。
+两轴型号（`aisheng-d75`、`zhongke_d80`）支持中制导任务内部下发 `SetAngles`（方位向右为正、俯仰向上为正，不交换轴或反号；机械角度限位与最大角速度从 `config/seekers/<pod_model>.ini` 的 `[seeker]` 节加载），且任务 `SetAngles` 不退出已启用的自动锁定（艾晟不发送 `0xF5`，中科不发送 `0x0E`）；固定光轴 `jielian_a2416a` 不支持机械转向。
 中制导云台引导启停、自动锁定触发与人工接管状态机见 [`SPEC.md#53-中制导控制与两轴云台引导`](SPEC.md#53-中制导控制与两轴云台引导) 与 [`SPEC.md#54-中末制导交班与退出清理`](SPEC.md#54-中末制导交班与退出清理)；度弧换算与最新值槽位调度见 [`ARCHITECTURE.md#6-生命周期与并发`](ARCHITECTURE.md#6-生命周期与并发)。
 
 1920×1080 图像按以下公式换算有效像素：
