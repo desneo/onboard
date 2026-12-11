@@ -230,9 +230,9 @@ Radar UDP :7790 ── gcs_sim ──┘
    `Camera` 工作线程。
 6. **Target Management & Task Execution / EventBus**：`TargetStore` 接受有效目标时在锁内原子更新最新值、
    航迹历史（每航迹容量 `[midcourse].target_history_size` 为 `5～30`，跨任务持久保留）、单调接收时间与
-   墙钟接收时间，并递增全局 `revision`（重复／乱序不递增，由 `TargetStoreApi::gcs_target_updates_after` 按快照提取本次任务新增帧）；
+   墙钟接收时间，并递增全局 `revision`（重复／乱序不递增，由 `TargetStoreApi::gcs_target_updates_after` 按快照提取本次任务有效帧）；
    独立可唤醒监测线程仅在存在目标需求时运行，不等待 BehaviorTree、MAVSDK 或算法锁。`Task Execution Engine` 在成功创建 `AntiUav` 树后、
-   启动执行线程前记录 `revision` 快照并通过 `TargetStoreApi::set_required_gcs_target` 声明目标需求（`nullopt` 取消、空串自动、非空指定航迹；
+   启动执行线程前通过 `TargetStoreApi::prepare_task_targets` 在单次锁内原子记录起始 `revision` 快照并导入 `TaskInfo(Start)` 随带的有效 `targetHistory`（对应航迹首帧有效预置历史重置该航迹任务前历史窗口并逐帧递增 `revision`），随后通过 `TargetStoreApi::set_required_gcs_target` 声明目标需求（`nullopt` 取消、空串自动、非空指定航迹；
    自动锁定后调用 `lock_required_gcs_target` 收敛航迹且不重开已取消需求），**停止、替换、接管、失败、完成或退出时取消目标需求必须先于执行线程
    `join`**。`EventBus` 发布同步执行轻量回调：**结果与诊断回调不得获取用于派发或等待执行线程 `join` 的锁，
    也不反查飞控或执行阻塞 I/O**；任务开始事件在启动执行前生成，终态按 `execution_id` 唯一认领一次。

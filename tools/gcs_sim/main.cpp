@@ -5,7 +5,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -14,6 +13,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -84,6 +85,9 @@ struct Options {
     std::vector<plane::common::GeoPoint> waypoints;
     std::string gcs_target_id;
     int gcs_target_repeat = 1;
+    int task_target_history_repeat = 0;
+    int radar_cache_frames = 0;
+    int radar_cache_timeout_ms = 30000;
     std::vector<std::pair<std::string, std::string>> send_params;
     bool radar_udp_enabled = true;
     std::string radar_bind = "0.0.0.0";
@@ -163,6 +167,9 @@ void print_usage() {
         "  --no-ack                 不回复收到的告警/Ack\n"
         "  --send-gcs-target <id>   下发地面站目标轨迹\n"
         "  --gcs-target-repeat <n>  地面站目标重复发送次数 (默认: 1)\n"
+        "  --task-target-history-repeat <n>  启动任务时随 TaskInfo.targetHistory 携带的合成历史帧数 (0~20，默认: 0)\n"
+        "  --radar-cache-frames <n> 雷达入口先本地缓存满 n 帧 (1~20) 再随 TaskInfo.targetHistory 下发\n"
+        "  --radar-cache-timeout-ms <ms>  等待雷达本地缓存满帧超时 (默认: 30000)\n"
         "  --send-param <k=v>       下发系统参数，可多次 (如 safe_height_m=30)\n"
         "  --send-peer-state <id>   模拟友机状态上报\n"
         "  --radar-bind <address>   雷达 UDP 绑定地址 (默认: 0.0.0.0)\n"
@@ -401,6 +408,24 @@ Options parse_options(int argc, char** argv) {
             options.gcs_target_id = argv[++i];
         } else if (arg == "--gcs-target-repeat" && i + 1 < argc) {
             options.gcs_target_repeat = std::stoi(argv[++i]);
+        } else if (arg == "--task-target-history-repeat" && i + 1 < argc) {
+            options.task_target_history_repeat = std::stoi(argv[++i]);
+            if (options.task_target_history_repeat < 0 ||
+                static_cast<std::size_t>(options.task_target_history_repeat) >
+                    plane::common::kTaskTargetHistoryMaxFrames) {
+                throw std::invalid_argument("--task-target-history-repeat 必须为 0 到 20 的整数");
+            }
+        } else if (arg == "--radar-cache-frames" && i + 1 < argc) {
+            options.radar_cache_frames = std::stoi(argv[++i]);
+            if (options.radar_cache_frames < 0 ||
+                static_cast<std::size_t>(options.radar_cache_frames) > plane::common::kTaskTargetHistoryMaxFrames) {
+                throw std::invalid_argument("--radar-cache-frames 必须为 0 到 20 的整数");
+            }
+        } else if (arg == "--radar-cache-timeout-ms" && i + 1 < argc) {
+            options.radar_cache_timeout_ms = std::stoi(argv[++i]);
+            if (options.radar_cache_timeout_ms <= 0) {
+                throw std::invalid_argument("--radar-cache-timeout-ms 必须大于 0");
+            }
         } else if (arg == "--radar-bind" && i + 1 < argc) {
             options.radar_bind = argv[++i];
         } else if (arg == "--radar-port" && i + 1 < argc) {
@@ -432,15 +457,12 @@ std::string build_wire(const std::string& sender_id, const std::string& message_
 }
 
 std::string encode_target_payload(const plane::common::GcsTarget& target) {
-    const auto& position = target.geoPos;
-    return nlohmann::json{{"trackId", target.trackId},
-                          {"geoPos",
-                           {{"latitude", position.latitude},
-                            {"longitude", position.longitude},
-                            {"height", position.height},
-                            {"altitude", position.altitude}}},
-                          {"timestamp_ms", target.timestamp_ms}}
-        .dump();
+    std::string payload;
+    std::string error;
+    if (!plane::communication::to_payload(target, payload, error)) {
+        throw std::runtime_error("编码 GcsTarget 失败: " + error);
+    }
+    return payload;
 }
 
 void send_wire(plane::communication::ZenohTransport& session, const std::string& topic, const std::string& wire) {
@@ -736,6 +758,11 @@ int main(int argc, char** argv) {
         }
         ~RadarCleanup() { stop(); }
     } radar_cleanup{radar_running, radar_socket, radar_thread};
+    std::mutex radar_cache_mutex;
+    std::condition_variable radar_cache_cv;
+    bool radar_forward_enabled = (options.radar_cache_frames == 0);
+    std::unordered_map<std::string, std::deque<plane::common::GcsTarget>> radar_cache;
+    std::unordered_map<std::string, std::int64_t> radar_last_ts;
     if (options.radar_udp_enabled) {
         if (options.radar_port <= 0 || options.radar_port > 65535 || options.friendly_match_max_distance_m <= 0.0 ||
             options.friendly_state_timeout_ms <= 0) {
@@ -801,14 +828,35 @@ int main(int argc, char** argv) {
                 if (targets.empty()) {
                     radar_no_target_scan_count.fetch_add(1);
                 }
-                for (const auto& target : targets) {
-                    try {
-                        const std::string message_id = options.sender_id + "-radar-" + std::to_string(++sequence);
-                        send_wire(session, "sendToPlane/" + options.plane_id,
-                                  build_wire(options.sender_id, message_id, "GcsTarget", encode_target_payload(target)));
-                        radar_target_count.fetch_add(1);
-                    } catch (const std::exception& exception) {
-                        SPDLOG_ERROR("雷达靶机数据发送失败: {}", exception.what());
+                bool forward_now = true;
+                {
+                    std::lock_guard<std::mutex> cache_lock(radar_cache_mutex);
+                    for (const auto& target : targets) {
+                        const auto last_it = radar_last_ts.find(target.trackId);
+                        if (last_it != radar_last_ts.end() && target.timestamp_ms <= last_it->second) {
+                            continue;
+                        }
+                        radar_last_ts[target.trackId] = target.timestamp_ms;
+                        auto& queue = radar_cache[target.trackId];
+                        queue.push_back(target);
+                        if (queue.size() > plane::common::kTaskTargetHistoryMaxFrames) {
+                            queue.pop_front();
+                        }
+                    }
+                    forward_now = radar_forward_enabled;
+                }
+                radar_cache_cv.notify_all();
+                if (forward_now) {
+                    for (const auto& target : targets) {
+                        try {
+                            const std::string message_id = options.sender_id + "-radar-" + std::to_string(++sequence);
+                            send_wire(session, "sendToPlane/" + options.plane_id,
+                                      build_wire(options.sender_id, message_id, "GcsTarget",
+                                                 encode_target_payload(target)));
+                            radar_target_count.fetch_add(1);
+                        } catch (const std::exception& exception) {
+                            SPDLOG_ERROR("雷达靶机数据发送失败: {}", exception.what());
+                        }
                     }
                 }
                 log_statistics_if_needed(unix_now_ms());
@@ -853,6 +901,8 @@ int main(int argc, char** argv) {
     bool self_check_executed = false;
     std::size_t command_index = 0;
     std::size_t task_index = 0;
+    std::int64_t synthetic_next_timestamp_ms = 0;
+    int synthetic_next_index = 0;
     for (const auto& action : options.actions) {
         if (g_stop_requested != 0) return 1;
         if (g_stop_requested != 0) break;
@@ -924,11 +974,122 @@ int main(int argc, char** argv) {
             type = "TaskInfo";
             const std::string task_id =
                 options.task_id.empty() ? "task-" + std::to_string(++task_index) : options.task_id;
-            payload = nlohmann::json{{"taskId", task_id},
-                                     {"taskCode", action.type},
-                                     {"targetTrackId", options.target_track_id},
-                                     {"taskAction", action.task_action}}
-                          .dump();
+            std::string task_target_track_id = options.target_track_id;
+            std::vector<plane::common::GcsTarget> target_history;
+            bool enable_radar_forward_after_ack = false;
+            std::string cached_radar_track_id;
+            std::int64_t cached_radar_last_ts = 0;
+            if (action.task_action == "Start") {
+                if (options.radar_cache_frames > 0) {
+                    if (!options.radar_udp_enabled) {
+                        SPDLOG_ERROR("--radar-cache-frames 需要启用雷达 UDP 入口");
+                        return 2;
+                    }
+                    const auto deadline = std::chrono::steady_clock::now() +
+                                          std::chrono::milliseconds(options.radar_cache_timeout_ms);
+                    std::unique_lock<std::mutex> cache_lock(radar_cache_mutex);
+                    const auto ready = [&]() -> bool {
+                        if (!task_target_track_id.empty()) {
+                            const auto it = radar_cache.find(task_target_track_id);
+                            return it != radar_cache.end() &&
+                                   static_cast<int>(it->second.size()) >= options.radar_cache_frames;
+                        }
+                        if (radar_cache.size() != 1) {
+                            return false;
+                        }
+                        return static_cast<int>(radar_cache.begin()->second.size()) >= options.radar_cache_frames;
+                    };
+                    while (!ready() && g_stop_requested == 0 && std::chrono::steady_clock::now() < deadline) {
+                        const auto next_poll = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                        radar_cache_cv.wait_until(cache_lock, std::min(next_poll, deadline));
+                    }
+                    if (!ready()) {
+                        SPDLOG_ERROR("等待雷达本地缓存满帧超时: radar_cache_frames={} targetTrackId={}",
+                                     options.radar_cache_frames,
+                                     task_target_track_id.empty() ? "<自动>" : task_target_track_id);
+                        return 1;
+                    }
+                    const auto it = task_target_track_id.empty() ? radar_cache.begin()
+                                                                 : radar_cache.find(task_target_track_id);
+                    cached_radar_track_id = it->first;
+                    if (task_target_track_id.empty()) {
+                        task_target_track_id = cached_radar_track_id;
+                    }
+                    target_history.assign(it->second.begin(), it->second.end());
+                    cached_radar_last_ts = target_history.back().timestamp_ms;
+                    enable_radar_forward_after_ack = true;
+                    SPDLOG_INFO("雷达本地缓存就绪，随 TaskInfo 下发: trackId={} targetHistory.size={}",
+                                cached_radar_track_id, target_history.size());
+                } else if (options.task_target_history_repeat > 0) {
+                    const std::string history_track_id =
+                        !task_target_track_id.empty() ? task_target_track_id : options.gcs_target_id;
+                    if (history_track_id.empty()) {
+                        SPDLOG_ERROR("--task-target-history-repeat 需要配合 --target-track-id 或 --send-gcs-target");
+                        return 2;
+                    }
+                    const std::int64_t now_ms = unix_now_ms();
+                    const std::int64_t start_ts =
+                        now_ms - static_cast<std::int64_t>(options.task_target_history_repeat - 1) * 500LL;
+                    target_history.reserve(static_cast<std::size_t>(options.task_target_history_repeat));
+                    for (int i = 0; i < options.task_target_history_repeat; ++i) {
+                        target_history.push_back(plane::common::GcsTarget{
+                            history_track_id,
+                            {30.0 + 0.0001 * i, 120.0, 50.0F, 60.0F},
+                            start_ts + static_cast<std::int64_t>(i) * 500LL});
+                    }
+                    synthetic_next_timestamp_ms = start_ts +
+                                                  static_cast<std::int64_t>(options.task_target_history_repeat) * 500LL;
+                    synthetic_next_index = options.task_target_history_repeat;
+                }
+            }
+            if (action.type == "AntiUav" && (action.task_action == "Start" || action.task_action == "Stop")) {
+                plane::common::TaskInfo task_info;
+                task_info.taskId = task_id;
+                task_info.taskCode = plane::common::TaskCode::AntiUav;
+                task_info.targetTrackId = task_target_track_id;
+                task_info.taskAction = action.task_action == "Start" ? plane::common::TaskAction::Start
+                                                                     : plane::common::TaskAction::Stop;
+                task_info.targetHistory = std::move(target_history);
+                std::string encode_error;
+                if (!plane::communication::to_payload(task_info, payload, encode_error)) {
+                    SPDLOG_ERROR("TaskInfo 编码失败: {}", encode_error);
+                    return 2;
+                }
+            } else {
+                payload = nlohmann::json{{"taskId", task_id},
+                                         {"taskCode", action.type},
+                                         {"targetTrackId", task_target_track_id},
+                                         {"taskAction", action.task_action}}
+                              .dump();
+            }
+            send_typed(session, options, type, payload, message_id);
+            std::unique_lock<std::mutex> lock(mutex);
+            const bool acked = cv.wait_for(lock, std::chrono::milliseconds(options.ack_timeout_ms),
+                                           [&]() { return acked_ids.count(message_id) > 0; });
+            SPDLOG_INFO("{} {} 确认结果: {}", type, action.type, acked ? "成功" : "失败");
+            all_acked = all_acked && acked;
+            if (enable_radar_forward_after_ack && acked) {
+                std::vector<plane::common::GcsTarget> backlog;
+                {
+                    std::lock_guard<std::mutex> cache_lock(radar_cache_mutex);
+                    radar_forward_enabled = true;
+                    const auto it = radar_cache.find(cached_radar_track_id);
+                    if (it != radar_cache.end()) {
+                        for (const auto& cached_target : it->second) {
+                            if (cached_target.timestamp_ms > cached_radar_last_ts) {
+                                backlog.push_back(cached_target);
+                            }
+                        }
+                    }
+                }
+                for (const auto& target : backlog) {
+                    const std::string target_msg_id = options.sender_id + "-radar-" + std::to_string(++sequence);
+                    send_wire(session, "sendToPlane/" + options.plane_id,
+                              build_wire(options.sender_id, target_msg_id, "GcsTarget", encode_target_payload(target)));
+                    radar_target_count.fetch_add(1);
+                }
+            }
+            continue;
         }
         send_typed(session, options, type, payload, message_id);
         std::unique_lock<std::mutex> lock(mutex);
@@ -959,10 +1120,15 @@ int main(int argc, char** argv) {
     }
 
     if (!options.gcs_target_id.empty()) {
-        const std::int64_t first_timestamp_ms = unix_now_ms();
+        const std::int64_t first_timestamp_ms =
+            synthetic_next_timestamp_ms > 0 ? synthetic_next_timestamp_ms : unix_now_ms();
+        const std::int64_t step_ms = synthetic_next_timestamp_ms > 0 ? 500LL : 1000LL;
         for (int i = 0; i < options.gcs_target_repeat; ++i) {
+            const int sample_index = synthetic_next_index + i;
             const plane::common::GcsTarget target{
-                options.gcs_target_id, {30.0 + 0.0001 * i, 120.0, 50.0F, 60.0F}, first_timestamp_ms + i * 1000LL};
+                options.gcs_target_id,
+                {30.0 + 0.0001 * sample_index, 120.0, 50.0F, 60.0F},
+                first_timestamp_ms + static_cast<std::int64_t>(i) * step_ms};
             const std::string message_id = options.gcs_target_id + "-" + std::to_string(++sequence);
             send_wire(session, "sendToPlane/" + options.plane_id,
                       build_wire(options.sender_id, message_id, "GcsTarget", encode_target_payload(target)));

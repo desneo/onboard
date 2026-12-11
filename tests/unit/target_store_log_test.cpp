@@ -327,6 +327,53 @@ void test_worker_wakeup_and_restart() {
             "重启应清理统计且不得重复订阅");
 }
 
+void test_prepare_task_targets() {
+    {
+        Fixture fixture;
+        // 模拟任务启动前已收到该航迹较新的广播帧，验证预置历史可重置旧窗口并正常衔接后续实时帧。
+        fixture.send(99000, "T1", 10500);
+        test_now_ms = 100000;
+        std::vector<plane::common::GcsTarget> batch;
+        for (int i = 0; i < 20; ++i) {
+            batch.push_back(plane::common::GcsTarget{"T1", {30.0 + i * 0.0001, 120.0, 20.0F, 80.0F}, 1000 + i * 500});
+        }
+        batch.push_back(plane::common::GcsTarget{"T1", {30.0, 120.0, 20.0F, 80.0F}, 10500});  // 批次内重复时间戳
+        batch.push_back(plane::common::GcsTarget{"OTHER", {30.0, 120.0, 20.0F, 80.0F}, 11000});  // 不匹配航迹
+
+        const std::uint64_t start_rev = fixture.store.prepare_task_targets("T1", batch);
+        const auto updates = fixture.store.gcs_target_updates_after("T1", start_rev);
+        require(updates.history.size() == 20 && updates.history.front().timestamp_ms == 1000 &&
+                    updates.history.back().timestamp_ms == 10500 && updates.last_received_ms == 100000,
+                "prepare_task_targets 未按预期导入 20 帧有效历史");
+        require(fixture.store.gcs_target_updates_after("OTHER", start_rev).history.empty(),
+                "指定航迹时不得导入不匹配的预置航迹");
+        require(fixture.sink->matching("忽略航迹不匹配的任务预置 GCS 目标:").size() == 1 &&
+                    fixture.sink->matching("忽略乱序或重复 GCS 目标:").size() == 1,
+                "预置历史中的不匹配航迹或重复时间戳未记录告警");
+
+        // 第 21 帧实时数据应无缝递增衔接。
+        fixture.send(100500, "T1", 11000);
+        const auto after_live = fixture.store.gcs_target_updates_after("T1", start_rev);
+        require(after_live.history.size() == 20 && after_live.history.front().timestamp_ms == 1500 &&
+                    after_live.history.back().timestamp_ms == 11000 && after_live.last_received_ms == 100500,
+                "预置历史后的实时目标更新未按滑动窗口衔接");
+    }
+
+    {
+        Fixture fixture(10);
+        test_now_ms = 200000;
+        std::vector<plane::common::GcsTarget> batch;
+        for (int i = 0; i < 20; ++i) {
+            batch.push_back(plane::common::GcsTarget{"T2", {31.0, 121.0, 20.0F, 90.0F}, 1000 + i * 500});
+        }
+        const std::uint64_t start_rev = fixture.store.prepare_task_targets("T2", batch);
+        const auto updates = fixture.store.gcs_target_updates_after("T2", start_rev);
+        require(updates.history.size() == 10 && updates.history.front().timestamp_ms == 6000 &&
+                    updates.history.back().timestamp_ms == 10500,
+                "target_history_size 小于预置帧数时应保留最新 N 帧");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -339,6 +386,7 @@ int main() {
         test_old_cache_and_readable_time();
         test_automatic_and_locked_target();
         test_worker_wakeup_and_restart();
+        test_prepare_task_targets();
     } catch (const std::exception& error) {
         spdlog::stderr_color_mt("目标日志测试失败")->error("{}", error.what());
         return 1;

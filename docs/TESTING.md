@@ -437,7 +437,7 @@ LD_LIBRARY_PATH=/home/firefly/plane/lib ./midcourse_controller_log_test
 
 - [ ] **运行包与配置就位**：`ldd build/plane/plane` 包含 `libmidcourse_alg.so` 且可由 `$ORIGIN/lib` 解析，不包含 `Pluma`；`build/plane/lib/midcourse_algorithm.ini`（其中 `enable_internal_terminal_confirmation = false`）与从 `../common/config/seekers/` 收集的 `build/plane/config/seekers/{aisheng-d75,zhongke_d80,jielian_a2416a}.ini` 随包就位；主配置 `config/plane.ini` 不含 `[midcourse_algorithm]` 节，未知 `pod_model` 拒绝启动中制导；飞控参数缓存未就绪不阻塞中制导初始化。
 - [ ] **前置等待与目标锁定**：`AntiUav` 按飞行状态展开前置节点；指定 `trackId` 锁定该目标，未指定时只允许唯一候选且不得跨目标自动跳换。任务启动后零帧或只有已超时帧时停留在 `WaitTarget`（要求本次任务首帧在 `5 秒`内到达且最新接收时间未超时），超时失败且日志中不得出现 `"中制导会话启动"`、算法调用或 Offboard 设定值。
-- [ ] **历史累计与超时边界**：任务前缓存及重复、乱序、其他航迹数据不计入本次 `N` 帧（`[midcourse].target_history_size`，范围 `5～30`）且不刷新计时；从任务启动起（含 `Arm`/`Takeoff` 期间数据，该阶段不受目标更新超时限制）累计 `N` 帧时间戳严格递增数据后，以 `update_dt_s = 1.0 / tree_update_rate_hz` 调用 `initFromIni`（收齐前禁调 `initFromIni` 或启动 Offboard，进入 `Midcourse` 时已收齐且未超时则立即初始化），第 `N+1` 帧产生首次增量 `updateTarget`，每个 `50 ms` tick 先调用 `update` 再调用 `updateTarget`。
+- [ ] **历史累计与超时边界**：未随 `TaskInfo(Start)` 下发的任务前缓存及重复、乱序、其他航迹数据不计入本次 `N` 帧（`[midcourse].target_history_size`，范围 `5～30`）且不刷新计时；本次任务从 `TaskInfo(Start)` 随带的有效 `targetHistory`（最多 `20` 帧）及任务启动后新到达数据（含 `Arm`/`Takeoff` 期间数据，该阶段不受目标更新超时限制）累计 `N` 帧时间戳严格递增数据后，以 `update_dt_s = 1.0 / tree_update_rate_hz` 调用 `initFromIni`（收齐前禁调 `initFromIni` 或启动 Offboard；预置历史已满 `N` 帧或进入 `Midcourse` 时已收齐且未超时则首拍立即初始化，不足 `N` 帧时继续补齐剩余帧），第 `N+1` 帧产生首次增量 `updateTarget`，每个 `50 ms` tick 先调用 `update` 再调用 `updateTarget`。
   持续有数据但满 `30 秒`仍不足 `N` 帧时初始化超时失败；`3 秒`预测宽限期结束后至 `target_timeout_ms` 前保持算法控制，未更新时长恰好等于 `target_timeout_ms` 时继续，严格超过 `target_timeout_ms` 后下一次 `50 ms` tick 失败且失败拍不再调用算法或下发控制；慢 `initFromIni` 或慢 `update` 耗时跨过 `target_timeout_ms` 时当拍拦截后续算法调用与控制下发。
   超时、Task Stop、新控制内容和异常退出均停止 Offboard、清空设定值并重置会话，超时取消目标需求并上报一次关联原 `taskId` 的 `Failed`（中文日志含 `trackId`、未更新时长、实际阈值及从未收到/目标更新中断说明），恢复目标更新不得重启旧任务。
 - [ ] **GCS 友机过滤**：GCS 从 Zenoh 获取防守机状态，仅过滤 `50 米`内实际匹配到的雷达航迹；雷达帧无友机航迹时仍转发靶机，防守机状态缺失或过期时暂停整帧。
@@ -484,7 +484,7 @@ dyt_tg_sim start -m status_timeout
 | 目标逐帧日志 | 每个被接受目标立即输出 `trackId`、`timestamp_ms`、`history_size`、`revision` 和完整 `geoPos`；重复或乱序帧明确告警 |
 | 所需目标缺失 | AntiUav 创建满 2 秒且所需航迹连续 2 秒无有效更新后，每 2 秒输出提示，包含真实接收时间、时区偏移、timestamp_ms 和未更新时长 |
 | 目标提示边界 | 错误航迹、重复或乱序数据不续期；从未收到明确标注；恢复后重新计时；停止、替换、接管、失败及完成后不再提示 |
-| 历史就绪判断 | fleetctl 按 `midcourse.target_history_size` 验证匹配航迹从反无任务启动起累计 N 帧，包含 Arm／Takeoff 期间数据，不使用任务前缓存，不累计日志条数，也不跨航迹累计 |
+| 历史就绪判断 | 匹配航迹从 `TaskInfo(Start)` 随带的有效 `targetHistory`（最多 20 帧）与任务启动后新帧（含 Arm／Takeoff 期间数据）累计满 `midcourse.target_history_size` 帧即初始化中制导；未随任务下发的任务前旧缓存不参与初始化，不累计日志条数，也不跨航迹累计 |
 | 动态安全高度 | SystemParam 更新后，后续默认起飞使用新值 |
 | 实机低电压 | 飞控连接正常且首次低于阈值时发送一次告警 |
 | 电压恢复 | 电压恢复后解除锁存，再次低电压可重新告警 |

@@ -29,6 +29,10 @@ class TargetStoreApi {
     /// 返回指定航迹在给定全局版本之后仍保留的有效更新及其最后接收时间。
     virtual GcsTargetUpdates gcs_target_updates_after(const std::string& track_id,
                                                       std::uint64_t after_revision) const = 0;
+    /// 原子记录本次任务起始目标版本，并在非空时导入随 TaskInfo(Start) 下发的预置目标历史。
+    /// 返回导入前的全局 revision，使导入的有效帧均满足 revision > 返回值。
+    virtual std::uint64_t prepare_task_targets(const std::string& requested_track_id,
+                                               const std::vector<plane::common::GcsTarget>& target_history) = 0;
 
     /// nullopt 取消目标需求；空字符串表示自动选择，非空字符串指定航迹。
     virtual void set_required_gcs_target(std::optional<std::string> track_id) = 0;

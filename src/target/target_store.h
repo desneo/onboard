@@ -38,6 +38,8 @@ class TargetStore final : public plane::core::IModule, public TargetStoreApi {
     std::uint64_t gcs_target_revision() const override;
     GcsTargetUpdates gcs_target_updates_after(const std::string& track_id,
                                               std::uint64_t after_revision) const override;
+    std::uint64_t prepare_task_targets(const std::string& requested_track_id,
+                                       const std::vector<plane::common::GcsTarget>& target_history) override;
     void set_required_gcs_target(std::optional<std::string> track_id) override;
     void lock_required_gcs_target(const std::string& track_id) override;
 

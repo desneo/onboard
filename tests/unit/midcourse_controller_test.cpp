@@ -391,6 +391,35 @@ void test_task_history_accumulates_before_midcourse() {
         require(fixture.flight.velocity_calls == 0,
                 "进入 Midcourse 时任务内历史已经过期，不得初始化或下发控制");
     }
+    {
+        TimeoutFixture fixture;
+        // 任务前存在其他旧航迹缓存与同航迹旧缓存时，随任务预置 20 帧应立即可用且自动锁定不误判。
+        fixture.send("old-other-track", 0);
+        fixture.send("target", 19);
+        std::vector<plane::common::GcsTarget> seeded;
+        for (int index = 0; index < 20; ++index) seeded.push_back(target("target", index));
+        const auto start_rev = fixture.store.prepare_task_targets("", seeded);
+        fixture.begin("", start_rev);
+        fixture.running();
+        require(fixture.flight.velocity_calls == 1,
+                "预置 20 帧历史在自动锁定且存在任务前旧航迹时应首拍立即初始化并下发控制");
+        fixture.send("target", 20);
+        fixture.running();
+        require(fixture.flight.velocity_calls == 2, "预置 20 帧初始化后第 21 帧实时量测应继续推进控制");
+    }
+
+    {
+        TimeoutFixture fixture;
+        std::vector<plane::common::GcsTarget> partial;
+        for (int index = 0; index < 8; ++index) partial.push_back(target("target", index));
+        const auto start_rev = fixture.store.prepare_task_targets("target", partial);
+        fixture.begin("target", start_rev);
+        fixture.running();
+        require(fixture.flight.velocity_calls == 0, "预置历史不足 target_history_size 时不得提前初始化");
+        for (int index = 8; index < 20; ++index) fixture.send("target", index);
+        fixture.running();
+        require(fixture.flight.velocity_calls == 1, "预置 8 帧补齐剩余 12 帧实时数据后应立即初始化并下发控制");
+    }
 }
 
 void test_history_wait_uses_last_reception() {

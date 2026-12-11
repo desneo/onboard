@@ -41,6 +41,69 @@ void geo_point_from_json(const json& in, plane::common::GeoPoint& out) {
     out.altitude = number_or_default<float>(in, "altitude");
 }
 
+bool is_valid_gcs_target(const plane::common::GcsTarget& value) {
+    return !value.trackId.empty() && value.timestamp_ms > 0 && std::isfinite(value.geoPos.latitude) &&
+           std::isfinite(value.geoPos.longitude) && std::isfinite(value.geoPos.altitude) &&
+           std::isfinite(value.geoPos.height);
+}
+
+json to_json(const plane::common::GcsTarget& value) {
+    return json{{"trackId", value.trackId},
+                {"geoPos", to_json(value.geoPos)},
+                {"timestamp_ms", value.timestamp_ms}};
+}
+
+bool gcs_target_from_json(const json& in, plane::common::GcsTarget& out, std::string& error) {
+    if (!in.is_object()) {
+        error = "GcsTarget 载荷必须为 JSON 对象";
+        return false;
+    }
+    const auto& track_id = in.at("trackId");
+    const auto& geo_pos = in.at("geoPos");
+    const auto& timestamp = in.at("timestamp_ms");
+    if (!track_id.is_string() || !geo_pos.is_object() || !timestamp.is_number_integer()) {
+        error = "GcsTarget 缺少有效 trackId、timestamp_ms 或地理位置";
+        return false;
+    }
+    if (timestamp.is_number_unsigned() &&
+        timestamp.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        error = "GcsTarget.timestamp_ms 超出有效范围";
+        return false;
+    }
+    const auto& latitude = geo_pos.at("latitude");
+    const auto& longitude = geo_pos.at("longitude");
+    const auto& altitude = geo_pos.at("altitude");
+    if (!latitude.is_number() || !longitude.is_number() || !altitude.is_number()) {
+        error = "GcsTarget 缺少有效 trackId、timestamp_ms 或地理位置";
+        return false;
+    }
+    float height = 0.0F;
+    if (const auto height_it = geo_pos.find("height"); height_it != geo_pos.end() && !height_it->is_null()) {
+        if (!height_it->is_number()) {
+            error = "GcsTarget.geoPos.height 必须为有限数值";
+            return false;
+        }
+        height = height_it->get<float>();
+        if (!std::isfinite(height)) {
+            error = "GcsTarget.geoPos.height 必须为有限数值";
+            return false;
+        }
+    }
+    plane::common::GcsTarget value;
+    value.trackId = track_id.get<std::string>();
+    value.geoPos.latitude = latitude.get<double>();
+    value.geoPos.longitude = longitude.get<double>();
+    value.geoPos.height = height;
+    value.geoPos.altitude = altitude.get<float>();
+    value.timestamp_ms = timestamp.get<std::int64_t>();
+    if (!is_valid_gcs_target(value)) {
+        error = "GcsTarget 缺少有效 trackId、timestamp_ms 或地理位置";
+        return false;
+    }
+    out = std::move(value);
+    return true;
+}
+
 template <typename Enum>
 bool enum_from_string(const std::string& name, Enum& out) {
     const auto value = magic_enum::enum_cast<Enum>(name);
@@ -287,10 +350,24 @@ bool from_payload(const std::string& payload, plane::common::AgentInfo& out, std
 
 bool to_payload(const plane::common::TaskInfo& value, std::string& out, std::string& error) {
     try {
+        if (value.targetHistory.size() > plane::common::kTaskTargetHistoryMaxFrames) {
+            error = "TaskInfo.targetHistory 帧数超过上限 " +
+                    std::to_string(plane::common::kTaskTargetHistoryMaxFrames);
+            return false;
+        }
+        json target_history = json::array();
+        for (const auto& target : value.targetHistory) {
+            if (!is_valid_gcs_target(target)) {
+                error = "TaskInfo.targetHistory 包含非法 GcsTarget";
+                return false;
+            }
+            target_history.push_back(to_json(target));
+        }
         out = json{{"taskId", value.taskId},
                    {"taskCode", std::string(magic_enum::enum_name(value.taskCode))},
                    {"targetTrackId", value.targetTrackId},
-                   {"taskAction", std::string(magic_enum::enum_name(value.taskAction))}}
+                   {"taskAction", std::string(magic_enum::enum_name(value.taskAction))},
+                   {"targetHistory", std::move(target_history)}}
                   .dump();
         return true;
     } catch (const json::exception& e) {
@@ -302,17 +379,43 @@ bool to_payload(const plane::common::TaskInfo& value, std::string& out, std::str
 bool from_payload(const std::string& payload, plane::common::TaskInfo& out, std::string& error) {
     try {
         const json in = json::parse(payload);
-        out.taskId = in.at("taskId").get<std::string>();
+        if (!in.is_object()) {
+            error = "TaskInfo 载荷必须为 JSON 对象";
+            return false;
+        }
+        plane::common::TaskInfo value;
+        value.taskId = in.at("taskId").get<std::string>();
         const std::string task_code = in.at("taskCode").get<std::string>();
-        if (!enum_from_string(task_code, out.taskCode)) {
+        if (!enum_from_string(task_code, value.taskCode)) {
             error = "未知 TaskCode: " + task_code;
             return false;
         }
-        out.targetTrackId = in.value("targetTrackId", std::string{});
-        if (!enum_from_string(in.at("taskAction").get<std::string>(), out.taskAction)) {
+        value.targetTrackId = in.value("targetTrackId", std::string{});
+        if (!enum_from_string(in.at("taskAction").get<std::string>(), value.taskAction)) {
             error = "未知 TaskAction";
             return false;
         }
+        if (const auto history_it = in.find("targetHistory"); history_it != in.end()) {
+            if (!history_it->is_array()) {
+                error = "TaskInfo.targetHistory 必须为数组";
+                return false;
+            }
+            if (history_it->size() > plane::common::kTaskTargetHistoryMaxFrames) {
+                error = "TaskInfo.targetHistory 帧数超过上限 " +
+                        std::to_string(plane::common::kTaskTargetHistoryMaxFrames);
+                return false;
+            }
+            value.targetHistory.reserve(history_it->size());
+            for (const auto& item : *history_it) {
+                plane::common::GcsTarget target;
+                if (!gcs_target_from_json(item, target, error)) {
+                    error = "TaskInfo.targetHistory 元素非法: " + error;
+                    return false;
+                }
+                value.targetHistory.push_back(std::move(target));
+            }
+        }
+        out = std::move(value);
         return true;
     } catch (const json::exception& e) {
         error = e.what();
@@ -411,18 +514,24 @@ bool from_payload(const std::string& payload, plane::common::SystemParam& out, s
     }
 }
 
-bool from_payload(const std::string& payload, plane::common::GcsTarget& out, std::string& error) {
+bool to_payload(const plane::common::GcsTarget& value, std::string& out, std::string& error) {
     try {
-        const json in = json::parse(payload);
-        out.trackId = in.at("trackId").get<std::string>();
-        geo_point_from_json(in.at("geoPos"), out.geoPos);
-        out.timestamp_ms = in.at("timestamp_ms").get<decltype(out.timestamp_ms)>();
-        if (out.trackId.empty() || out.timestamp_ms <= 0 || !std::isfinite(out.geoPos.latitude) ||
-            !std::isfinite(out.geoPos.longitude) || !std::isfinite(out.geoPos.altitude)) {
+        if (!is_valid_gcs_target(value)) {
             error = "GcsTarget 缺少有效 trackId、timestamp_ms 或地理位置";
             return false;
         }
+        out = to_json(value).dump();
         return true;
+    } catch (const json::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
+bool from_payload(const std::string& payload, plane::common::GcsTarget& out, std::string& error) {
+    try {
+        const json in = json::parse(payload);
+        return gcs_target_from_json(in, out, error);
     } catch (const json::exception& e) {
         error = e.what();
         return false;

@@ -162,6 +162,7 @@ int main() {
     int task_count = 0;
     bool expected_flight_command_received = false;
     bool expected_task_received = false;
+    plane::common::TaskInfo latest_task_received;
     const PodState expected_pod_state{config.plane_id,
                                       "zhongke_d80",
                                       plane::common::SeekerType::TwoAxisGimbal,
@@ -262,6 +263,7 @@ int main() {
     bus.subscribe<ReceivedTask>(events::kTaskInfoReceived, [&](const ReceivedTask& request) {
         const auto& task = request.value;
         std::lock_guard<std::mutex> lock(mutex);
+        latest_task_received = task;
         expected_task_received = task.taskId == "task-1" && task.taskAction == plane::common::TaskAction::Stop;
         ++task_count;
     });
@@ -311,6 +313,30 @@ int main() {
         std::lock_guard<std::mutex> lock(mutex);
         require(expected_flight_command_received && expected_task_received && command_count == 1 && task_count == 1,
                 "飞行指令或任务未送达，或重传报文再次进入调度");
+    }
+    plane::common::TaskInfo seeded_task;
+    seeded_task.taskId = "task-seeded";
+    seeded_task.taskCode = plane::common::TaskCode::AntiUav;
+    seeded_task.targetTrackId = "track-seed";
+    seeded_task.taskAction = plane::common::TaskAction::Start;
+    for (std::size_t i = 0; i < plane::common::kTaskTargetHistoryMaxFrames; ++i) {
+        seeded_task.targetHistory.push_back(plane::common::GcsTarget{
+            "track-seed",
+            {32.1 + static_cast<double>(i) * 0.0001, 119.1, 20.0F, 90.0F},
+            1'800'000'000'000LL + static_cast<std::int64_t>(i) * 500LL});
+    }
+    std::string seeded_task_payload;
+    require(to_payload(seeded_task, seeded_task_payload, error), error);
+    const Message task_start_seeded{"task-sender", "task-seeded-msg", MessageType::TaskInfo, seeded_task_payload};
+    send_and_wait_for_ack(task_start_seeded);
+    send_and_wait_for_ack(task_start_seeded);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        require(task_count == 2 && latest_task_received.taskId == "task-seeded" &&
+                    latest_task_received.targetHistory.size() == plane::common::kTaskTargetHistoryMaxFrames &&
+                    latest_task_received.targetHistory.front().timestamp_ms == 1'800'000'000'000LL &&
+                    latest_task_received.targetHistory.back().timestamp_ms == 1'800'000'009'500LL,
+                "携带 targetHistory 的 TaskInfo 未正确送达或重传去重失效");
     }
     require(!store.gcs_link().connected, "没有 station liveliness 时业务报文错误更新地面站链路");
 
@@ -469,15 +495,15 @@ int main() {
                     camera.received_times[11] >= camera.received_times[10],
                 "吊舱指令单播、解码、去重或顺序有误");
         require(ack_ids == std::vector<std::string>{"command-message", "task-message", "command-message",
-                                                    "task-message", "self-check", "self-check", "zero-pitch",
-                                                    "zero-pitch", "zero-pitch", "zero-yaw", "lock-click-target",
-                                                    "lock-click-target", "auto-lock-target", "auto-lock-target",
-                                                    "unlock-target", "unlock-target",
+                                                    "task-message", "task-seeded-msg", "task-seeded-msg", "self-check",
+                                                    "self-check", "zero-pitch", "zero-pitch", "zero-pitch", "zero-yaw",
+                                                    "lock-click-target", "lock-click-target", "auto-lock-target",
+                                                    "auto-lock-target", "unlock-target", "unlock-target",
                                                     "enable-detection", "enable-detection", "disable-detection",
                                                     "disable-detection", "enable-electric-lock", "enable-electric-lock",
                                                     "disable-electric-lock", "disable-electric-lock", "angles"},
                 "飞行控制或吊舱指令回执有误");
-        require(command_count == 1 && task_count == 1, "吊舱操作误入飞行指令或任务流程");
+        require(command_count == 1 && task_count == 2, "吊舱操作误入飞行指令或任务流程");
         require(pod_states.back().planeId == expected_pod_state.planeId &&
                     pod_states.back().model == expected_pod_state.model &&
                     pod_states.back().seekerType == expected_pod_state.seekerType && pod_states.back().connected &&

@@ -240,6 +240,23 @@ struct MidcourseController::Impl {
         if (targets.empty()) {
             return false;
         }
+        std::vector<std::string> session_tracks;
+        session_tracks.reserve(targets.size());
+        for (const auto& target : targets) {
+            if (!target_store.gcs_target_updates_after(target.trackId, target_revision).history.empty()) {
+                session_tracks.push_back(target.trackId);
+            }
+        }
+        if (session_tracks.size() > 1) {
+            error = "targetTrackId 为空且当前靶机目标数不为 1";
+            return false;
+        }
+        if (session_tracks.size() == 1) {
+            locked_track_id = session_tracks.front();
+            target_store.lock_required_gcs_target(locked_track_id);
+            SPDLOG_INFO("中制导自动锁定唯一靶机目标: trackId={}", locked_track_id);
+            return true;
+        }
         if (targets.size() != 1) {
             error = "targetTrackId 为空且当前靶机目标数不为 1";
             return false;

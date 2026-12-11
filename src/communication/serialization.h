@@ -16,6 +16,7 @@ bool to_payload(const plane::common::PodCommand& value, std::string& out, std::s
 bool to_payload(const plane::common::PodState& value, std::string& out, std::string& error);
 bool to_payload(const plane::common::MidcourseState& value, std::string& out, std::string& error);
 bool to_payload(const plane::common::SystemParam& value, std::string& out, std::string& error);
+bool to_payload(const plane::common::GcsTarget& value, std::string& out, std::string& error);
 bool to_payload(const plane::common::Alert& value, std::string& out, std::string& error);
 bool to_payload(const plane::common::AgentInfo& value, std::string& out, std::string& error);
 bool to_payload(const plane::common::VehicleState& value, std::string& out, std::string& error);

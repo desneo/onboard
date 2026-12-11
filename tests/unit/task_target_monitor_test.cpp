@@ -733,6 +733,81 @@ void wait_target_missing_failure_and_restart(CapturedLogs& logs) {
             "新任务沿用了旧任务的超时结果、目标或计时起点");
 }
 
+void seeded_task_history_starts_midcourse_without_waiting() {
+    // 场景 1：飞机已在空中，TaskInfo 随带 20 帧 targetHistory 时应直接通过 WaitTarget 并立即输出 Offboard 设定值。
+    {
+        Fixture fixture(true, true);
+        const std::string track_id = "seeded-airborne-target";
+        plane::common::TaskInfo task;
+        task.taskId = "seeded-airborne";
+        task.taskCode = plane::common::TaskCode::AntiUav;
+        task.targetTrackId = track_id;
+        task.taskAction = plane::common::TaskAction::Start;
+        for (int index = 0; index < 20; ++index) {
+            plane::common::GcsTarget target;
+            target.trackId = track_id;
+            target.timestamp_ms = 5000 + index * 500;
+            target.geoPos.latitude = 30.01 + static_cast<double>(index) * 0.00001;
+            target.geoPos.longitude = 120.0;
+            target.geoPos.altitude = 50.0F;
+            task.targetHistory.push_back(target);
+        }
+        std::string error;
+        require(fixture.engine.start(12, task, error), "携带 20 帧历史的反无任务启动失败: " + error);
+        const auto deadline = Clock::now() + 2s;
+        while (fixture.flight.setpoint_calls.load() == 0 && Clock::now() < deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        require(fixture.flight.setpoint_calls.load() > 0,
+                "空中携带 20 帧预置历史启动任务后未立即进入中制导并下发控制");
+        require(!fixture.wait_for_result(), "预置历史中制导运行期间不应自行结束");
+        require(fixture.engine.abort(), "预置历史空中场景无法中止任务");
+    }
+
+    // 场景 2：地面起飞，TaskInfo 随带 10 帧 + 起飞期间收到 10 帧，起飞完成后应立即初始化中制导。
+    {
+        Fixture fixture(true, false);
+        const std::string track_id = "seeded-takeoff-target";
+        plane::common::TaskInfo task;
+        task.taskId = "seeded-takeoff";
+        task.taskCode = plane::common::TaskCode::AntiUav;
+        task.targetTrackId = track_id;
+        task.taskAction = plane::common::TaskAction::Start;
+        for (int index = 0; index < 10; ++index) {
+            plane::common::GcsTarget target;
+            target.trackId = track_id;
+            target.timestamp_ms = 10000 + index * 500;
+            target.geoPos.latitude = 30.01 + static_cast<double>(index) * 0.00001;
+            target.geoPos.longitude = 120.0;
+            target.geoPos.altitude = 50.0F;
+            task.targetHistory.push_back(target);
+        }
+        std::string error;
+        require(fixture.engine.start(13, task, error), "携带 10 帧历史的地面反无任务启动失败: " + error);
+        require(fixture.flight.wait_until_entered(), "地面任务未进入起飞等待");
+        for (int index = 10; index < 20; ++index) {
+            plane::common::GcsTarget target;
+            target.trackId = track_id;
+            target.timestamp_ms = 10000 + index * 500;
+            target.geoPos.latitude = 30.01 + static_cast<double>(index) * 0.00001;
+            target.geoPos.longitude = 120.0;
+            target.geoPos.altitude = 50.0F;
+            fixture.events.publish(plane::communication::events::kGcsTargetReceived, target);
+        }
+        fixture.flight.release_takeoff_successfully();
+        require(fixture.flight.wait_until_takeoff_observed(), "起飞成功后未观测到 Takeoff 模式");
+        fixture.flight.finish_takeoff();
+        const auto deadline = Clock::now() + 2s;
+        while (fixture.flight.setpoint_calls.load() == 0 && Clock::now() < deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        require(fixture.flight.setpoint_calls.load() > 0,
+                "预置 10 帧加起飞期 10 帧凑齐 20 帧后未立即初始化中制导并下发控制");
+        require(!fixture.wait_for_result(), "地面起飞衔接中制导期间不应自行结束");
+        require(fixture.engine.abort(), "预置历史起飞场景无法中止任务");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -744,6 +819,7 @@ int main() {
         arm_wait_and_failure(*logs);
         takeoff_wait_abort_and_replacement(*logs);
         takeoff_history_is_ready_on_midcourse_entry();
+        seeded_task_history_starts_midcourse_without_waiting();
         first_target_gates_midcourse(*logs);
         stale_first_target_waits_for_fresh_update(*logs);
         automatic_target_requires_unique_candidate(*logs);

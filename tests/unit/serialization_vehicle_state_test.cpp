@@ -90,6 +90,76 @@ int main() {
     const std::string no_timestamp = R"({"trackId":"old","geoPos":{"latitude":30,"longitude":120,"altitude":100}})";
     assert(!plane::communication::from_payload(no_timestamp, decoded_target, error));
 
+    const std::string null_latitude =
+        R"({"trackId":"bad-lat","geoPos":{"latitude":null,"longitude":120,"altitude":100},"timestamp_ms":1000})";
+    assert(!plane::communication::from_payload(null_latitude, decoded_target, error));
+    const std::string missing_altitude =
+        R"({"trackId":"bad-alt","geoPos":{"latitude":30,"longitude":120},"timestamp_ms":1000})";
+    assert(!plane::communication::from_payload(missing_altitude, decoded_target, error));
+
+    plane::common::GcsTarget encoded_target{
+        "target-roundtrip", {32.123456, 119.654321, 15.5F, 88.0F}, 1'800'000'001'000LL};
+    assert(plane::communication::to_payload(encoded_target, payload, error));
+    assert(plane::communication::from_payload(payload, decoded_target, error));
+    assert(decoded_target.trackId == encoded_target.trackId);
+    assert(decoded_target.timestamp_ms == encoded_target.timestamp_ms);
+    assert(decoded_target.geoPos.latitude == encoded_target.geoPos.latitude);
+    assert(decoded_target.geoPos.longitude == encoded_target.geoPos.longitude);
+    assert(decoded_target.geoPos.height == encoded_target.geoPos.height);
+    assert(decoded_target.geoPos.altitude == encoded_target.geoPos.altitude);
+
+    plane::common::TaskInfo decoded_task;
+    const std::string legacy_task_payload =
+        R"({"taskId":"t-legacy","taskCode":"AntiUav","targetTrackId":"track-1","taskAction":"Start"})";
+    assert(plane::communication::from_payload(legacy_task_payload, decoded_task, error));
+    assert(decoded_task.taskId == "t-legacy" && decoded_task.targetTrackId == "track-1" &&
+           decoded_task.taskAction == plane::common::TaskAction::Start && decoded_task.targetHistory.empty());
+
+    plane::common::TaskInfo task_with_history;
+    task_with_history.taskId = "t-history";
+    task_with_history.taskCode = plane::common::TaskCode::AntiUav;
+    task_with_history.targetTrackId = "track-20";
+    task_with_history.taskAction = plane::common::TaskAction::Start;
+    for (std::size_t i = 0; i < plane::common::kTaskTargetHistoryMaxFrames; ++i) {
+        task_with_history.targetHistory.push_back(plane::common::GcsTarget{
+            "track-20",
+            {32.0 + static_cast<double>(i) * 0.0001, 119.0, 20.0F, 100.0F + static_cast<float>(i)},
+            1'800'000'000'000LL + static_cast<std::int64_t>(i) * 500LL});
+    }
+    assert(plane::communication::to_payload(task_with_history, payload, error));
+    assert(plane::communication::from_payload(payload, decoded_task, error));
+    assert(decoded_task.taskId == "t-history" &&
+           decoded_task.targetHistory.size() == plane::common::kTaskTargetHistoryMaxFrames &&
+           decoded_task.targetHistory.front().timestamp_ms == 1'800'000'000'000LL &&
+           decoded_task.targetHistory.back().timestamp_ms == 1'800'000'009'500LL);
+
+    // TaskAction::Stop 若携带合法 targetHistory 数组仍允许解码，避免中止指令被拒收。
+    task_with_history.taskAction = plane::common::TaskAction::Stop;
+    assert(plane::communication::to_payload(task_with_history, payload, error));
+    assert(plane::communication::from_payload(payload, decoded_task, error));
+    assert(decoded_task.taskAction == plane::common::TaskAction::Stop &&
+           decoded_task.targetHistory.size() == plane::common::kTaskTargetHistoryMaxFrames);
+
+    // 超过 20 帧或类型/元素非法时拒绝编解码。
+    task_with_history.targetHistory.push_back(task_with_history.targetHistory.back());
+    assert(!plane::communication::to_payload(task_with_history, payload, error));
+    const std::string non_array_history =
+        R"({"taskId":"t-bad","taskCode":"AntiUav","targetTrackId":"track-1","taskAction":"Start","targetHistory":{}})";
+    assert(!plane::communication::from_payload(non_array_history, decoded_task, error));
+    const std::string invalid_item_history =
+        R"({"taskId":"t-bad","taskCode":"AntiUav","targetTrackId":"track-1","taskAction":"Start","targetHistory":[{"trackId":"","geoPos":{"latitude":30,"longitude":120,"altitude":50},"timestamp_ms":1000}]})";
+    assert(!plane::communication::from_payload(invalid_item_history, decoded_task, error));
+    std::string over_limit_history =
+        R"({"taskId":"t-over","taskCode":"AntiUav","targetTrackId":"track-1","taskAction":"Start","targetHistory":[)";
+    for (std::size_t i = 0; i <= plane::common::kTaskTargetHistoryMaxFrames; ++i) {
+        if (i > 0) over_limit_history += ",";
+        over_limit_history +=
+            R"({"trackId":"track-1","geoPos":{"latitude":30,"longitude":120,"altitude":50},"timestamp_ms":)" +
+            std::to_string(1000 + i) + "}";
+    }
+    over_limit_history += "]}";
+    assert(!plane::communication::from_payload(over_limit_history, decoded_task, error));
+
     for (const auto seeker_type : {plane::common::SeekerType::Unknown, plane::common::SeekerType::Strapdown,
                                    plane::common::SeekerType::TwoAxisGimbal}) {
         plane::common::PodState pod_source;

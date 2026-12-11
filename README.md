@@ -260,6 +260,8 @@ pgrep -a -x plane
 - `--no-presence`：跳过自身存活标记、`AgentInfo` 上报与查询响应，适用于独立单次查询或只读观测。
 - `--control-settle-ms <ms>`：建立订阅与存活标记后等待路由收敛再发送控制报文（默认 `0`，不改变重发或 `Ack` 语义）。
 - `--no-radar-udp`：关闭默认的 `0.0.0.0:7790` 雷达 UDP 监听入口。
+- `--task-target-history-repeat <n>`：下发 `--anti-uav` 时在 `TaskInfo.targetHistory` 中预置 `n`（`0`～`20`）帧合成目标历史。
+- `--radar-cache-frames <n>` / `--radar-cache-timeout-ms <ms>`：启用雷达 UDP 并下发 `--anti-uav` 时，先本地缓存满 `n`（`1`～`20`）帧经友机过滤的 `confirmed` 航迹（开战前不转发），满帧后随 `TaskInfo.targetHistory` 原子下发并持续转发后续实时 `GcsTarget`（等待超时默认 `30000` ms）。
 - `--listen-seconds <s>`：指令或任务发送后的额外监听秒数（`0` 表示持续运行）。
 
 ### 中末制导自动化验收与 PX4 末制导模拟

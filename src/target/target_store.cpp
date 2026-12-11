@@ -145,6 +145,78 @@ GcsTargetUpdates TargetStore::gcs_target_updates_after(const std::string& track_
     return result;
 }
 
+std::uint64_t TargetStore::prepare_task_targets(const std::string& requested_track_id,
+                                                const std::vector<plane::common::GcsTarget>& target_history) {
+    struct AcceptedTargetLog {
+        plane::common::GcsTarget target;
+        std::size_t history_size = 0;
+        std::uint64_t revision = 0;
+    };
+
+    std::uint64_t start_revision = 0;
+    std::vector<AcceptedTargetLog> accepted;
+    std::vector<std::string> warnings;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        start_revision = gcs_target_revision_;
+        if (!running_ || target_history.empty()) {
+            return start_revision;
+        }
+        const auto now = plane::core::now_ms();
+        const auto received_time = std::chrono::system_clock::now();
+        std::unordered_map<std::string, std::int64_t> batch_latest_timestamp;
+        accepted.reserve(target_history.size());
+        for (const auto& target : target_history) {
+            if (target.trackId.empty() || target.timestamp_ms <= 0) {
+                warnings.push_back(fmt::format("忽略非法 GCS 目标: trackId={} timestamp_ms={} geoPos={}",
+                                               target.trackId, target.timestamp_ms, geo_text(target.geoPos)));
+                continue;
+            }
+            if (!requested_track_id.empty() && target.trackId != requested_track_id) {
+                warnings.push_back(fmt::format(
+                    "忽略航迹不匹配的任务预置 GCS 目标: trackId={} targetTrackId={} timestamp_ms={} geoPos={}",
+                    target.trackId, requested_track_id, target.timestamp_ms, geo_text(target.geoPos)));
+                continue;
+            }
+            const auto batch_it = batch_latest_timestamp.find(target.trackId);
+            if (batch_it != batch_latest_timestamp.end() && target.timestamp_ms <= batch_it->second) {
+                warnings.push_back(fmt::format(
+                    "忽略乱序或重复 GCS 目标: trackId={} timestamp_ms={} latest.timestamp_ms={} geoPos={}",
+                    target.trackId, target.timestamp_ms, batch_it->second, geo_text(target.geoPos)));
+                continue;
+            }
+            auto& history = gcs_history_[target.trackId];
+            if (batch_it == batch_latest_timestamp.end()) {
+                // 本次任务随带的新历史时间轴替换该航迹任务前残留缓存，避免历史时间戳被旧缓存阻塞。
+                history.clear();
+            }
+            batch_latest_timestamp[target.trackId] = target.timestamp_ms;
+            auto& state = receptions_[target.trackId];
+            state.received_ms = now;
+            state.received_time = received_time;
+            gcs_latest_[target.trackId] = target;
+            const std::uint64_t revision = ++gcs_target_revision_;
+            history.push_back(TargetHistoryItem{target, revision, now});
+            if (history.size() > static_cast<std::size_t>(config_.midcourse_target_history_size)) {
+                history.pop_front();
+            }
+            accepted.push_back(AcceptedTargetLog{target, history.size(), revision});
+        }
+    }
+    if (!accepted.empty()) {
+        monitor_cv_.notify_all();
+    }
+    for (const auto& warning : warnings) {
+        SPDLOG_WARN("{}", warning);
+    }
+    for (const auto& item : accepted) {
+        SPDLOG_INFO("GCS 目标更新: trackId={} timestamp_ms={} history_size={} revision={} geoPos={}",
+                    item.target.trackId, item.target.timestamp_ms, item.history_size, item.revision,
+                    geo_text(item.target.geoPos));
+    }
+    return start_revision;
+}
+
 void TargetStore::set_required_gcs_target(std::optional<std::string> track_id) {
     {
         std::lock_guard<std::mutex> notice_lock(notice_mutex_);

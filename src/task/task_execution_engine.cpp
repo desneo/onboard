@@ -101,10 +101,6 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    task_context_.targetTrackId = task.targetTrackId;
-    task_context_.targetHistoryStartRevision = target_store_.gcs_target_revision();
-    command_context_.takeoffHeight_m = static_cast<float>(system_param_.current().safeHeight_m);
-
     const plane::flight_control::FlightStatus flight_status = flight_control_.flight_status();
     const std::vector<std::string> node_names = anti_uav_node_names(flight_status);
 
@@ -115,12 +111,16 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
         error = std::string("AntiUav 行为树创建失败: ") + e.what();
         return false;
     }
+    SPDLOG_INFO("AntiUav 任务已创建: taskId={} targetTrackId={} targetHistory.size={}", task.taskId,
+                task.targetTrackId.empty() ? "<自动>" : task.targetTrackId, task.targetHistory.size());
+    task_context_.targetTrackId = task.targetTrackId;
+    task_context_.targetHistoryStartRevision =
+        target_store_.prepare_task_targets(task.targetTrackId, task.targetHistory);
+    command_context_.takeoffHeight_m = static_cast<float>(system_param_.current().safeHeight_m);
     is_task_tree_ = true;
     target_store_.set_required_gcs_target(task.targetTrackId);
     target_requirement_active_ = true;
     launch_tree(execution_id, std::move(tree), "AntiUav", sequence_structure(node_names));
-    SPDLOG_INFO("AntiUav 任务已创建: taskId={} targetTrackId={}", task.taskId,
-                task.targetTrackId.empty() ? "<自动>" : task.targetTrackId);
     return true;
 }
 
