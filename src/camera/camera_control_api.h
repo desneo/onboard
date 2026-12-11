@@ -17,10 +17,21 @@ struct PodGimbalState {
     std::int64_t timestamp_ms = 0;
 };
 
-/// AntiUav 中制导生成的两轴绝对角度。Camera Control 转换为设备 SetAngles 指令。
+/// AntiUav 制导生成的两轴绝对角度。Camera Control 转换为设备 SetAngles 指令。
 struct TaskGimbalAngles {
     double yaw_deg = 0.0;
     double pitch_deg = 0.0;
+};
+
+/// 导引头轻量光学量测快照（度制，右正上正），供端到端制导低延迟消费。
+struct PodOpticalState {
+    bool connected = false;
+    bool tracking_valid = false;
+    double yaw_misalignment_deg = 0.0;
+    double pitch_misalignment_deg = 0.0;
+    std::optional<PodGimbalState> gimbal;
+    double sample_monotonic_s = 0.0;   ///< 仅在收到新有效导引头帧时更新（CLOCK_MONOTONIC 秒）
+    std::uint32_t frame_sequence = 0;  ///< 仅在收到新有效导引头帧时递增
 };
 
 class CameraControlApi {
@@ -34,6 +45,8 @@ class CameraControlApi {
     virtual void set_task_auto_lock_enabled(bool enabled) = 0;
     virtual std::optional<common::PodState> pod_state() const = 0;
     virtual std::optional<PodGimbalState> gimbal_state() const { return std::nullopt; }
+    /// 读取最新导引头光学跟踪与失调角轻量快照（含单调收帧时刻与递增帧序号）。
+    virtual PodOpticalState optical_state() const { return {}; }
     /// 当前是否存在有效吊舱遥测且导引头处于有效跟踪状态（跟踪有效=true）。
     virtual bool tracking_valid() const { return false; }
 

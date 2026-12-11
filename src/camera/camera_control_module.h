@@ -34,6 +34,7 @@ class CameraControlModule final : public plane::core::IModule, public CameraCont
     void set_task_auto_lock_enabled(bool enabled) override;
     std::optional<common::PodState> pod_state() const override;
     std::optional<PodGimbalState> gimbal_state() const override;
+    PodOpticalState optical_state() const override;
     bool tracking_valid() const override;
     void begin_task_gimbal_control() override;
     bool set_task_gimbal_angles(std::optional<TaskGimbalAngles> angles) override;
@@ -60,6 +61,7 @@ class CameraControlModule final : public plane::core::IModule, public CameraCont
     PodFrame latest_raw_frame_;
     PodFieldsDecoder fields_decoder_ = nullptr;
     std::optional<PodGimbalState> gimbal_state_;
+    PodOpticalState optical_state_;
     bool tracking_valid_ = false;
     std::string control_error_;
     std::deque<ReceivedCommand> commands_;

@@ -15,6 +15,7 @@
 #include "task/nodes/adjust_height_node.h"
 #include "task/nodes/arm_node.h"
 #include "task/nodes/disarm_node.h"
+#include "task/nodes/e2e_node.h"
 #include "task/nodes/hover_node.h"
 #include "task/nodes/land_node.h"
 #include "task/nodes/midcourse_node.h"
@@ -57,7 +58,8 @@ TaskExecutionEngine::TaskExecutionEngine(plane::core::EventBus& event_bus, const
       system_param_(system_param),
       target_store_(target_store),
       camera_control_(camera_control),
-      midcourse_controller_(event_bus, config, flight_control, state_store, target_store, camera_control) {}
+      midcourse_controller_(event_bus, config, flight_control, state_store, target_store, camera_control),
+      e2e_controller_(config, flight_control, state_store, target_store, camera_control) {}
 
 TaskExecutionEngine::~TaskExecutionEngine() { halt_tree(); }
 
@@ -102,7 +104,8 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
     }
     std::lock_guard<std::mutex> lock(mutex_);
     const plane::flight_control::FlightStatus flight_status = flight_control_.flight_status();
-    const std::vector<std::string> node_names = anti_uav_node_names(flight_status);
+    const auto guidance_mode = config_.anti_uav_guidance_mode;
+    const std::vector<std::string> node_names = anti_uav_node_names(flight_status, guidance_mode);
 
     BT::Tree tree;
     try {
@@ -111,13 +114,15 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
         error = std::string("AntiUav 行为树创建失败: ") + e.what();
         return false;
     }
-    SPDLOG_INFO("AntiUav 任务已创建: taskId={} targetTrackId={} targetHistory.size={}", task.taskId,
+    SPDLOG_INFO("AntiUav 任务已创建: taskId={} guidance_mode={} targetTrackId={} targetHistory.size={}", task.taskId,
+                plane::core::anti_uav_guidance_mode_name(guidance_mode),
                 task.targetTrackId.empty() ? "<自动>" : task.targetTrackId, task.targetHistory.size());
     task_context_.targetTrackId = task.targetTrackId;
     task_context_.targetHistoryStartRevision =
         target_store_.prepare_task_targets(task.targetTrackId, task.targetHistory);
     command_context_.takeoffHeight_m = static_cast<float>(system_param_.current().safeHeight_m);
     is_task_tree_ = true;
+    is_e2e_task_tree_ = (guidance_mode == plane::core::AntiUavGuidanceMode::E2e);
     target_store_.set_required_gcs_target(task.targetTrackId);
     target_requirement_active_ = true;
     launch_tree(execution_id, std::move(tree), "AntiUav", sequence_structure(node_names));
@@ -150,6 +155,7 @@ bool TaskExecutionEngine::start_command(std::uint64_t execution_id, const plane:
         return false;
     }
     is_task_tree_ = false;
+    is_e2e_task_tree_ = false;
     launch_tree(execution_id, std::move(tree), std::string("cmd-") + std::string(magic_enum::enum_name(command.type)),
                 sequence_structure(node_names));
     SPDLOG_INFO("指令行为树已创建: currentBehaviorTree={} commandId={}", current_tree_name_, command.commandId);
@@ -209,6 +215,8 @@ BT::Tree TaskExecutionEngine::build_task_tree(const std::vector<std::string>& no
     factory.registerNodeType<MidcourseNode>("Midcourse", &flight_control_, &state_store_, &config_, &task_context_,
                                             &midcourse_controller_);
     factory.registerNodeType<TerminalGuidanceNode>("TerminalGuidance", &flight_control_, &state_store_, &config_);
+    factory.registerNodeType<E2eNode>("E2e", &flight_control_, &state_store_, &config_, &task_context_,
+                                      &e2e_controller_);
 
     auto subtree = std::make_shared<BT::Tree::Subtree>();
     subtree->blackboard = BT::Blackboard::create();
@@ -353,6 +361,10 @@ void TaskExecutionEngine::tick_loop() {
 }
 
 void TaskExecutionEngine::publish_progress(const std::string& node) {
+    if (is_e2e_task_tree_ && node == "E2e") {
+        // 进入 E2e 阶段后允许雷达断更由光学与内部世界模型接续，不再输出 2 秒缺目标刷屏提示。
+        cancel_target_requirement();
+    }
     TaskProgress progress;
     progress.execution_id = execution_id_;
     progress.currentBehaviorTree = current_tree_name_;
@@ -382,6 +394,12 @@ void TaskExecutionEngine::finish(plane::common::TaskStatus status, const std::st
 }
 
 void TaskExecutionEngine::cleanup_control() {
+    if (is_task_tree_ && is_e2e_task_tree_) {
+        e2e_controller_.stop();
+        camera_control_.set_task_auto_lock_enabled(false);
+        flight_control_.clear_offboard();
+        return;
+    }
     if (is_task_tree_) {
         std::string error;
         const auto status_before_stop = flight_control_.terminal_guidance_status();
@@ -434,6 +452,7 @@ void TaskExecutionEngine::cleanup_control() {
         return;
     }
     midcourse_controller_.stop();
+    e2e_controller_.stop();
     flight_control_.clear_offboard();
 }
 

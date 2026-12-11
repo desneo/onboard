@@ -148,6 +148,10 @@ PodTelemetry decode_shared_fast(const PodFrame& frame, Variant variant) {
         result.auto_lock_enabled = (mode == 3);
     }
     result.tracking_valid = tracking;
+    if (tracking) {
+        result.pitch_misalignment_deg = read_i16(frame, 17) / 100.0;
+        result.yaw_misalignment_deg = read_i16(frame, 19) / 100.0;
+    }
     return result;
 }
 
@@ -1200,6 +1204,10 @@ class ZhongkeD80Driver final : public MovingPodDriver {
         set_measurement(telemetry, read_i16(frame, 14) / 100.0, read_i16(frame, 12) / 100.0,
                         read_i16(frame, 24) / 100.0, read_i16(frame, 22) / 100.0);
         telemetry.tracking_valid = (frame[2] & 0x04) != 0;
+        if (telemetry.tracking_valid) {
+            telemetry.pitch_misalignment_deg = read_i16(frame, 8) / 20.0;
+            telemetry.yaw_misalignment_deg = read_i16(frame, 6) / 20.0;
+        }
         telemetry.fields_decoder = &ZhongkeD80Driver::decode_fields;
         return telemetry;
     }

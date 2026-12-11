@@ -278,6 +278,22 @@ void test_aisheng() {
     require(follow_sample && std::get<std::string>(follow_sample->fields.at("活动镜头")) == "长焦" &&
                 std::get<std::string>(follow_sample->fields.at("伺服状态")) == "随动",
             "艾晟长焦镜头或随动伺服状态解码错误");
+    {
+        auto tracking_frame = aisheng_telemetry(false, 0, 0, /*lens=*/1, /*servo_override=*/6);
+        tracking_frame[4] |= 0x01;
+        const auto raw_pitch_mis = static_cast<std::uint16_t>(static_cast<std::int16_t>(-125));
+        const auto raw_yaw_mis = static_cast<std::uint16_t>(static_cast<std::int16_t>(235));
+        tracking_frame[17] = static_cast<std::uint8_t>(raw_pitch_mis & 0xFF);
+        tracking_frame[18] = static_cast<std::uint8_t>((raw_pitch_mis >> 8) & 0xFF);
+        tracking_frame[19] = static_cast<std::uint8_t>(raw_yaw_mis & 0xFF);
+        tracking_frame[20] = static_cast<std::uint8_t>((raw_yaw_mis >> 8) & 0xFF);
+        seal(tracking_frame, 3);
+        transport.incoming.push_back(tracking_frame);
+        const auto fast_sample = driver.tick(now + 11ms, /*include_fields=*/false);
+        require(fast_sample && fast_sample->tracking_valid && fast_sample->pitch_misalignment_deg == -1.25 &&
+                    fast_sample->yaw_misalignment_deg == 2.35,
+                "艾晟 D75 快速解码失调角错误");
+    }
     const PodCommand follow_angles{PodCommandType::SetAngles, 0.0, 0.0, 10.0, -5.0};
     require(driver.apply(follow_angles, now + 12ms, fixture.error), "艾晟随动状态下拒绝角度控制");
     require_aisheng_command(transport, 0, 0x90, static_cast<std::uint16_t>(static_cast<std::int16_t>(-500)), 1000,
@@ -808,6 +824,7 @@ void test_zhongke() {
                 telemetry->gimbal->yaw_rate_deg_s == 2.5 &&
                 std::get<double>(telemetry->fields.at("俯仰失调角（°）")) == -1.0 &&
                 std::get<double>(telemetry->fields.at("偏航失调角（°）")) == 2.0 &&
+                telemetry->pitch_misalignment_deg == -1.0 && telemetry->yaw_misalignment_deg == 2.0 &&
                 std::get<bool>(telemetry->fields.at("自检完成")) &&
                 std::get<bool>(telemetry->fields.at("目标自动提示")) &&
                 std::get<bool>(telemetry->fields.at("电锁模式")) && telemetry->tracking_valid &&

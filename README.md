@@ -1,6 +1,6 @@
 # plane
 
-`plane` 是面向 PX4 飞控的 C++17 机载飞行控制与反无人机中末制导协同程序，运行于 Ubuntu 22.04（支持 `x86_64` 与 `ARM64`，首要硬件平台为 RK3588）。程序在单进程内集成飞控遥测与指令控制（MAVSDK）、吊舱/导引头控制与原始状态帧转发、行为树任务仲裁与中末制导交班编排，以及基于 Zenoh 的地面站与机间通信。
+`plane` 是面向 PX4 飞控的 C++17 机载飞行控制与反无人机自主制导协同程序，运行于 Ubuntu 22.04（支持 `x86_64` 与 `ARM64`，首要硬件平台为 RK3588）。程序在单进程内集成飞控遥测与指令控制（MAVSDK）、吊舱/导引头控制与原始状态帧转发、行为树任务仲裁、两阶段中末制导交班编排与并行的端到端（`E2e`）`60 Hz` 闭环制导，以及基于 Zenoh 的地面站与机间通信。
 
 ## 文档导航
 
@@ -39,6 +39,8 @@ docs/                 需求规格、架构规范、测试方法与吊舱协议�
 - 公共导引头硬件参数目录：`../common/config/seekers`（CMake 变量 `PLANE_COMMON_SEEKERS_DIR`，构建打包时自动复制全部 `*.ini` 至 `build/plane/config/seekers/`）
 - 中制导算法动态库：`../algorithm/midcourse_alg/build/libmidcourse_alg.so`（CMake 变量 `PLANE_MIDCOURSE_ALG_LIBRARY`，可提供预编译产物或从同级 `../algorithm/midcourse_alg` 仓库交叉构建）
 - 中制导算法与平台共享配置：`../algorithm/midcourse_alg/config/midcourse_algorithm.ini`（CMake 变量 `PLANE_MIDCOURSE_ALG_CONFIG`）
+- 端到端反无算法动态库：`../algorithm/e2e_alg/build/libe2e_alg.so`（CMake 变量 `PLANE_E2E_ALG_LIBRARY`，可提供预编译产物或从同级 `../algorithm/e2e_alg` 仓库交叉构建）
+- 端到端反无算法配置与模型目录：`../algorithm/e2e_alg/config` 与 `../algorithm/e2e_alg/models`（CMake 变量 `PLANE_E2E_ALG_CONFIG_DIR`、`PLANE_E2E_ALG_MODELS_DIR`，构建打包时自动分发至 `build/plane/config/e2e/{config,models}/`）
 - 预编译第三方库根目录：`../../../3rdparty/common`（CMake 变量 `PLANE_3RDPARTY_DIR`，按目标架构自动匹配 `arm64/ubuntu22.04` 或 `x64/ubuntu22.04`，包含 MAVSDK、Zenoh `zenohc`/`zenohcxx`、BehaviorTree.CPP、Standalone Asio、eventpp、GeographicLib、spdlog、fmt、nlohmann-json、magic_enum）
 
 通过 `PLANE_MIDCOURSE_ALG_LIBRARY` 或 `PLANE_MIDCOURSE_ALG_CONFIG` 覆盖路径时，打包脚本会同步收集指定路径下的算法动态库与配置文件。算法库与机载程序须使用同一版本的 `common_include/algorithm/midcourse_alg.h`，公共接口变更后须先重新构建算法库。SONAME 分发与依赖链接红线见 [`docs/ARCHITECTURE.md#72-依赖规范`](docs/ARCHITECTURE.md#72-依赖规范)。
@@ -53,10 +55,18 @@ cmake -S ../algorithm/midcourse_alg -B ../algorithm/midcourse_alg/build \
   -DMIDCOURSE_BUILD_PYTHON=OFF
 cmake --build ../algorithm/midcourse_alg/build -j
 
-# 2. 交叉构建机载程序并自动组装 build/plane/ 独立运行包（ARM64）
+# 2. 前置交叉构建端到端反无算法动态库（ARM64；若已提供匹配的预编译 .so 可跳过）
+cmake -S ../algorithm/e2e_alg -B ../algorithm/e2e_alg/build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=../algorithm/e2e_alg/cmake/toolchains/aarch64-linux-gnu.cmake \
+  -DE2E_ALG_BUILD_PYTHON=OFF
+cmake --build ../algorithm/e2e_alg/build --target e2e_alg -j
+
+# 3. 交叉构建机载程序并自动组装 build/plane/ 独立运行包（ARM64）
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++ \
-  -DPLANE_MIDCOURSE_ALG_LIBRARY=../algorithm/midcourse_alg/build/libmidcourse_alg.so
+  -DPLANE_MIDCOURSE_ALG_LIBRARY=../algorithm/midcourse_alg/build/libmidcourse_alg.so \
+  -DPLANE_E2E_ALG_LIBRARY=../algorithm/e2e_alg/build/libe2e_alg.so
 cmake --build build -j
 
 # 对已有构建目录手动重新组装独立运行包
@@ -66,8 +76,8 @@ cmake --build build -j
 构建完成后自动生成可整体拷贝分发的 ARM64 独立运行目录 `build/plane/`（主程序 `RPATH` 设为 `$ORIGIN/lib`），包内组成如下：
 
 - 根目录：`plane` 主程序、`README.md`、`runplane.sh`、`stopplane.sh`、`install-plane-service.sh`
-- `config/`：`plane.ini`、`zenoh.json5`、`profiles/*.ini`、`seekers/*.ini`
-- `lib/`：`libmidcourse_alg.so`、`midcourse_algorithm.ini` 以及 `/lib`、`/usr/lib` 之外的项目与第三方运行动态库（系统基础运行库由目标板 Ubuntu 22.04 提供）
+- `config/`：`plane.ini`、`zenoh.json5`、`profiles/*.ini`、`seekers/*.ini`、`e2e/{config,models}/*`
+- `lib/`：`libmidcourse_alg.so`、`libe2e_alg.so.2`（含 `libe2e_alg.so` 链接）、`midcourse_algorithm.ini` 以及 `/lib`、`/usr/lib` 之外的项目与第三方运行动态库（系统基础运行库由目标板 Ubuntu 22.04 提供）
 
 ## 运行与停止
 
@@ -165,7 +175,8 @@ pgrep -a -x plane
 | `behavior_tree.mission_start_timeout_ms` | `3000` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |
 | `behavior_tree.height_adjust_tolerance_m` | `1.0` | `1.0` | 航线开始前相对高度调整的到达容差（m） |
 | `safety.alert_voltage_threshold_v` | `21.0` | `21.0` | 实机电池低电压告警阈值（V；命中 SITL 端口时自动禁用） |
-| `midcourse.target_history_size` | 必填（`5`～`30`） | `20` | 单航迹缓存帧数及本次 `AntiUav` 任务初始化所需的严格递增有效雷达帧数 |
+| `anti-uav.guidance_mode` | `midcourse` | `midcourse` | 反无任务制导分支（仅支持 `midcourse` 两阶段方案或 `e2e` 端到端方案，重启生效） |
+| `midcourse.target_history_size` | 必填（`5`～`30`） | `20` | 单航迹缓存帧数及两阶段 `AntiUav` 中制导初始化所需的严格递增有效雷达帧数 |
 | `midcourse.init_timeout_ms` | `30000` | `30000` | 进入中制导节点后等待集齐 `target_history_size` 帧雷达历史的超时（ms） |
 | `midcourse.target_timeout_ms` | 必填（正整数） | `5000` | `WaitTarget` 首帧门控及中制导阶段当前目标连续无有效更新的失败超时（ms） |
 | `midcourse.handover_signal` | `handover_ready` | `following` | 触发导引头自动锁定、交接提示及交班判定的算法信号（`handover_ready` 或 `following`） |
@@ -175,6 +186,13 @@ pgrep -a -x plane
 | `terminal_guidance.start_timeout_ms` | `200` | `200` | 首次下发 `Start` 后等待飞控进入 `Striking` 的确认超时（ms，正整数） |
 | `terminal_guidance.status_timeout_ms` | `1000` | `1000` | `Striking` 期间允许的最大状态接收间隔（ms，正整数） |
 | `terminal_guidance.stop_timeout_ms` | `200` | `200` | 退出清理时按 `50 ms` 周期重发 `Stop` 的最大等待时间（ms，正整数） |
+| `e2e.config_file` | `config/e2e/config/e2e.json` | `config/e2e/config/e2e.json` | 端到端制导算法唯一顶层装配 JSON 路径（`guidance_mode=e2e` 或显式配置时启动期校验可读） |
+| `e2e.auto_track_distance_m` | `200.0` | `200.0` | 靶机与本机水平大地线距离小于该阈值（m，有限正数）时开启导引头自动跟踪（`AutoLockTarget`） |
+| `e2e.timeout_ms` | `300000` | `300000` | 进入 `E2e` 制导阶段后的最长允许运行时间（ms，正整数，默认 5 分钟），超时切回 `Hold` 并判任务失败 |
+| `e2e.warmup_duration_ms` | `2000` | `2000` | `E2e` 切入 `Active` 闭环追击前的 `Warmup` 悬停预热时长（ms，正整数） |
+| `e2e.v_max_m_s` | `40.0` | `40.0` | `E2e` 闭环追击最大速度上限（m/s，合法范围 `18.0`～`65.0`） |
+| `e2e.gaze_assist_enable` | `true` | `true` | 两轴吊舱是否启用 `E2e` 预锁凝视辅助指向（真实光学跟踪有效后自动交权停发） |
+| `e2e.caged_pitch_deg` | `-52.0` | `-52.0` | 两轴吊舱 `E2e` `Warmup` 阶段待命固定俯仰角（deg，合法范围 `-90.0`～`90.0`） |
 
 ### 机群部署预置（`config/profiles/*.ini`）
 
@@ -221,6 +239,7 @@ pgrep -a -x plane
 | 随包配置文件 | 关键参数与作用 |
 | --- | --- |
 | `lib/midcourse_algorithm.ini` | `[midcourse_algorithm]` 节集中维护平台速度/指令加速度限幅、质量与最大推力标定、`control_output_mode`（`Velocity`/`VelocityAcceleration`/`Attitude`，随包 `Velocity`）、`target_invalid_grace_s`、捕获窗与交班几何、代价搜索、重规划、交班点平滑、轨迹跟踪、初始高度恢复、跟随段、`handover_ready` 判据，以及固定为 `false` 的 `enable_internal_terminal_confirmation`（调用周期 `update_dt_s` 由机载按行为树频率传入覆盖） |
+| `config/e2e/config/e2e.json` | 端到端制导四维正交装配入口（`policy` × `aircraft` × `seeker` × `safety`），默认指向 `policy/v18_1_rc1.json`（配套 `config/e2e/models/v18_1_rc1.e2ewgt`，另随包提供 `v17_3c.json` 与 `v17_3c_champion.e2ewgt`）、`aircraft/gazebo_5kg.json`、`"aisheng-d75"`（原生读取 `config/seekers/<model>.ini`）与 `safety/standard.json`；`seeker` 须与本机部署预置 `pod_model` 一致 |
 | `config/zenoh.json5` | 保留 Zenoh `peer` 模式、组播发现与 gossip，设置 `transport.unicast.open_timeout = 2000`（ms）限制单次 TCP 主动建链等待时间（失败后按默认策略重试，不改变 `station/liveliness` 链路状态与业务 `Ack` 超时） |
 
 脱机配置与排障红线：

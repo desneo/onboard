@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 组装 build/plane 独立运行目录（供 CMake 构建时自动调用）。
-# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs] [midcourse_alg_config] [seeker_config_dir]
+# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs] [midcourse_alg_config] [seeker_config_dir] [e2e_alg_library] [e2e_alg_config_dir] [e2e_alg_models_dir]
 set -euo pipefail
 
 BUILD_DIR="${1:?需要 build 目录}"
@@ -9,10 +9,33 @@ MIDCOURSE_ALG_LIB="${3:?需要构建使用的中制导算法库路径}"
 EXTRA_LIB_DIRS="${4:-}"
 MIDCOURSE_ALG_CONFIG="${5:-$(dirname "${MIDCOURSE_ALG_LIB}")/../config/midcourse_algorithm.ini}"
 SEEKER_CONFIG_DIR="${6:-${ROOT}/../common/config/seekers}"
+E2E_ALG_LIB="${7:-${ROOT}/../algorithm/e2e_alg/build/libe2e_alg.so}"
+E2E_ALG_CONFIG_DIR="${8:-${ROOT}/../algorithm/e2e_alg/config}"
+E2E_ALG_MODELS_DIR="${9:-${ROOT}/../algorithm/e2e_alg/models}"
 PLANE_DIR="${BUILD_DIR}/plane"
 
 if [ ! -f "${MIDCOURSE_ALG_CONFIG}" ]; then
   echo "未找到中制导算法配置文件: ${MIDCOURSE_ALG_CONFIG}" >&2
+  exit 1
+fi
+
+if [ ! -f "${E2E_ALG_LIB}" ]; then
+  echo "未找到端到端算法库: ${E2E_ALG_LIB}" >&2
+  exit 1
+fi
+if [ ! -f "${E2E_ALG_CONFIG_DIR}/e2e.json" ]; then
+  echo "未找到端到端算法配置文件: ${E2E_ALG_CONFIG_DIR}/e2e.json" >&2
+  exit 1
+fi
+if [ ! -d "${E2E_ALG_MODELS_DIR}" ]; then
+  echo "未找到端到端算法模型目录: ${E2E_ALG_MODELS_DIR}" >&2
+  exit 1
+fi
+shopt -s nullglob
+E2E_MODEL_FILES=("${E2E_ALG_MODELS_DIR}/"*.e2ewgt)
+shopt -u nullglob
+if [ "${#E2E_MODEL_FILES[@]}" -eq 0 ]; then
+  echo "端到端算法模型目录为空（缺少 *.e2ewgt）: ${E2E_ALG_MODELS_DIR}" >&2
   exit 1
 fi
 
@@ -33,7 +56,8 @@ if [ ! -x "${PLANE_DIR}/plane" ]; then
   exit 1
 fi
 
-mkdir -p "${PLANE_DIR}/config/profiles" "${PLANE_DIR}/config/seekers" "${PLANE_DIR}/lib"
+mkdir -p "${PLANE_DIR}/config/profiles" "${PLANE_DIR}/config/seekers" "${PLANE_DIR}/config/e2e/config" \
+  "${PLANE_DIR}/config/e2e/models" "${PLANE_DIR}/lib"
 
 # 部署说明：随独立运行目录分发，部署端无需依赖源码树即可完成配置和启停。
 install -m 0644 "${ROOT}/README.md" "${PLANE_DIR}/README.md"
@@ -53,6 +77,17 @@ rm -f -- "${PLANE_DIR}/config/plane.conf" "${PLANE_DIR}/config/gimbal.ini" "${PL
 install -m 0644 "${SEEKER_INI_FILES[@]}" "${PLANE_DIR}/config/seekers/"
 install -m 0644 "${ROOT}/config/zenoh.json5" "${PLANE_DIR}/config/zenoh.json5"
 install -m 0644 "${ROOT}/config/profiles/"*.ini "${PLANE_DIR}/config/profiles/"
+
+# 端到端算法配置与模型权重：目录层级保持 config/e2e/{config,models}，
+# 使 policy/*.json 相对 ../../models/*.e2ewgt 与 seeker 相对 ../../seekers/<model>.ini 天然闭合。
+rm -rf -- "${PLANE_DIR}/config/e2e"
+mkdir -p "${PLANE_DIR}/config/e2e/config" "${PLANE_DIR}/config/e2e/models"
+(cd "${E2E_ALG_CONFIG_DIR}" && find . -type f -name '*.json' | while IFS= read -r rel; do
+  rel="${rel#./}"
+  mkdir -p "${PLANE_DIR}/config/e2e/config/$(dirname "${rel}")"
+  install -m 0644 "${E2E_ALG_CONFIG_DIR}/${rel}" "${PLANE_DIR}/config/e2e/config/${rel}"
+done)
+install -m 0644 "${E2E_MODEL_FILES[@]}" "${PLANE_DIR}/config/e2e/models/"
 
 READELF_BIN=""
 for candidate in readelf aarch64-linux-gnu-readelf; do
@@ -87,6 +122,7 @@ if [ -n "${EXTRA_LIB_DIRS}" ]; then
   done
 fi
 append_search_dir "$(dirname "${MIDCOURSE_ALG_LIB}")"
+append_search_dir "$(dirname "${E2E_ALG_LIB}")"
 
 if [ -n "${READELF_BIN}" ]; then
   while IFS= read -r rpath_entry; do
@@ -136,7 +172,7 @@ done
 
 # 交叉编译场景下宿主机 ldd 无法解析目标架构 ELF，补充按 readelf DT_NEEDED 收集私有库。
 if [ -n "${READELF_BIN}" ] && [ "${#SEARCH_DIRS[@]}" -gt 0 ]; then
-  declare -a ELF_QUEUE=("${PLANE_DIR}/plane" "${MIDCOURSE_ALG_LIB}")
+  declare -a ELF_QUEUE=("${PLANE_DIR}/plane" "${MIDCOURSE_ALG_LIB}" "${E2E_ALG_LIB}")
   declare -A SCANNED_ELFS=()
   idx=0
   while [ "${idx}" -lt "${#ELF_QUEUE[@]}" ]; do
@@ -173,6 +209,16 @@ cp -a "${LIB_STAGE}/private/." "${PLANE_DIR}/lib/"
 # 按 SONAME 分发构建时链接的算法库及配套算法参数 INI，保证与公共接口匹配。
 install -m 0644 "${MIDCOURSE_ALG_LIB}" "${PLANE_DIR}/lib/libmidcourse_alg.so"
 install -m 0644 "${MIDCOURSE_ALG_CONFIG}" "${PLANE_DIR}/lib/midcourse_algorithm.ini"
+E2E_SONAME=""
+if [ -n "${READELF_BIN}" ]; then
+  E2E_SONAME="$(LC_ALL=C "${READELF_BIN}" -d "${E2E_ALG_LIB}" 2>/dev/null \
+    | sed -n 's/.*(SONAME).*Library soname: \[\(.*\)\].*/\1/p' | head -n 1 || true)"
+fi
+E2E_TARGET_NAME="${E2E_SONAME:-libe2e_alg.so}"
+install -m 0644 "${E2E_ALG_LIB}" "${PLANE_DIR}/lib/${E2E_TARGET_NAME}"
+if [ "${E2E_TARGET_NAME}" != "libe2e_alg.so" ]; then
+  ln -sfn "${E2E_TARGET_NAME}" "${PLANE_DIR}/lib/libe2e_alg.so"
+fi
 
 rm -f "${LDD_SNAPSHOT}"
 rm -rf -- "${LIB_STAGE}"

@@ -39,15 +39,20 @@ std::vector<std::string> command_node_names(plane::common::CommandType type,
     return {};
 }
 
-std::vector<std::string> anti_uav_node_names(const plane::flight_control::FlightStatus& flight_status) {
+std::vector<std::string> anti_uav_node_names(const plane::flight_control::FlightStatus& flight_status,
+                                             plane::core::AntiUavGuidanceMode guidance_mode) {
     std::vector<std::string> nodes;
     if (!flight_status.in_air) {
         if (!flight_status.armed) nodes.emplace_back("Arm");
         nodes.emplace_back("Takeoff");
     }
     nodes.emplace_back("WaitTarget");
-    nodes.emplace_back("Midcourse");
-    nodes.emplace_back("TerminalGuidance");
+    if (guidance_mode == plane::core::AntiUavGuidanceMode::E2e) {
+        nodes.emplace_back("E2e");
+    } else {
+        nodes.emplace_back("Midcourse");
+        nodes.emplace_back("TerminalGuidance");
+    }
     return nodes;
 }
 

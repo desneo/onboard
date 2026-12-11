@@ -44,6 +44,30 @@ int parse_positive_int(std::string_view value) {
     return result.ec == std::errc{} && result.ptr == end && number > 0 ? number : 0;
 }
 
+bool parse_finite_double(const std::string& value, double& out) {
+    if (value.empty()) {
+        return false;
+    }
+    try {
+        std::size_t consumed = 0;
+        const double parsed = std::stod(value, &consumed);
+        if (consumed != value.size() || !std::isfinite(parsed)) {
+            return false;
+        }
+        out = parsed;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void require_readable_file(const std::string& path, std::string_view label) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        throw std::runtime_error("读取" + std::string(label) + "失败: path=" + path + " 无法打开文件");
+    }
+}
+
 std::vector<std::string> get_local_ipv4_addresses() {
     ifaddrs* interfaces = nullptr;
     if (getifaddrs(&interfaces) != 0) {
@@ -353,6 +377,7 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"behavior_tree.mission_start_timeout_ms", "bt_mission_start_timeout_ms"},
         {"behavior_tree.height_adjust_tolerance_m", "bt_height_adjust_tolerance_m"},
         {"safety.alert_voltage_threshold_v", "alert_voltage_threshold_v"},
+        {"anti-uav.guidance_mode", "anti_uav_guidance_mode"},
         {"midcourse.init_timeout_ms", "midcourse_init_timeout_ms"},
         {"midcourse.target_history_size", "midcourse_target_history_size"},
         {"midcourse.target_timeout_ms", "midcourse_target_timeout_ms"},
@@ -363,6 +388,13 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"terminal_guidance.start_timeout_ms", "terminal_guidance_start_timeout_ms"},
         {"terminal_guidance.status_timeout_ms", "terminal_guidance_status_timeout_ms"},
         {"terminal_guidance.stop_timeout_ms", "terminal_guidance_stop_timeout_ms"},
+        {"e2e.config_file", "e2e_config_file"},
+        {"e2e.auto_track_distance_m", "e2e_auto_track_distance_m"},
+        {"e2e.timeout_ms", "e2e_timeout_ms"},
+        {"e2e.warmup_duration_ms", "e2e_warmup_duration_ms"},
+        {"e2e.v_max_m_s", "e2e_v_max_m_s"},
+        {"e2e.gaze_assist_enable", "e2e_gaze_assist_enable"},
+        {"e2e.caged_pitch_deg", "e2e_caged_pitch_deg"},
     };
     const std::string qualified = section + "." + key;
     const auto it = keys.find(qualified);
@@ -392,6 +424,7 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
     bool profile_configured = false;
     bool seeker_dir_configured = false;
     bool midcourse_config_configured = false;
+    bool e2e_config_configured = false;
     bool log_level_configured = false;
     std::string line;
     std::string section;
@@ -506,6 +539,14 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             out.bt_height_adjust_tolerance_m = std::stod(value);
         } else if (key == "alert_voltage_threshold_v") {
             out.alert_voltage_threshold_v = std::stod(value);
+        } else if (key == "anti_uav_guidance_mode") {
+            if (value == "midcourse") {
+                out.anti_uav_guidance_mode = AntiUavGuidanceMode::Midcourse;
+            } else if (value == "e2e") {
+                out.anti_uav_guidance_mode = AntiUavGuidanceMode::E2e;
+            } else {
+                throw std::invalid_argument("anti-uav.guidance_mode 必须为 midcourse 或 e2e");
+            }
         } else if (key == "midcourse_init_timeout_ms") {
             out.midcourse_init_timeout_ms = std::stoi(value);
         } else if (key == "midcourse_target_history_size") {
@@ -566,6 +607,54 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             if (out.terminal_guidance_stop_timeout_ms == 0) {
                 throw std::invalid_argument("terminal_guidance.stop_timeout_ms 必须为正整数");
             }
+        } else if (key == "e2e_config_file") {
+            if (e2e_config_configured) {
+                throw std::invalid_argument("e2e.config_file 重复");
+            }
+            if (value.empty()) {
+                throw std::invalid_argument("e2e.config_file 不能为空");
+            }
+            require_readable_file(value, "E2E 算法配置文件");
+            out.e2e_config_file = value;
+            e2e_config_configured = true;
+        } else if (key == "e2e_auto_track_distance_m") {
+            double distance_m = 0.0;
+            if (!parse_finite_double(value, distance_m) || distance_m <= 0.0) {
+                throw std::invalid_argument("e2e.auto_track_distance_m 必须为有限正数");
+            }
+            out.e2e_auto_track_distance_m = distance_m;
+        } else if (key == "e2e_timeout_ms") {
+            const int timeout_ms = parse_positive_int(value);
+            if (timeout_ms == 0) {
+                throw std::invalid_argument("e2e.timeout_ms 必须为正整数");
+            }
+            out.e2e_timeout_ms = timeout_ms;
+        } else if (key == "e2e_warmup_duration_ms") {
+            const int warmup_ms = parse_positive_int(value);
+            if (warmup_ms == 0) {
+                throw std::invalid_argument("e2e.warmup_duration_ms 必须为正整数");
+            }
+            out.e2e_warmup_duration_ms = warmup_ms;
+        } else if (key == "e2e_v_max_m_s") {
+            double v_max = 0.0;
+            if (!parse_finite_double(value, v_max) || v_max < kMinE2eVMaxMS || v_max > kMaxE2eVMaxMS) {
+                throw std::invalid_argument("e2e.v_max_m_s 必须为 18.0 到 65.0 之间的有限数值");
+            }
+            out.e2e_v_max_m_s = v_max;
+        } else if (key == "e2e_gaze_assist_enable") {
+            if (value == "true") {
+                out.e2e_gaze_assist_enable = true;
+            } else if (value == "false") {
+                out.e2e_gaze_assist_enable = false;
+            } else {
+                throw std::invalid_argument("e2e.gaze_assist_enable 必须为 true 或 false");
+            }
+        } else if (key == "e2e_caged_pitch_deg") {
+            double pitch_deg = 0.0;
+            if (!parse_finite_double(value, pitch_deg) || pitch_deg < -90.0 || pitch_deg > 90.0) {
+                throw std::invalid_argument("e2e.caged_pitch_deg 必须为 -90.0 到 90.0 之间的有限数值");
+            }
+            out.e2e_caged_pitch_deg = pitch_deg;
         } else {
             SPDLOG_WARN("未知配置项: {}.{}", section, raw_key);
         }
@@ -584,6 +673,12 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             throw std::invalid_argument(std::string("缺少必填配置项 ") + key);
         }
     }
+    if (out.anti_uav_guidance_mode == AntiUavGuidanceMode::E2e && !e2e_config_configured) {
+        if (out.e2e_config_file.empty()) {
+            throw std::invalid_argument("e2e.config_file 不能为空");
+        }
+        require_readable_file(out.e2e_config_file, "E2E 算法配置文件");
+    }
     return profile;
 }
 
@@ -599,11 +694,19 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
     loaded.bt_update_rate_hz = 0;
     loaded.bt_mission_start_timeout_ms = 3000;
     loaded.fc_telemetry_rate_hz = 30;
+    loaded.anti_uav_guidance_mode = AntiUavGuidanceMode::Midcourse;
     loaded.midcourse_target_history_size = 0;
     loaded.midcourse_target_timeout_ms = 0;
     loaded.midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;
     loaded.midcourse_config_file = "lib/midcourse_algorithm.ini";
     loaded.terminal_guidance_enter_on_handover = true;
+    loaded.e2e_config_file = "config/e2e/config/e2e.json";
+    loaded.e2e_auto_track_distance_m = kDefaultE2eAutoTrackDistanceM;
+    loaded.e2e_timeout_ms = kDefaultE2eTimeoutMs;
+    loaded.e2e_warmup_duration_ms = kDefaultE2eWarmupDurationMs;
+    loaded.e2e_v_max_m_s = kDefaultE2eVMaxMS;
+    loaded.e2e_gaze_assist_enable = true;
+    loaded.e2e_caged_pitch_deg = kDefaultE2eCagedPitchDeg;
     std::string profile;
     try {
         profile = read_main_config(path, loaded);

@@ -73,6 +73,8 @@ add_executable(plane
   src/task/nodes/midcourse_controller.cpp
   src/task/nodes/midcourse_node.cpp
   src/task/nodes/terminal_guidance_node.cpp
+  src/task/nodes/e2e_controller.cpp
+  src/task/nodes/e2e_node.cpp
   src/task/task_execution_engine.cpp
   src/target/target_store.cpp
 )
@@ -87,6 +89,7 @@ target_link_libraries(plane PRIVATE
   plane_camera
   plane_protocol
   plane::midcourse_alg
+  plane::e2e_alg
   plane::deps
 )
 # 可执行文件直接输出到 build/plane/，该目录作为可整体拷贝的独立运行目录。
@@ -203,11 +206,12 @@ if(BUILD_TESTING)
   get_target_property(task_monitor_sources plane SOURCES)
   list(FILTER task_monitor_sources INCLUDE REGEX "^src/task/")
   add_executable(task_target_monitor_test tests/unit/task_target_monitor_test.cpp
-    src/core/time_utils.cpp src/target/target_store.cpp ${task_monitor_sources})
+    src/core/time_utils.cpp src/geo/geo_tool.cpp src/target/target_store.cpp ${task_monitor_sources})
   target_include_directories(task_target_monitor_test PRIVATE src)
   target_compile_options(task_target_monitor_test PRIVATE -Wall -Wextra)
   target_link_libraries(task_target_monitor_test PRIVATE
-    plane::common_include plane::eventpp plane::magic_enum plane::behaviortree plane::midcourse_alg spdlog::spdlog)
+    plane::common_include plane::eventpp plane::magic_enum plane::behaviortree plane::midcourse_alg plane::e2e_alg
+    GeographicLib::GeographicLib spdlog::spdlog)
   add_test(NAME task_target_monitor COMMAND task_target_monitor_test)
   set_tests_properties(task_target_monitor PROPERTIES TIMEOUT 45)
 
@@ -314,13 +318,36 @@ if(BUILD_TESTING)
     spdlog::spdlog
   )
   add_test(NAME route_preflight COMMAND route_preflight_test)
+
+  add_executable(e2e_controller_test
+    tests/unit/e2e_controller_test.cpp
+    src/core/time_utils.cpp
+    src/geo/geo_tool.cpp
+    src/target/target_store.cpp
+    ${task_monitor_sources}
+  )
+  target_include_directories(e2e_controller_test PRIVATE src)
+  target_compile_options(e2e_controller_test PRIVATE -Wall -Wextra)
+  target_link_libraries(e2e_controller_test PRIVATE
+    plane::common_include
+    plane::eventpp
+    plane::magic_enum
+    plane::behaviortree
+    plane::midcourse_alg
+    plane::e2e_alg
+    GeographicLib::GeographicLib
+    spdlog::spdlog
+  )
+  add_test(NAME e2e_controller COMMAND e2e_controller_test "${PLANE_E2E_ALG_CONFIG_DIR}/e2e.json")
+  set_tests_properties(e2e_controller PROPERTIES TIMEOUT 30)
 endif()
 
 # 默认构建即组装 build/plane 独立运行目录：复制三方库、改写 rpath；不分发图像插件。
 add_custom_target(package_plane ALL
   COMMAND bash "${CMAKE_SOURCE_DIR}/tools/bundle_plane.sh" "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}"
     "${PLANE_MIDCOURSE_ALG_LIBRARY}" "${PLANE_BUNDLE_LIB_DIRS}" "${PLANE_MIDCOURSE_ALG_CONFIG}"
-    "${PLANE_COMMON_SEEKERS_DIR}"
+    "${PLANE_COMMON_SEEKERS_DIR}" "${PLANE_E2E_ALG_LIBRARY}" "${PLANE_E2E_ALG_CONFIG_DIR}"
+    "${PLANE_E2E_ALG_MODELS_DIR}"
   DEPENDS plane
   COMMENT "组装 build/plane 独立运行目录（三方库 + rpath）"
   VERBATIM

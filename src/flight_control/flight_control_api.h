@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -70,6 +72,31 @@ struct FlightControlParams {
 /// 中制导 Attitude 输出；四元数为机体到 NED，推力为归一化标量 [0, 1]。
 using AttitudeSetpoint = plane::common::AttitudeCommand;
 
+/// 端到端 BodyRateThrust 输出；角速率为机体 FRD 三轴 [p, q, r]（rad/s），推力为归一化标量 [0, 1]。
+struct BodyRateThrustSetpoint {
+    std::array<double, 3> body_rate_frd_rad_s{0.0, 0.0, 0.0};
+    double thrust_normalized = 0.0;
+};
+
+/// 飞控本机高频运动遥测快照（供端到端制导直接消费，不暴露 MAVSDK 类型）。
+struct OwnMotionState {
+    bool connected = false;
+    bool in_air = false;
+    bool position_valid = false;
+    plane::common::GeoPoint geoPos{};
+    double vn_m_s = 0.0;
+    double ve_m_s = 0.0;
+    double vd_m_s = 0.0;
+    double roll_deg = 0.0;
+    double pitch_deg = 0.0;
+    double yaw_deg = 0.0;
+    double roll_rate_rad_s = 0.0;
+    double pitch_rate_rad_s = 0.0;
+    double yaw_rate_rad_s = 0.0;
+    bool body_rate_valid = false;
+    double receive_time_s = 0.0;  ///< 本机 CLOCK_MONOTONIC 单调时间戳（秒）
+};
+
 enum class TerminalGuidanceState : std::uint8_t {
     NotStarted = 0,
     Striking = 1,
@@ -128,6 +155,10 @@ class FlightControlApi {
     virtual bool set_ned_velocity_acceleration(const plane::common::VelocityCommand& command,
                                                double current_yaw_deg, std::string& error) = 0;
     virtual bool set_attitude(const AttitudeSetpoint& setpoint, std::string& error) = 0;
+    virtual bool set_body_rate_thrust(const BodyRateThrustSetpoint&, std::string& error) {
+        error = "飞控不支持机体角速率推力控制";
+        return false;
+    }
     /// 返回飞控连接建立后预先读取的 PX4 飞控系统参数；本调用不访问 PX4。
     virtual bool get_cached_flight_control_params(FlightControlParams& params, std::string& error) const = 0;
     virtual std::optional<TerminalGuidanceStatus> terminal_guidance_status() const { return std::nullopt; }
@@ -145,6 +176,27 @@ class FlightControlApi {
     virtual plane::flight_control::FlightStatus flight_status() const = 0;
     /// 直接读取飞控模块维护的最新本机状态快照（零中间层拷贝）。
     virtual plane::common::VehicleState own_state() const { return {}; }
+    /// 读取包含机体系 FRD 角速率与单调时间戳的高频运动状态快照。
+    virtual OwnMotionState own_motion_state() const {
+        const auto own = own_state();
+        const auto status = flight_status();
+        OwnMotionState motion;
+        motion.connected = status.connected;
+        motion.in_air = status.in_air;
+        motion.position_valid = status.connected;
+        motion.geoPos = own.geoPos;
+        motion.vn_m_s = own.vn_m_s;
+        motion.ve_m_s = own.ve_m_s;
+        motion.vd_m_s = own.vd_m_s;
+        motion.roll_deg = own.roll_deg;
+        motion.pitch_deg = own.pitch_deg;
+        motion.yaw_deg = own.yaw_deg;
+        motion.receive_time_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        return motion;
+    }
+    /// 注册或注销飞控运动遥测实时回调（传空函数注销）。
+    virtual void set_motion_state_listener(std::function<void(const OwnMotionState&)>) {}
 };
 
 }  // namespace plane::flight_control

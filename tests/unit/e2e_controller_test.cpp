@@ -1,0 +1,490 @@
+#include <spdlog/spdlog.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "camera/camera_control_api.h"
+#include "communication/communication_events.h"
+#include "core/config.h"
+#include "core/event_bus.h"
+#include "core/system_param_api.h"
+#include "flight_control/flight_control_api.h"
+#include "geo/geo_tool.h"
+#include "state/state_store_api.h"
+#include "target/target_store.h"
+#include "task/command_tree_plan.h"
+#include "task/nodes/e2e_controller.h"
+#include "task/task_events.h"
+#include "task/task_execution_engine.h"
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        std::fprintf(stderr, "断言失败: %s\n", message);
+        std::exit(1);
+    }
+}
+
+class FakeFlightControl final : public plane::flight_control::FlightControlApi {
+   public:
+    bool arm(std::string&) override { return true; }
+    bool disarm(std::string&) override { return true; }
+    bool takeoff(float, std::string&) override { return true; }
+    bool land(std::string&) override { return true; }
+    bool return_to_launch(std::string&) override { return true; }
+    bool hold(std::string&) override {
+        ++hold_calls;
+        return true;
+    }
+    bool stop_motor(std::string&) override { return true; }
+    bool goto_waypoint(const plane::common::GeoPoint&, std::string&) override { return true; }
+    bool execute_route(const std::vector<plane::common::GeoPoint>&, std::string&) override { return true; }
+    bool set_ned_velocity(const plane::common::NedVelocity&, std::string&) override { return true; }
+    bool set_ned_velocity_acceleration(const plane::common::VelocityCommand&, double, std::string&) override {
+        return true;
+    }
+    bool set_attitude(const plane::flight_control::AttitudeSetpoint&, std::string&) override { return true; }
+    bool set_body_rate_thrust(const plane::flight_control::BodyRateThrustSetpoint& setpoint,
+                              std::string& error) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (fail_body_rate_thrust) {
+            error = "模拟角速率下发失败";
+            return false;
+        }
+        body_rate_setpoints.push_back(setpoint);
+        return true;
+    }
+    bool get_cached_flight_control_params(plane::flight_control::FlightControlParams&, std::string&) const override {
+        return false;
+    }
+    bool stop_terminal_guidance(std::string&) override {
+        ++stop_terminal_guidance_calls;
+        return true;
+    }
+    void clear_offboard() override { ++clear_offboard_calls; }
+
+    std::string link_state() const override { return "connected"; }
+
+    plane::flight_control::FlightStatus flight_status() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        plane::flight_control::FlightStatus status;
+        status.connected = motion.connected;
+        status.armed = true;
+        status.in_air = motion.in_air;
+        status.landed_in_air = motion.in_air;
+        status.flight_mode = "Offboard";
+        return status;
+    }
+
+    plane::common::VehicleState own_state() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        plane::common::VehicleState state;
+        state.planeId = "uav1";
+        state.geoPos = motion.geoPos;
+        state.startPos = motion.geoPos;
+        state.vn_m_s = static_cast<float>(motion.vn_m_s);
+        state.ve_m_s = static_cast<float>(motion.ve_m_s);
+        state.vd_m_s = static_cast<float>(motion.vd_m_s);
+        state.roll_deg = static_cast<float>(motion.roll_deg);
+        state.pitch_deg = static_cast<float>(motion.pitch_deg);
+        state.yaw_deg = static_cast<float>(motion.yaw_deg);
+        state.inair = motion.in_air;
+        return state;
+    }
+
+    plane::flight_control::OwnMotionState own_motion_state() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto copy = motion;
+        copy.receive_time_s = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+        return copy;
+    }
+
+    void set_motion_state_listener(std::function<void(const plane::flight_control::OwnMotionState&)> cb) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        listener = std::move(cb);
+    }
+
+    void set_own_geo(double lat, double lon, float height, float alt) {
+        std::function<void(const plane::flight_control::OwnMotionState&)> cb;
+        plane::flight_control::OwnMotionState copy;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            motion.geoPos = plane::common::GeoPoint{lat, lon, height, alt};
+            motion.receive_time_s = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+            copy = motion;
+            cb = listener;
+        }
+        if (cb) {
+            cb(copy);
+        }
+    }
+
+    std::size_t body_rate_count() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return body_rate_setpoints.size();
+    }
+
+    mutable std::mutex mutex;
+    plane::flight_control::OwnMotionState motion{
+        /*connected=*/true,
+        /*in_air=*/true,
+        /*position_valid=*/true,
+        plane::common::GeoPoint{30.0, 120.0, 40.0F, 40.0F},
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        /*body_rate_valid=*/true,
+        0.0,
+    };
+    bool fail_body_rate_thrust = false;
+    std::vector<plane::flight_control::BodyRateThrustSetpoint> body_rate_setpoints;
+    std::function<void(const plane::flight_control::OwnMotionState&)> listener;
+    std::atomic<int> clear_offboard_calls{0};
+    std::atomic<int> hold_calls{0};
+    std::atomic<int> stop_terminal_guidance_calls{0};
+};
+
+class FakeStateStore final : public plane::state::StateStoreApi {
+   public:
+    explicit FakeStateStore(FakeFlightControl& fc) : fc_(fc) {}
+    plane::common::VehicleState own_state() const override { return fc_.own_state(); }
+    std::vector<plane::common::VehicleState> peer_states() const override { return {}; }
+    bool peer_state(const std::string&, plane::common::VehicleState&) const override { return false; }
+    plane::state::GcsLinkState gcs_link() const override { return {true}; }
+    void update_own_state(const plane::common::VehicleState&) override {}
+    void update_peer_state(const plane::common::VehicleState&) override {}
+    void set_gcs_link_connected(bool) override {}
+
+   private:
+    FakeFlightControl& fc_;
+};
+
+class FakeSystemParam final : public plane::core::SystemParamApi {
+   public:
+    plane::common::SystemParam current() const override { return {20.0}; }
+};
+
+class FakeCameraControl final : public plane::camera::CameraControlApi {
+   public:
+    void submit_command(const plane::common::PodCommand&, std::chrono::steady_clock::time_point) override {}
+    void set_task_auto_lock_enabled(bool enabled) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto_lock_history.push_back(enabled);
+    }
+    std::optional<plane::common::PodState> pod_state() const override { return std::nullopt; }
+    std::optional<plane::camera::PodGimbalState> gimbal_state() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        return optical.gimbal;
+    }
+    plane::camera::PodOpticalState optical_state() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        return optical;
+    }
+    bool tracking_valid() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        return optical.connected && optical.tracking_valid;
+    }
+    void begin_task_gimbal_control() override {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++begin_gimbal_calls;
+        task_gimbal_active = true;
+    }
+    bool set_task_gimbal_angles(std::optional<plane::camera::TaskGimbalAngles> angles) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!task_gimbal_active) return false;
+        if (angles) {
+            gimbal_angle_history.push_back(*angles);
+        }
+        return true;
+    }
+    void end_task_gimbal_control() override {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++end_gimbal_calls;
+        task_gimbal_active = false;
+    }
+
+    void push_optical_frame(bool tracking, double yaw_mis_deg = 0.0, double pitch_mis_deg = 0.0) {
+        std::lock_guard<std::mutex> lock(mutex);
+        optical.connected = true;
+        optical.tracking_valid = tracking;
+        optical.yaw_misalignment_deg = yaw_mis_deg;
+        optical.pitch_misalignment_deg = pitch_mis_deg;
+        optical.gimbal = plane::camera::PodGimbalState{0.0, -52.0, 0.0, 0.0, 1000};
+        optical.sample_monotonic_s = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+        ++optical.frame_sequence;
+    }
+
+    mutable std::mutex mutex;
+    plane::camera::PodOpticalState optical;
+    std::vector<bool> auto_lock_history;
+    std::vector<plane::camera::TaskGimbalAngles> gimbal_angle_history;
+    int begin_gimbal_calls = 0;
+    int end_gimbal_calls = 0;
+    bool task_gimbal_active = false;
+};
+
+plane::common::GeoPoint offset_north_m(const plane::common::GeoPoint& origin, double north_m, float alt_m) {
+    // 纬度 1 度约 111195 米，用于构造测试目标水平距离。
+    return plane::common::GeoPoint{origin.latitude + north_m / 111195.0, origin.longitude, alt_m, alt_m};
+}
+
+std::string resolve_e2e_config_path(int argc, char** argv) {
+    if (argc > 1 && std::filesystem::exists(argv[1])) {
+        return argv[1];
+    }
+    for (const char* candidate : {"config/e2e/config/e2e.json", "../algorithm/e2e_alg/config/e2e.json"}) {
+        if (std::filesystem::exists(candidate)) {
+            return candidate;
+        }
+    }
+    return "config/e2e/config/e2e.json";
+}
+
+bool wait_until(const std::function<bool()>& predicate, std::chrono::milliseconds timeout) {
+    const auto deadline = Clock::now() + timeout;
+    while (Clock::now() < deadline) {
+        if (predicate()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return predicate();
+}
+
+plane::core::AppConfig make_base_config(const std::string& e2e_config_file, const std::string& log_dir) {
+    plane::core::AppConfig config;
+    config.plane_id = "uav1";
+    config.pod_model = "aisheng-d75";
+    config.log_dir = log_dir;
+    config.bt_update_rate_hz = 20;
+    config.midcourse_target_history_size = 20;
+    config.midcourse_target_timeout_ms = 5000;
+    config.anti_uav_guidance_mode = plane::core::AntiUavGuidanceMode::E2e;
+    config.e2e_config_file = e2e_config_file;
+    config.e2e_auto_track_distance_m = 200.0;
+    config.e2e_timeout_ms = 300000;
+    config.e2e_warmup_duration_ms = 80;
+    config.e2e_v_max_m_s = 35.0;
+    config.e2e_gaze_assist_enable = true;
+    config.e2e_caged_pitch_deg = -52.0;
+    return config;
+}
+
+void test_command_tree_plan() {
+    plane::flight_control::FlightStatus in_air;
+    in_air.in_air = true;
+    in_air.armed = true;
+    const auto mid_nodes =
+        plane::task::anti_uav_node_names(in_air, plane::core::AntiUavGuidanceMode::Midcourse);
+    require(mid_nodes == std::vector<std::string>({"WaitTarget", "Midcourse", "TerminalGuidance"}),
+            "Midcourse 分支节点序列错误");
+
+    const auto e2e_nodes = plane::task::anti_uav_node_names(in_air, plane::core::AntiUavGuidanceMode::E2e);
+    require(e2e_nodes == std::vector<std::string>({"WaitTarget", "E2e"}), "E2e 在空分支节点序列错误");
+
+    plane::flight_control::FlightStatus on_ground;
+    on_ground.in_air = false;
+    on_ground.armed = false;
+    const auto e2e_ground_nodes =
+        plane::task::anti_uav_node_names(on_ground, plane::core::AntiUavGuidanceMode::E2e);
+    require(e2e_ground_nodes == std::vector<std::string>({"Arm", "Takeoff", "WaitTarget", "E2e"}),
+            "E2e 地面分支节点序列错误");
+}
+
+void test_seeker_mismatch_rejected(const std::string& e2e_config_file, const std::string& log_dir) {
+    plane::core::AppConfig config = make_base_config(e2e_config_file, log_dir);
+    config.pod_model = "jielian_a2416a";  // 默认 e2e.json 为 aisheng-d75，应被拦截
+    plane::core::EventBus bus;
+    FakeFlightControl fc;
+    FakeStateStore state_store(fc);
+    plane::target::TargetStore target_store(bus, config);
+    target_store.start();
+    FakeCameraControl camera;
+    plane::task::E2eController controller(config, fc, state_store, target_store, camera);
+
+    std::string error;
+    const bool started = controller.begin("T1", 0, error);
+    require(!started && error.find("导引头型号") != std::string::npos,
+            "e2e.json 与本机 pod_model 不一致时未拒绝启动");
+    target_store.stop();
+}
+
+void test_e2e_auto_track_gaze_handover_and_timeout(const std::string& e2e_config_file, const std::string& log_dir) {
+    // 1) 验证水平距离 >= 200m 不触发，进入 < 200m 触发一次自动跟踪，距离拉大不取消，光学锁定后预锁凝视交权，
+    //    并且支持 TaskInfo.targetHistory 零等待 1 帧启动与 timeout_ms 超时失败清理。
+    plane::core::AppConfig config = make_base_config(e2e_config_file, log_dir);
+    config.e2e_auto_track_distance_m = 200.0;
+    config.e2e_warmup_duration_ms = 60;
+    config.e2e_timeout_ms = 450;
+
+    plane::core::EventBus bus;
+    FakeFlightControl fc;
+    FakeStateStore state_store(fc);
+    FakeSystemParam system_param;
+    plane::target::TargetStore target_store(bus, config);
+    target_store.start();
+    FakeCameraControl camera;
+    camera.push_optical_frame(/*tracking=*/false);
+
+    plane::task::TaskExecutionEngine engine(bus, config, fc, state_store, system_param, target_store, camera);
+    engine.init();
+    engine.start();
+
+    std::mutex result_mutex;
+    std::optional<plane::task::TaskEngineResult> finished_result;
+    std::vector<std::string> progress_nodes;
+    bus.subscribe<plane::task::TaskProgress>(plane::task::events::kExecutionProgress,
+                                             [&](const plane::task::TaskProgress& progress) {
+                                                 std::lock_guard<std::mutex> lock(result_mutex);
+                                                 progress_nodes.push_back(progress.currentNode);
+                                             });
+    bus.subscribe<plane::task::TaskEngineResult>(plane::task::events::kEngineResult,
+                                                 [&](const plane::task::TaskEngineResult& result) {
+                                                     std::lock_guard<std::mutex> lock(result_mutex);
+                                                     finished_result = result;
+                                                 });
+
+    // 通过 TaskInfo.targetHistory 预置 1 帧位于 260m 处的目标（> 200m，不触发自动跟踪）
+    plane::common::TaskInfo task;
+    task.taskId = "e2e-task-1";
+    task.taskCode = plane::common::TaskCode::AntiUav;
+    task.targetTrackId = "T1";
+    task.taskAction = plane::common::TaskAction::Start;
+    plane::common::GcsTarget far_target;
+    far_target.trackId = "T1";
+    far_target.timestamp_ms = 10000;
+    far_target.geoPos = offset_north_m(fc.motion.geoPos, 260.0, 50.0F);
+    require(plane::geo::GeoCalculator::distance_m(fc.motion.geoPos, far_target.geoPos) > 200.0,
+            "远距测试点应大于 200m");
+    task.targetHistory.push_back(far_target);
+
+    std::string error;
+    require(engine.start(1, task, error), "启动 E2E AntiUav 任务失败");
+
+    // 应很快完成 Warmup 并输出 BodyRateThrust，且此时距离 260m 尚未触发自动锁定
+    require(wait_until([&]() { return fc.body_rate_count() >= 3; }, std::chrono::milliseconds(300)),
+            "E2E 未在预热后切入 Active 下发 BodyRateThrust");
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        require(camera.auto_lock_history.empty(), "水平距离 260m (>= 200m) 时不应触发自动跟踪");
+        require(camera.begin_gimbal_calls == 1 && !camera.gimbal_angle_history.empty(),
+                "双轴 D75 未启动任务云台待命/预锁凝视角度引导");
+    }
+
+    // 目标逼近到 170m (< 200m)，应立即触发一次自动锁定
+    plane::common::GcsTarget near_target;
+    near_target.trackId = "T1";
+    near_target.timestamp_ms = 10500;
+    near_target.geoPos = offset_north_m(fc.motion.geoPos, 170.0, 50.0F);
+    require(plane::geo::GeoCalculator::distance_m(fc.motion.geoPos, near_target.geoPos) < 200.0,
+            "近距测试点应小于 200m");
+    bus.publish(plane::communication::events::kGcsTargetReceived, near_target);
+
+    require(wait_until(
+                [&]() {
+                    std::lock_guard<std::mutex> lock(camera.mutex);
+                    return camera.auto_lock_history.size() == 1 && camera.auto_lock_history.front();
+                },
+                std::chrono::milliseconds(200)),
+            "水平距离小于 200m 后未触发自动跟踪");
+
+    // 目标再次拉远到 280m，不应取消已开启的自动跟踪
+    plane::common::GcsTarget far_again;
+    far_again.trackId = "T1";
+    far_again.timestamp_ms = 11000;
+    far_again.geoPos = offset_north_m(fc.motion.geoPos, 280.0, 50.0F);
+    bus.publish(plane::communication::events::kGcsTargetReceived, far_again);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        require(camera.auto_lock_history.size() == 1 && camera.auto_lock_history.front(),
+                "距离重新大于等于 200m 时不应取消自动跟踪");
+    }
+
+    // 导引头进入真实光学跟踪（tracking_valid = true），应立即永久交权释放任务云台角度控制
+    camera.push_optical_frame(/*tracking=*/true, 0.5, -0.3);
+    require(wait_until(
+                [&]() {
+                    std::lock_guard<std::mutex> lock(camera.mutex);
+                    return !camera.task_gimbal_active && camera.end_gimbal_calls >= 1;
+                },
+                std::chrono::milliseconds(200)),
+            "导引头进入 tracking_valid 后 E2E 未立即交权释放任务云台角度控制");
+
+    // 等待 e2e_timeout_ms 到期，验证超时失败、切 Hold 清理、UnlockTarget 以及不发末制导 TUNNEL Stop
+    require(wait_until(
+                [&]() {
+                    std::lock_guard<std::mutex> lock(result_mutex);
+                    return finished_result.has_value();
+                },
+                std::chrono::milliseconds(1500)),
+            "E2E 未按 timeout_ms 超时结束任务");
+    {
+        std::lock_guard<std::mutex> lock(result_mutex);
+        require(finished_result->status == plane::common::TaskStatus::Failed, "E2E 超时终态应为 Failed");
+        require(finished_result->detail.find("超时") != std::string::npos, "E2E 超时失败详情缺少超时说明");
+        require(finished_result->currentNode == "E2e", "E2E 超时上报 currentNode 应为 E2e");
+    }
+    require(fc.clear_offboard_calls.load() >= 1, "E2E 超时退出未停止 Offboard 切回 Hold");
+    require(fc.stop_terminal_guidance_calls.load() == 0, "E2E 分支退出不应发送末制导 TUNNEL Stop");
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        require(camera.auto_lock_history.size() == 2 && camera.auto_lock_history[0] && !camera.auto_lock_history[1],
+                "E2E 任务退出清理未触发 UnlockTarget 关闭自动锁定");
+    }
+
+    // 验证 .e2elog 黑匣子已落盘且非空
+    bool found_e2elog = false;
+    const auto e2e_log_path = std::filesystem::path(log_dir) / "e2e";
+    if (std::filesystem::exists(e2e_log_path)) {
+        for (const auto& entry : std::filesystem::directory_iterator(e2e_log_path)) {
+            if (entry.path().extension() == ".e2elog" && entry.file_size() > 0) {
+                found_e2elog = true;
+                break;
+            }
+        }
+    }
+    require(found_e2elog, "E2E 会话结束后未发现有效 .e2elog 黑匣子文件");
+
+    engine.stop();
+    target_store.stop();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string e2e_config_file = resolve_e2e_config_path(argc, argv);
+    require(std::filesystem::exists(e2e_config_file), "未找到测试使用的 e2e.json 配置文件");
+
+    const auto temp_dir =
+        std::filesystem::temp_directory_path() /
+        ("plane_e2e_test_" + std::to_string(Clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(temp_dir);
+
+    test_command_tree_plan();
+    test_seeker_mismatch_rejected(e2e_config_file, temp_dir.string());
+    test_e2e_auto_track_gaze_handover_and_timeout(e2e_config_file, temp_dir.string());
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::printf("e2e_controller_test 全部通过\n");
+    return 0;
+}

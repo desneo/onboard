@@ -227,6 +227,11 @@ void CameraControlModule::stop() {
     }
     std::unique_lock<std::shared_mutex> state_lock(state_mutex_);
     gimbal_state_.reset();
+    optical_state_.connected = false;
+    optical_state_.tracking_valid = false;
+    optical_state_.yaw_misalignment_deg = 0.0;
+    optical_state_.pitch_misalignment_deg = 0.0;
+    optical_state_.gimbal.reset();
     tracking_valid_ = false;
     latest_raw_frame_.clear();
     fields_decoder_ = nullptr;
@@ -382,6 +387,11 @@ std::optional<PodGimbalState> CameraControlModule::gimbal_state() const {
     return gimbal_state_;
 }
 
+PodOpticalState CameraControlModule::optical_state() const {
+    std::shared_lock<std::shared_mutex> lock(state_mutex_);
+    return optical_state_;
+}
+
 bool CameraControlModule::tracking_valid() const {
     std::shared_lock<std::shared_mutex> lock(state_mutex_);
     return tracking_valid_;
@@ -455,6 +465,11 @@ void CameraControlModule::worker_loop() {
                 latest_raw_frame_.clear();
                 fields_decoder_ = nullptr;
                 gimbal_state_.reset();
+                optical_state_.connected = false;
+                optical_state_.tracking_valid = false;
+                optical_state_.yaw_misalignment_deg = 0.0;
+                optical_state_.pitch_misalignment_deg = 0.0;
+                optical_state_.gimbal.reset();
                 tracking_valid_ = false;
             }
             SPDLOG_WARN("吊舱遥测超时: pod_model={}", config_.pod_model);
@@ -557,6 +572,14 @@ void CameraControlModule::worker_loop() {
                     } else {
                         gimbal_state_.reset();
                     }
+                    optical_state_.connected = true;
+                    optical_state_.tracking_valid = tracking_valid;
+                    optical_state_.yaw_misalignment_deg = telemetry->yaw_misalignment_deg;
+                    optical_state_.pitch_misalignment_deg = telemetry->pitch_misalignment_deg;
+                    optical_state_.gimbal = gimbal_state_;
+                    optical_state_.sample_monotonic_s =
+                        std::chrono::duration<double>(now.time_since_epoch()).count();
+                    ++optical_state_.frame_sequence;
                     if (telemetry->fields_decoder != nullptr && !telemetry->raw_frame.empty()) {
                         fields_decoder_ = telemetry->fields_decoder;
                         latest_raw_frame_.assign(telemetry->raw_frame.begin(), telemetry->raw_frame.end());

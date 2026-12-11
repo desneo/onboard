@@ -2,6 +2,7 @@
 
 #include <GeographicLib/Constants.hpp>
 #include <GeographicLib/Geodesic.hpp>
+#include <GeographicLib/LocalCartesian.hpp>
 
 namespace plane::geo {
 namespace {
@@ -32,6 +33,16 @@ double GeoCalculator::bearing_deg(const plane::common::GeoPoint& from, const pla
         bearing += 360.0;
     }
     return bearing;
+}
+
+std::array<double, 3> GeoCalculator::wgs84_to_ned_m(const plane::common::GeoPoint& origin,
+                                                    const plane::common::GeoPoint& point) {
+    GeographicLib::LocalCartesian projection(origin.latitude, origin.longitude, static_cast<double>(origin.altitude));
+    double east_m = 0.0;
+    double north_m = 0.0;
+    double up_m = 0.0;
+    projection.Forward(point.latitude, point.longitude, static_cast<double>(point.altitude), east_m, north_m, up_m);
+    return {north_m, east_m, -up_m};
 }
 
 }  // namespace plane::geo

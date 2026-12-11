@@ -55,7 +55,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 ## 3. 模块边界
 
 - `Camera Control` 管理吊舱生命周期与指令调度，按 `pod_model` 选择 `PodDriver` 封装型号协议（两轴型号启动时从 `config/seekers/<pod_model>.ini` 的 `[seeker]` 节读取机械角度与角速度限位），由 `PodTransport` 负责帧收发、`PodFrameForwarder` 将已校验的原始状态帧异步输出到 UDP 或串口；控制业务规则见 [`SPEC.md#61-相机与吊舱控制`](SPEC.md#61-相机与吊舱控制)，型号协议见 [`POD_PROTOCOLS.md#3-型号映射`](POD_PROTOCOLS.md#3-型号映射)。
-- `Midcourse Controller` 通过 `../common/common_include` 唯一公共接口直接链接 `libmidcourse_alg.so`；`AntiUav` 行为树编排 `Arm`／`Takeoff`／`WaitTarget`／`Midcourse`／`TerminalGuidance`，不实现飞控内部末制导算法；任务状态机见 [`SPEC.md#5-反无人机任务`](SPEC.md#5-反无人机任务)。
+- `Midcourse Controller` 与 `E2e Controller` 分别通过 `../common/common_include` 唯一公共接口直接链接 `libmidcourse_alg.so` 与 `libe2e_alg.so`；`AntiUav` 行为树按 `[anti-uav].guidance_mode` 编排两阶段（`Arm`／`Takeoff`／`WaitTarget`／`Midcourse`／`TerminalGuidance`）或端到端（`Arm`／`Takeoff`／`WaitTarget`／`E2e`），不实现飞控内部末制导算法；任务状态机见 [`SPEC.md#5-反无人机任务`](SPEC.md#5-反无人机任务)。
 - `Plugin Management` 保留在 `src/plugin` 作为通用扩展入口，当前为空实现，仅接入模块生命周期。
 - `tools/gcs_sim` 是适配 `7790` 雷达 UDP 与 Zenoh 的独立可执行程序，与主程序复用 `plane_protocol` 静态库的报文编解码、查询及 Zenoh 传输，并直接使用 `common_include/model/message.h` 定义的 `plane::common::GcsTarget`；雷达过滤与转发规则见 [`SPEC.md#7-通信`](SPEC.md#7-通信)。
 
@@ -72,6 +72,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 | Target Management | 雷达／地面站目标最新值与每航迹严格递增历史存储 |
 | Midcourse Controller | 会话内持有 `MidcourseAlgorithm` 门面，驱动算法更新、飞行及两轴吊舱引导并产出 `MidcourseState` |
 | TerminalGuidance 节点 | 依据飞控末制导状态完成启动确认、运行监测、失败映射和退出清理 |
+| E2e Controller & E2e 节点 | 会话内持有 `E2eAlgorithm` 门面与独立 `60 Hz` 控制线程，驱动脉冲融合、`BodyRateThrust` 控制、水平距离自动锁定触发、预锁凝视交权、超时保护与 `.e2elog` 落盘 |
 | Camera Control | 吊舱链路、协议驱动、控制仲裁与原始状态帧转发 |
 | Geographic Tool | 地理距离和方位计算封装 |
 
@@ -94,7 +95,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 - **单执行槽无等待队列**：任意时刻只允许一个 `Task` 或独立 `Command` 执行；新控制请求由 `Task Scheduler` 先中止当前执行再启动最新内容。`SelfCheck` 仅占用空闲调度槽，基础指令与自检优先级规则见 [`SPEC.md#41-控制模型`](SPEC.md#41-控制模型) 与 [`SPEC.md#42-基础指令`](SPEC.md#42-基础指令)。
 - **调度与执行分离**：`Task Scheduler` 不创建 BehaviorTree，也不直接调用 PX4；`Task Execution Engine` 在行为树节点内同步调用 `Flight Control`、`State` 和 `Camera Control` 能力。
 - **MAVSDK 连接身份**：连接 UDP `14580`～`14589` 或兼容仿真端口 `14280`～`14289` 时以 MAVSDK `GroundStation` 身份发送 GCS 心跳；串口及其他 UDP 端口以 `CompanionComputer` 身份接入。
-- **MAVLink 消息级速率请求**：飞控连接后（重建或设置失败按周期重试），按 `[flight_control].telemetry_rate_hz`（默认 `30 Hz`）异步请求 `GLOBAL_POSITION_INT`（同时驱动 `position` 与 `velocity_ned`）和 `ATTITUDE`（驱动 `attitude_euler`）；`EXTENDED_SYS_STATE` 实机请求 `2 Hz`、SITL 请求 `10 Hz`；`VFR_HUD` 固定请求 `2 Hz`；同时在当前机载链路上显式停发 `HIGHRES_IMU`、`ATTITUDE_QUATERNION`、`GPS_RAW_INT`、`LOCAL_POSITION_NED`、`ODOMETRY` 等未使用的默认高频遥测流（不影响 QGC 链路与飞控日志）。
+- **MAVLink 消息级速率请求**：飞控连接后（重建或设置失败按周期重试），按 `[flight_control].telemetry_rate_hz`（默认 `30 Hz`）异步请求 `GLOBAL_POSITION_INT`（同时驱动 `position` 与 `velocity_ned`）和 `ATTITUDE`（同时驱动 `attitude_euler` 与 `angular_velocity_body`；当 `[anti-uav].guidance_mode = e2e` 时 `ATTITUDE` 请求频率自动提升至 `max(telemetry_rate_hz, 100) Hz` 以支撑捷联姿态 `Slerp` 消旋）；`EXTENDED_SYS_STATE` 实机请求 `2 Hz`、SITL 请求 `10 Hz`；`VFR_HUD` 固定请求 `2 Hz`；同时在当前机载链路上显式停发 `HIGHRES_IMU`、`ATTITUDE_QUATERNION`、`GPS_RAW_INT`、`LOCAL_POSITION_NED`、`ODOMETRY` 等未使用的默认高频遥测流（不影响 QGC 链路与飞控日志）。
 - **状态通知与拉取分离**：`Flight Control` 仅在电压或飞控连接状态变化时发布 `kOwnStateChanged` 通知 `StateMonitor`；对外 `VehicleState` 由 `Communication` 按 `[system].state_report_period_ms` 独立拉取。
 
 ### 3.2 通信与设备传输边界
@@ -152,7 +153,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 | `src/communication` | `ZenohTransport`、通信业务、可靠重传与 JSON 序列化 |
 | `src/state` | 本机／友机状态访问与地面站链路安全监测 |
 | `src/flight_control` | MAVSDK 飞控适配与末制导 MAVLink `TUNNEL` 适配 |
-| `src/task` | 任务调度器、执行引擎、上下文和行为树节点（含 `MidcourseController`） |
+| `src/task` | 任务调度器、执行引擎、上下文和行为树节点（含 `MidcourseController` 与 `E2eController`） |
 | `src/target` | 地面站／雷达目标存储与接收监测 |
 | `src/camera` | 吊舱控制、型号驱动、`plane::asio` 传输与原始帧转发器 |
 | `src/geo` | GeographicLib 地理计算封装 |
@@ -175,6 +176,9 @@ Radar UDP :7790 ── gcs_sim ──┘
 | `../../../3rdparty/common` | 本地预编译第三方库根目录 |
 | `../algorithm/midcourse_alg/build/libmidcourse_alg.so` | 中制导 AArch64 预编译动态库 |
 | `../algorithm/midcourse_alg/config/midcourse_algorithm.ini` | 随包打包至 `lib/midcourse_algorithm.ini` 的中制导共享配置 |
+| `../algorithm/e2e_alg/build/libe2e_alg.so` | 端到端反无 AArch64 预编译动态库（SONAME `libe2e_alg.so.2`） |
+| `../algorithm/e2e_alg/config` | 随包打包至 `config/e2e/config/` 的端到端四维模块化 JSON 配置 |
+| `../algorithm/e2e_alg/models` | 随包打包至 `config/e2e/models/` 的端到端 `.e2ewgt` 策略权重 |
 
 禁止使用 `find /`、全盘 `rg` 或类似方式扫描工程外目录；确认跨工程定义时直接读取上述精确路径，
 若检索意外命中其他外部路径应立即停止并说明。
@@ -184,7 +188,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 跨工程数据结构与算法接口统一位于 `../common/common_include`：
 
 - 公共数据模型与跨端报文使用 `plane::common`，数据模型头文件仅依赖 C++ 标准库；
-- 跨工程算法接口使用 `plane::algorithm`（本工程仅使用 `algorithm/midcourse_alg.h`）；
+- 跨工程算法接口使用 `plane::algorithm`（本工程使用 `algorithm/midcourse_alg.h` 与 `algorithm/e2e_alg.h`）；
 - JSON 序列化仅在 `Communication`（`plane_protocol`）内实现；
 - 业务模块不得另行定义等价的报文或算法接口结构。
 
@@ -263,6 +267,12 @@ Radar UDP :7790 ── gcs_sim ──┘
      暂停调用并清除待发角度，丢目标后立即恢复）；
    - 最后在有新雷达量测到达本 tick 时按时间顺序调用 `updateTarget`，供下一 tick 生效。
 
+**契约 C：`E2eController` 60 Hz 独立线程与接口调用契约**
+
+1. **会话初始化**：在 `E2eNode::dispatch` 中核对本机 `pod_model` 与 `e2e.config_file` 的 `"seeker"` 一致，锁存本机当前有效 WGS84 坐标（以海拔 `altitude` 为高度基准，经 `GeoCalculator::wgs84_to_ned_m` 投影）作为局部 `NED` 参考原点；调用 `E2eAlgorithm::init(config_file, log_dir + "/e2e")` 与 `set_vmax(e2e.v_max_m_s)`，推入首帧 `OwnState`、`GimbalState` 与来自 `TargetStore` 的最新有效首帧 `Cue`（兼容 `TaskInfo.targetHistory` 预置历史），切换 `set_mode(E2eMode::Warmup)`，向 `FlightControlModule` 注册高频遥测直推监听回调并启动独立 `60 Hz`（`16667 µs`）单调时钟控制线程。
+2. **60 Hz 实时步进与安全边界**：每拍先校验单调运行时长未超过 `e2e.timeout_ms`（默认 `300000 ms`），同步新帧序号递增的 `PodOpticalState`（未收新帧时不刷新 `optical_stamp_s`）与 `timestamp_ms` 严格递增的新 `GcsTarget` 脉冲；实时复核有效锁定靶机与本机水平距离，首次 `< e2e.auto_track_distance_m`（默认 `200.0 m`）时调用 `CameraControlApi::set_task_auto_lock_enabled(true)`；满 `e2e.warmup_duration_ms` 后无扰切换 `set_mode(E2eMode::Active)` 并由 `step()` 输出 `BodyRateThrust` 经 `FlightControlApi::set_body_rate_thrust` 下发；双轴预锁凝视一旦观测到 `tracking_valid() == true`、人工机械接管或 `PassAbortLatched` 即永久交权释放任务云台通道。任何 `step() != Ok`、`!out.valid`、`out.hold_fallback_requested`、超时或飞控异常均在当拍立即释放任务云台并调用 `clear_offboard()` 切回飞控 `Hold`。
+3. **停机与落盘顺序**：停止会话时先注销飞控高频监听回调，再通知并 `join` `60 Hz` 控制线程、释放任务云台通道，最后在实时热路径外阻塞调用 `E2eAlgorithm::flush_log()` 确保异步 `.e2elog` 黑匣子完整落盘。
+
 ## 7. 编码与依赖
 
 ### 7.1 基本规范
@@ -311,12 +321,12 @@ Radar UDP :7790 ── gcs_sim ──┘
 - 第三方库统一来自 `../../../3rdparty/common`，优先通过 CMake `find_package` 使用本地预编译产物，不得擅自联网下载或更换来源。
 - 缺少依赖时必须报告准确库名与查找路径并请求补充，不在工程内自行重实现等价第三方组件。
 - CMake 目标依赖传播按头文件暴露边界准确选择 `PRIVATE`、`PUBLIC` 或 `INTERFACE`。
-- 中制导通过 CMake imported target 直接链接带 SONAME 的 `libmidcourse_alg.so`，随包部署并由 `$ORIGIN/lib` 解析加载；工程不引入动态插件框架，也不引入图像或视频库。
+- 中制导与端到端算法分别通过 CMake imported target 直接链接带 SONAME 的 `libmidcourse_alg.so` 与 `libe2e_alg.so`（`libe2e_alg.so.2`），随包部署并由 `$ORIGIN/lib` 解析加载；工程不引入动态插件框架，也不引入图像或视频库。
 - 枚举与字符串转换统一复用项目已有的 `magic_enum`，不重复编写手写映射表。
 
 ## 8. 验证与交付
 
-- 部署统一采用全量运行包，可执行程序、`lib/`（核心动态库与 `lib/midcourse_algorithm.ini`）、启停与服务脚本、`config/plane.ini`、`config/seekers/*.ini`、`config/zenoh.json5` 及全部 `config/profiles/*.ini` 均以本次运行包为唯一来源；不读取、合并或继承板端旧配置，不保留旧版本兼容迁移路径。
+- 部署统一采用全量运行包，可执行程序、`lib/`（核心动态库、`libmidcourse_alg.so`、`libe2e_alg.so*` 与 `lib/midcourse_algorithm.ini`）、启停与服务脚本、`config/plane.ini`、`config/seekers/*.ini`、`config/e2e/`、`config/zenoh.json5` 及全部 `config/profiles/*.ini` 均以本次运行包为唯一来源；不读取、合并或继承板端旧配置，不保留旧版本兼容迁移路径。
 - 部署前必须校验完整运行包及配置引用完整性（`deployment.profile` 非空且指向随包预置）；校验失败时不得停止板端现有运行程序。
 - 全量同步覆盖全部配置与预置并清理包外遗留文件，仅保护运行目录下的 `logs/`（含 `logs/core/`）；整目录回退备份独立存放，不作为配置来源。
 - SITL 部署使用包内预置声明的 UDP 端口与 `tests/fleet.ini` 的 `simulator.host`，必须验证实际端口监听、飞控连接建立及核心遥测更新；串口连接按预置执行。

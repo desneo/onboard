@@ -119,7 +119,7 @@ python3 tools/fleetctl.py down --count 2
 
 ### 3.1 构建
 
-先交叉构建 ARM64 中制导库及其 C++ 测试（Python 扩展不进入部署验证）：
+先交叉构建 ARM64 中制导库与端到端算法库（Python 扩展不进入部署验证）：
 
 ```bash
 cmake -S ../algorithm/midcourse_alg -B ../algorithm/midcourse_alg/build \
@@ -128,6 +128,12 @@ cmake -S ../algorithm/midcourse_alg -B ../algorithm/midcourse_alg/build \
   -DMIDCOURSE_BUILD_PYTHON=OFF \
   -DBUILD_TESTING=ON
 cmake --build ../algorithm/midcourse_alg/build -j
+
+cmake -S ../algorithm/e2e_alg -B ../algorithm/e2e_alg/build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=../algorithm/e2e_alg/cmake/toolchains/aarch64-linux-gnu.cmake \
+  -DE2E_ALG_BUILD_PYTHON=OFF
+cmake --build ../algorithm/e2e_alg/build --target e2e_alg -j
 ```
 
 再使用同一 ARM64 算法库构建完整机载运行包及测试程序：
@@ -136,6 +142,7 @@ cmake --build ../algorithm/midcourse_alg/build -j
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++ \
   -DPLANE_MIDCOURSE_ALG_LIBRARY=../algorithm/midcourse_alg/build/libmidcourse_alg.so \
+  -DPLANE_E2E_ALG_LIBRARY=../algorithm/e2e_alg/build/libe2e_alg.so \
   -DBUILD_TESTING=ON
 cmake --build build -j
 ```
@@ -471,6 +478,18 @@ dyt_tg_sim start -m status_timeout
 `status_timeout` 验证 `1000 ms` 状态更新超时；模拟模块进入 `Striking` 后以 `100 Hz` 接管交班前最后一帧姿态设定值，
 不发送模式切换命令，也不进入实机启动配置。板端验收只有在用户确认 SITL 已启动后才允许发送控制；网络、权限或仿真环境缺失时必须明确报告阻塞。
 报告保存在 `logs/fleet/<run_id>/midcourse-report.json`，并保留各阶段 GCS 和机载原始日志。
+
+### 8.1 端到端（E2E）分支验收
+
+当 `[anti-uav].guidance_mode = e2e` 时，通过板端 ARM64 单元测试 `e2e_controller_test`、`config_simulation_test`、`pod_driver_test` 及板端运行包部署验证以下通过标准：
+
+| 场景 | 通过标准 |
+| --- | --- |
+| 分支选择与导引头防错配 | `[anti-uav].guidance_mode` 仅接受 `midcourse` 或 `e2e`；进入 `E2e` 时校验 `e2e.config_file` 的 `seeker` 与本机 `pod_model` 一致，不匹配立即拒绝启动 |
+| 单帧启动与 60 Hz 追击 | 收到至少 1 帧有效目标（含 `TaskInfo.targetHistory` 预置首帧）后无需等待 20 帧即可进入 `E2e`，完成 `Warmup` 预热后切入 `Active` 并持续下发 `BodyRateThrust` |
+| 水平距离 `< auto_track_distance_m` 自动跟踪 | 有效锁定靶机与本机水平大地线距离 `>= e2e.auto_track_distance_m`（默认 `200.0` m）时不触发自动锁定；首次严格小于该阈值时立即触发一次 `AutoLockTarget`，距离重新拉大不取消锁定，任务结束统一触发 `UnlockTarget` |
+| 双轴待命与预锁凝视交权 | 两轴导引头（如 `aisheng-d75`）在未有效跟踪时下发 `caged_pitch_deg` 待命角与预锁凝视角，一旦 `tracking_valid = true` 立即不可逆释放任务云台角度控制权 |
+| 最长运行超时与黑匣子落盘 | 自进入 `E2e` 起运行严格超过 `e2e.timeout_ms`（默认 `300000` ms 即 5 分钟）后立即停止 Offboard 切回 `Hold`、释放云台、刷盘非空 `<log_dir>/e2e/*.e2elog` 并上报 `TaskStatus::Failed`（不发送末制导 `TUNNEL Stop`） |
 
 ## 9. 不支持任务类型拒绝验证
 

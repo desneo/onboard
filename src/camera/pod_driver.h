@@ -31,6 +31,8 @@ struct PodTelemetry {
     PodFieldsDecoder fields_decoder = nullptr;
     std::optional<bool> auto_lock_enabled;
     bool tracking_valid = false;
+    double yaw_misalignment_deg = 0.0;
+    double pitch_misalignment_deg = 0.0;
     std::optional<PodGimbalTelemetry> gimbal;
 };
 

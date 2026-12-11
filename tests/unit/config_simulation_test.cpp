@@ -537,8 +537,51 @@ int main() {
         }
     }
     if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
-        config.fc_telemetry_rate_hz != 30) {
+        config.fc_telemetry_rate_hz != 30 ||
+        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::Midcourse ||
+        config.e2e_auto_track_distance_m != 200.0 || config.e2e_timeout_ms != 300000) {
         return 78;
+    }
+
+    // 校验 [anti-uav].guidance_mode 与 [e2e] 配置解析与非法值拦截。
+    const std::string fake_e2e_json = cleanup.seeker_dir + "/e2e_stub.json";
+    {
+        std::ofstream out(fake_e2e_json);
+        out << "{\"seeker\": \"aisheng-d75\"}\n";
+    }
+    const std::string valid_e2e_extra = "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = " + fake_e2e_json +
+                                        "\nauto_track_distance_m = 180.5\ntimeout_ms = 240000\n"
+                                        "warmup_duration_ms = 1500\nv_max_m_s = 32.5\ngaze_assist_enable = false\n"
+                                        "caged_pitch_deg = -45.0\n";
+    if (!write_main(valid_e2e_extra, tree_options) || !plane::core::load_config(path, config, &first) ||
+        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::E2e ||
+        config.e2e_config_file != fake_e2e_json || config.e2e_auto_track_distance_m != 180.5 ||
+        config.e2e_timeout_ms != 240000 || config.e2e_warmup_duration_ms != 1500 || config.e2e_v_max_m_s != 32.5 ||
+        config.e2e_gaze_assist_enable || config.e2e_caged_pitch_deg != -45.0) {
+        return 79;
+    }
+    for (const auto* invalid_extra : {
+             "[anti-uav]\nguidance_mode = e2e_check\n",
+             "[anti-uav]\nguidance_mode = unknown\n",
+             "[e2e]\nauto_track_distance_m = 0\n",
+             "[e2e]\nauto_track_distance_m = -10\n",
+             "[e2e]\ntimeout_ms = 0\n",
+             "[e2e]\ntimeout_ms = -1000\n",
+             "[e2e]\nv_max_m_s = 10.0\n",
+             "[e2e]\nv_max_m_s = 80.0\n",
+             "[e2e]\ngaze_assist_enable = yes\n",
+             "[e2e]\ncaged_pitch_deg = -100.0\n",
+             "[e2e]\nconfig_file = /nonexistent/path/e2e.json\n",
+         }) {
+        if (!write_main(invalid_extra, tree_options)) return 80;
+        if (plane::core::load_config(path, config, &first) ||
+            config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::E2e) {
+            return 81;
+        }
+    }
+    if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
+        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::Midcourse) {
+        return 82;
     }
     for (const auto member : {&RequiredOptions::pod_state_report_hz, &RequiredOptions::tree_update_rate_hz,
                               &RequiredOptions::target_history_size, &RequiredOptions::target_timeout_ms}) {

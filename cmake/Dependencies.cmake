@@ -12,6 +12,15 @@ set(PLANE_MIDCOURSE_ALG_LIBRARY
 set(PLANE_MIDCOURSE_ALG_CONFIG
     "${CMAKE_SOURCE_DIR}/../algorithm/midcourse_alg/config/midcourse_algorithm.ini"
     CACHE FILEPATH "中制导算法共享 INI 配置文件")
+set(PLANE_E2E_ALG_LIBRARY
+    "${CMAKE_SOURCE_DIR}/../algorithm/e2e_alg/build/libe2e_alg.so"
+    CACHE FILEPATH "端到端反无算法 aarch64 动态库")
+set(PLANE_E2E_ALG_CONFIG_DIR
+    "${CMAKE_SOURCE_DIR}/../algorithm/e2e_alg/config"
+    CACHE PATH "端到端反无算法 JSON 配置目录")
+set(PLANE_E2E_ALG_MODELS_DIR
+    "${CMAKE_SOURCE_DIR}/../algorithm/e2e_alg/models"
+    CACHE PATH "端到端反无算法权重模型目录")
 set(_plane_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
 if(NOT _plane_target_arch MATCHES "^(aarch64|arm64|ARM64)$")
   if(CMAKE_CXX_COMPILER_TARGET MATCHES "^(aarch64|arm64|ARM64)")
@@ -120,6 +129,21 @@ set_target_properties(plane_midcourse_alg PROPERTIES
 # 防止两套公共模型在后续升级时发生偏差。
 target_link_libraries(plane_midcourse_alg INTERFACE plane_common_include)
 
+if(NOT EXISTS "${PLANE_E2E_ALG_LIBRARY}")
+  message(FATAL_ERROR "缺少端到端算法库: ${PLANE_E2E_ALG_LIBRARY}")
+endif()
+if(NOT EXISTS "${PLANE_E2E_ALG_CONFIG_DIR}/e2e.json")
+  message(FATAL_ERROR "缺少端到端算法配置文件: ${PLANE_E2E_ALG_CONFIG_DIR}/e2e.json")
+endif()
+if(NOT EXISTS "${PLANE_E2E_ALG_MODELS_DIR}")
+  message(FATAL_ERROR "缺少端到端算法模型目录: ${PLANE_E2E_ALG_MODELS_DIR}")
+endif()
+add_library(plane_e2e_alg SHARED IMPORTED GLOBAL)
+set_target_properties(plane_e2e_alg PROPERTIES
+  IMPORTED_LOCATION "${PLANE_E2E_ALG_LIBRARY}")
+# 端到端算法公共接口同样仅由 common_include 提供，禁止引用算法源码私有头。
+target_link_libraries(plane_e2e_alg INTERFACE plane_common_include)
+
 add_library(plane_deps INTERFACE)
 target_link_libraries(plane_deps INTERFACE
   fmt::fmt
@@ -143,6 +167,7 @@ add_library(plane::eventpp ALIAS plane_eventpp)
 add_library(plane::magic_enum ALIAS plane_magic_enum)
 add_library(plane::nlohmann_json ALIAS plane_nlohmann_json)
 add_library(plane::midcourse_alg ALIAS plane_midcourse_alg)
+add_library(plane::e2e_alg ALIAS plane_e2e_alg)
 
 foreach(_target fmt::fmt spdlog::spdlog GeographicLib::GeographicLib MAVSDK::mavsdk
                 zenohc::lib zenohcxx::zenohc)
@@ -173,6 +198,7 @@ if(_plane_is_arm64_target AND
 endif()
 
 get_filename_component(_plane_midcourse_alg_dir "${PLANE_MIDCOURSE_ALG_LIBRARY}" DIRECTORY)
+get_filename_component(_plane_e2e_alg_dir "${PLANE_E2E_ALG_LIBRARY}" DIRECTORY)
 set(_plane_bundle_lib_dir_list
   "${PLANE_3RDPARTY_DIR}/fmt/12.2.0/${PLANE_PLATFORM_DIR}/lib"
   "${PLANE_3RDPARTY_DIR}/spdlog/v1.17.0/${PLANE_PLATFORM_DIR}/lib"
@@ -181,5 +207,6 @@ set(_plane_bundle_lib_dir_list
   "${PLANE_3RDPARTY_DIR}/zenohc/1.10.0/${PLANE_PLATFORM_DIR}/lib"
   "${PLANE_3RDPARTY_DIR}/behaviortree/4.10.0/${PLANE_PLATFORM_DIR}/lib"
   "${_plane_midcourse_alg_dir}"
+  "${_plane_e2e_alg_dir}"
 )
 list(JOIN _plane_bundle_lib_dir_list ":" PLANE_BUNDLE_LIB_DIRS)

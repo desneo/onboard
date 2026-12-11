@@ -35,6 +35,7 @@ PROFILE_DIR = "config/profiles"
 SEEKER_DIR = "config/seekers"
 COMMON_SEEKER_SOURCE_DIR = ROOT.parent / "common" / "config" / "seekers"
 DEFAULT_MIDCOURSE_CONFIG = "lib/midcourse_algorithm.ini"
+DEFAULT_E2E_CONFIG = "config/e2e/config/e2e.json"
 SITL_REMOTE_PORT_RANGES = ((14580, 14589), (14280, 14289))
 SERIAL_BAUD_RATES = frozenset(
     (
@@ -418,13 +419,13 @@ def require_local_commands(commands: Iterable[str]) -> None:
 def bundle_problems(bundle: Path) -> list[str]:
     required_files = [
         "plane", "runplane.sh", "stopplane.sh", "install-plane-service.sh", PLANE_CONFIG,
-        "config/zenoh.json5", DEFAULT_MIDCOURSE_CONFIG,
+        "config/zenoh.json5", DEFAULT_MIDCOURSE_CONFIG, DEFAULT_E2E_CONFIG,
     ]
     required_files.extend(f"{PROFILE_DIR}/{path.name}" for path in sorted((ROOT / PROFILE_DIR).glob("*.ini")))
     common_seekers = sorted(COMMON_SEEKER_SOURCE_DIR.glob("*.ini"))
     if common_seekers:
         required_files.extend(f"{SEEKER_DIR}/{path.name}" for path in common_seekers)
-    required_dirs = ["lib", SEEKER_DIR]
+    required_dirs = ["lib", SEEKER_DIR, "config/e2e/config", "config/e2e/models"]
     problems = [name for name in required_files if not (bundle / name).is_file()]
     problems.extend(name + "/" for name in required_dirs if not (bundle / name).is_dir())
     if not common_seekers:
@@ -1092,6 +1093,14 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
         raise FleetError(f"读取中制导算法参数文件失败: {exc}") from exc
     if not algorithm_parser.has_section("midcourse_algorithm"):
         raise FleetError("中制导算法参数文件缺少 [midcourse_algorithm] 章节")
+    guidance_mode = parser.get("anti-uav", "guidance_mode", fallback="midcourse").strip()
+    if guidance_mode not in {"midcourse", "e2e"}:
+        raise FleetError(f"运行包 {PLANE_CONFIG} 的 anti-uav.guidance_mode 非法: {guidance_mode}（仅允许 midcourse 或 e2e）")
+    e2e_config_reference = parser.get("e2e", "config_file", fallback=DEFAULT_E2E_CONFIG).strip()
+    if guidance_mode == "e2e" or parser.has_option("e2e", "config_file"):
+        if not e2e_config_reference:
+            raise FleetError(f"运行包 {PLANE_CONFIG} 的 e2e.config_file 不能为空")
+        bundle_config_file(bundle, e2e_config_reference, "e2e.config_file")
     if configuration.get("camera", "pod_model") in {"aisheng-d75", "zhongke_d80"}:
         seeker_dir = configuration.get("deployment", "seeker_config_dir").strip()
         if not seeker_dir:

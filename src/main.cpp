@@ -72,9 +72,10 @@ int main(int argc, char** argv) {
                 build_info.build_type);
     SPDLOG_INFO(
         "运行配置: safeHeight_m={:.1f} state_report_period_ms={} fc_telemetry_rate_hz={} is_sim={} "
-        "flush_interval_ms={} log_level={}",
+        "flush_interval_ms={} log_level={} guidance_mode={}",
         config.system_param.safeHeight_m, config.state_report_period_ms, config.fc_telemetry_rate_hz,
-        config.is_sim ? "true" : "false", config.log_flush_interval_ms, plane::core::log_level_name(config.log_level));
+        config.is_sim ? "true" : "false", config.log_flush_interval_ms, plane::core::log_level_name(config.log_level),
+        plane::core::anti_uav_guidance_mode_name(config.anti_uav_guidance_mode));
 
     plane::core::LogLevelWatcher log_level_watcher(config_path);
     log_level_watcher.start();

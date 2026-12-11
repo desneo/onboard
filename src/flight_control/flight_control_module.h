@@ -61,6 +61,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool set_ned_velocity_acceleration(const plane::common::VelocityCommand& command,
                                        double current_yaw_deg, std::string& error) override;
     bool set_attitude(const AttitudeSetpoint& setpoint, std::string& error) override;
+    bool set_body_rate_thrust(const BodyRateThrustSetpoint& setpoint, std::string& error) override;
     bool get_cached_flight_control_params(FlightControlParams& params, std::string& error) const override;
     std::optional<TerminalGuidanceStatus> terminal_guidance_status() const override;
     bool start_terminal_guidance(std::uint64_t expected_link_generation, std::string& error) override;
@@ -71,6 +72,8 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::string link_state() const override;
     plane::flight_control::FlightStatus flight_status() const override;
     plane::common::VehicleState own_state() const override;
+    OwnMotionState own_motion_state() const override;
+    void set_motion_state_listener(std::function<void(const OwnMotionState&)> listener) override;
 
    private:
     struct TelemetryCache {
@@ -85,6 +88,10 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
         float roll_deg = 0.0F;
         float pitch_deg = 0.0F;
         float yaw_deg = 0.0F;
+        float roll_rate_rad_s = 0.0F;
+        float pitch_rate_rad_s = 0.0F;
+        float yaw_rate_rad_s = 0.0F;
+        bool body_rate_valid = false;
         float vn_m_s = 0.0F;
         float ve_m_s = 0.0F;
         float vd_m_s = 0.0F;
@@ -98,6 +105,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
         int mission_total = 0;
         float takeoff_altitude_m = 0.0F;
         ManualTakeover::Clock::time_point position_updated{};
+        ManualTakeover::Clock::time_point motion_updated{};
         ManualTakeover::Clock::time_point mission_progress_updated{};
         ManualTakeover::Clock::time_point armed_updated{};
         ManualTakeover::Clock::time_point ground_updated{};
@@ -128,6 +136,8 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void refresh_flight_control_params_cache_if_needed();
     void invalidate_flight_control_params_cache(const std::string& reason);
     plane::common::VehicleState build_own_state_locked() const;
+    OwnMotionState build_own_motion_state_locked() const;
+    void notify_motion_state(const OwnMotionState& motion) const;
     bool ensure_connected(std::string& error, const std::string& operation);
     FlightStatus flight_status_locked() const;
     std::optional<plane::common::Alert> update_link_state_locked(bool connected);
@@ -203,14 +213,18 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::int64_t last_flight_control_params_attempt_ms_ = 0;
 
     std::mutex offboard_mutex_;
-    enum class OffboardSetpointKind { None, VelocityNed, Attitude };
+    enum class OffboardSetpointKind { None, VelocityNed, Attitude, AttitudeRate };
     mavsdk::Offboard::VelocityNedYaw velocity_setpoint_;
     std::optional<mavsdk::Offboard::AccelerationNed> acceleration_setpoint_;
     mavsdk::Offboard::Attitude attitude_setpoint_;
+    mavsdk::Offboard::AttitudeRate attitude_rate_setpoint_;
     OffboardSetpointKind offboard_setpoint_kind_ = OffboardSetpointKind::None;
     bool offboard_active_ = false;
     bool offboard_handover_ = false;
     std::int64_t last_offboard_start_ms_ = 0;
+
+    mutable std::mutex motion_listener_mutex_;
+    std::function<void(const OwnMotionState&)> motion_state_listener_;
 
     std::thread monitor_thread_;
     std::thread offboard_thread_;
