@@ -291,7 +291,7 @@ void test_aisheng() {
                 "艾晟 7 态伺服枚举解码错误");
     }
 
-    // 归中电锁（0）属于锁定态，运动前需先解除电锁并满足 >=50ms 间隔
+    // 归中电锁（0）属于锁定态，运动前需先解除电锁，等待自检结束且满 >=250ms 解锁稳定期后再发送运动帧
     transport.incoming.push_back(aisheng_telemetry(true, 0, 0, 1, 0));
     driver.tick(now + 100ms);
     auto begin = transport.outgoing.size();
@@ -302,55 +302,102 @@ void test_aisheng() {
     driver.tick(now + 120ms);
     require(transport.outgoing.size() == begin + 1, "艾晟在确认解锁之前发送了运动指令");
     transport.incoming.push_back(aisheng_telemetry(false));
-    driver.tick(now + 140ms);
-    require(transport.outgoing.size() == begin + 1, "艾晟未满足 >=50ms 离散帧间隔即发送了运动指令");
-    driver.tick(now + 151ms);
+    driver.tick(now + 250ms);
+    require(transport.outgoing.size() == begin + 1, "艾晟未满足 >=250ms 解锁稳定期即提前发送了运动指令");
+    auto self_checking = aisheng_telemetry(false);
+    self_checking[3] = 3;
+    seal(self_checking, 3);
+    transport.incoming.push_back(self_checking);
+    driver.tick(now + 351ms);
+    require(transport.outgoing.size() == begin + 1, "艾晟在解锁过渡自检中(frame[3]==3)时提前发送了运动指令");
+    transport.incoming.push_back(aisheng_telemetry(false));
+    driver.tick(now + 360ms);
     require_aisheng_command(transport, begin + 1, 0x90, 0x02BC, 0, "艾晟俯仰归零未保持偏航角");
+
+    // 0xB1 按 0.1 °/s 比例尺编码并限幅在 [-100, +100]
+    const PodCommand rate_exact{PodCommandType::SetRate, -6.0, 5.0};
+    begin = transport.outgoing.size();
+    require(driver.apply(rate_exact, now + 420ms, fixture.error), "艾晟拒绝精确比例尺双轴速度");
+    const auto& exact_speed = transport.outgoing.back();
+    require(transport.outgoing.size() == begin + 1 && exact_speed[3] == 0xB1 && exact_speed[4] == 50 &&
+                exact_speed[5] == 0 && exact_speed[6] == 0xC4 && exact_speed[7] == 0xFF,
+            "艾晟双轴速度 0.1°/s 比例尺或字节序错误");
 
     const PodCommand rate{PodCommandType::SetRate, -60, 30};
     begin = transport.outgoing.size();
-    require(driver.apply(rate, now + 210ms, fixture.error), "艾晟拒绝双轴速度");
+    require(driver.apply(rate, now + 485ms, fixture.error), "艾晟拒绝饱和双轴速度");
     const auto& speed = transport.outgoing.back();
-    require(transport.outgoing.size() == begin + 1 && speed[3] == 0xB1 && speed[4] == 50 && speed[5] == 0 &&
+    require(transport.outgoing.size() == begin + 1 && speed[3] == 0xB1 && speed[4] == 100 && speed[5] == 0 &&
                 speed[6] == 0x9C && speed[7] == 0xFF,
-            "艾晟双轴速度的符号、量纲或字节序错误");
+            "艾晟双轴速度协议范围 [-100, +100] 限幅或符号错误");
+
+    // 短间隔（20ms）松手双零：不得在 <65ms 内贴包发出，须按 >=65ms 间隔连发 3 帧 0xB1(0,0) 确保实机可靠停车
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::SetRate}, now + 505ms, fixture.error), "艾晟拒绝短间隔松手零速");
+    require(transport.outgoing.size() == begin && driver.has_pending_commands(),
+            "艾晟短间隔松手零速未遵守 >=65ms 节拍即贴包发出");
+    driver.tick(now + 545ms);
+    require(transport.outgoing.size() == begin, "艾晟短间隔松手零速未满 65ms 提前发出");
+    driver.tick(now + 550ms);
+    require_aisheng_command(transport, begin, 0xB1, 0, 0, "艾晟短间隔松手零速第 1 帧未在 65ms 发出");
+    require(driver.has_pending_commands(), "艾晟松手零速未继续保留后续冗余确认帧");
+    driver.tick(now + 615ms);
+    require_aisheng_command(transport, begin + 1, 0xB1, 0, 0, "艾晟短间隔松手零速第 2 帧未按 65ms 间隔发出");
+    driver.tick(now + 680ms);
+    require_aisheng_command(transport, begin + 2, 0xB1, 0, 0, "艾晟短间隔松手零速第 3 帧未按 65ms 间隔发出");
+    require(!driver.has_pending_commands(), "艾晟短间隔松手零速 3 帧发完后队列未清空");
+
+    // SetRate 发出后 20ms 内切换离散 SetAngles：同样须遵守 >=65ms 0xB1 后间隔
+    begin = transport.outgoing.size();
+    require(driver.apply(rate_exact, now + 750ms, fixture.error), "艾晟拒绝切换测试速度");
+    require(transport.outgoing.size() == begin + 1, "艾晟切换测试首帧速度未立即发出");
+    require(driver.apply(follow_angles, now + 770ms, fixture.error), "艾晟拒绝速度冷却期内切换角度指令");
+    require(transport.outgoing.size() == begin + 1 && driver.has_pending_commands(),
+            "艾晟在 0xB1 发出后 <65ms 内贴包发送了 0x90");
+    driver.tick(now + 815ms);
+    require_aisheng_command(transport, begin + 1, 0x90, static_cast<std::uint16_t>(static_cast<std::int16_t>(-500)),
+                            1000, "艾晟在 0xB1 冷却期满后未准时发出切换角度指令");
 
     transport.incoming.push_back(aisheng_telemetry(true));
-    driver.tick(now + 300ms);
-    require(driver.apply(rate, now + 310ms, fixture.error), "艾晟拒绝排队速度");
-    require(driver.apply(PodCommand{PodCommandType::SetRate}, now + 370ms, fixture.error), "艾晟拒绝零速");
+    driver.tick(now + 880ms);
+    require(driver.apply(rate, now + 890ms, fixture.error), "艾晟拒绝排队速度");
+    require(driver.apply(PodCommand{PodCommandType::SetRate}, now + 950ms, fixture.error), "艾晟拒绝零速");
     const auto stopped_size = transport.outgoing.size();
     require(transport.outgoing.back()[3] == 0xB1 && transport.outgoing.back()[4] == 0 &&
                 transport.outgoing.back()[6] == 0,
             "艾晟松手未发送零速");
     transport.incoming.push_back(aisheng_telemetry(false));
-    driver.tick(now + 430ms);
+    driver.tick(now + 1220ms);
     require(transport.outgoing.size() == stopped_size, "艾晟松手后执行了延迟速度指令");
 
     transport.incoming.push_back(aisheng_telemetry(true));
-    driver.tick(now + 500ms);
-    require(driver.apply(PodCommand{PodCommandType::ZeroYaw}, now + 520ms, fixture.error), "艾晟拒绝排队归零");
+    driver.tick(now + 1300ms);
+    require(driver.apply(PodCommand{PodCommandType::ZeroYaw}, now + 1320ms, fixture.error), "艾晟拒绝排队归零");
     const auto before_timeout_size = transport.outgoing.size();
     transport.incoming.push_back(aisheng_telemetry(false));
-    driver.tick(now + 1600ms);
+    driver.tick(now + 2400ms);
     require(transport.outgoing.size() == before_timeout_size, "艾晟遥测断流恢复后执行了延迟归零");
 
     transport.incoming.push_back(aisheng_telemetry(true));
-    driver.tick(now + 1700ms);
+    driver.tick(now + 2500ms);
     begin = transport.outgoing.size();
-    require(driver.apply(PodCommand{PodCommandType::ZeroYaw}, now + 1710ms, fixture.error),
+    require(driver.apply(PodCommand{PodCommandType::ZeroYaw}, now + 2510ms, fixture.error),
             "艾晟未请求解除电锁");
     require_aisheng_command(transport, begin, 0x9E, 0, 0, "艾晟未发送单帧解除电锁");
-    driver.tick(now + 1910ms);
+    transport.incoming.push_back(aisheng_telemetry(true));
+    driver.tick(now + 2710ms);
+    require(transport.outgoing.size() == begin + 1, "艾晟在 200ms 过渡期内过早抢发了重试 0x9E");
+    transport.incoming.push_back(aisheng_telemetry(true));
+    driver.tick(now + 2860ms);
     require_aisheng_command(transport, begin + 1, 0x9E, 0, 0, "艾晟解除电锁重试未发送单帧 0x9E");
     transport.incoming.push_back(aisheng_telemetry(false));
-    driver.tick(now + 1960ms);
+    driver.tick(now + 3110ms);
     require_aisheng_command(transport, begin + 2, 0x90, 0, static_cast<std::uint16_t>(static_cast<std::int16_t>(-1200)),
                             "艾晟重试解锁后未发送待执行偏航归零");
 
     transport.incoming.push_back(aisheng_telemetry(false, 0, 0, 1, /*servo_override=*/7));
-    driver.tick(now + 2020ms);
-    require(!driver.apply(rate, now + 2030ms, fixture.error), "艾晟在未知伺服状态(7)下接受了运动指令");
+    driver.tick(now + 3180ms);
+    require(!driver.apply(rate, now + 3190ms, fixture.error), "艾晟在未知伺服状态(7)下接受了运动指令");
 }
 
 void test_aisheng_discrete_commands() {
@@ -392,10 +439,12 @@ void test_aisheng_discrete_commands() {
     driver.tick(now + 80ms);
     require(transport.outgoing.size() == begin + 1, "艾晟在伺服未就绪时发送了点选锁定");
     transport.incoming.push_back(aisheng_telemetry(false));
-    driver.tick(now + 90ms);
+    driver.tick(now + 150ms);
+    require(transport.outgoing.size() == begin + 1, "艾晟在解锁稳定期未满时提前发送了点选锁定");
+    driver.tick(now + 270ms);
     require_aisheng_command(transport, begin + 1, 0xB7, 960, 540, "艾晟点选锁定中心坐标或单帧错误");
 
-    now += 200ms;
+    now += 400ms;
     begin = transport.outgoing.size();
     require(driver.apply(point_command(0.0, 0.0), now, fixture.error), "艾晟拒绝左上边界点选锁定");
     require_aisheng_command(transport, begin, 0xB7, 0, 0, "艾晟左上边界坐标换算错误");
@@ -516,9 +565,14 @@ void test_aisheng_auto_lock() {
             "艾晟退出自动锁定后未发送连续速度");
     now += 10ms;
     begin = transport.outgoing.size();
-    require(driver.apply(rate, now, fixture.error) && transport.outgoing.size() == begin + 1 &&
-                transport.outgoing.back()[3] == 0xB1,
-            "艾晟连续速度重复退出自动锁定或阻塞自身");
+    const PodCommand updated_rate{PodCommandType::SetRate, -8.0, 8.0};
+    require(driver.apply(updated_rate, now, fixture.error) && transport.outgoing.size() == begin &&
+                driver.has_pending_commands(),
+            "艾晟连续速度在 65ms 冷却期内贴包发送或调用失败");
+    now += 55ms;
+    driver.tick(now);
+    require_aisheng_command(transport, begin, 0xB1, 80, static_cast<std::uint16_t>(static_cast<std::int16_t>(-80)),
+                            "艾晟连续速度重复退出自动锁定或未在 65ms 节拍发出最新速度");
 
     apply_auto_lock(now);
     now += 60ms;
@@ -579,14 +633,17 @@ void test_aisheng_auto_lock() {
     driver.tick(now + 60ms);
     require_aisheng_command(transport, begin + 1, 0x9E, 0, 0, "艾晟电锁态自动锁定未发 0x9E");
     transport.incoming.push_back(aisheng_telemetry(false));
-    driver.tick(now + 110ms);
+    driver.tick(now + 150ms);
+    require(transport.outgoing.size() == begin + 2, "艾晟电锁态自动锁定在解锁稳定期未满前提前发送了 0x5F");
+    transport.incoming.push_back(aisheng_telemetry(false));
+    driver.tick(now + 310ms);
     require_aisheng_command(transport, begin + 2, 0x5F, 0, 0, "艾晟解锁后自动锁定 0x5F 被任务角度覆盖");
-    driver.tick(now + 160ms);
+    driver.tick(now + 360ms);
     require_aisheng_command(transport, begin + 3, 0x90, 1000, static_cast<std::uint16_t>(static_cast<std::int16_t>(-500)),
                             "艾晟自动锁定发出后待发任务角度未继续发送");
 
     // 有效跟踪遥测到达时，自动清除尚在等待 50ms 间隔的任务角度
-    now += 220ms;
+    now += 450ms;
     begin = transport.outgoing.size();
     require(driver.apply_task_angles(15.0, -6.0, now, fixture.error), "艾晟任务角度发送失败");
     require_aisheng_command(transport, begin, 0x90, 1500, static_cast<std::uint16_t>(static_cast<std::int16_t>(-600)),
@@ -702,10 +759,10 @@ void test_repeat_send_failure() {
                 "艾晟未接受等待解锁的点选命令");
         transport.fail_on_send_attempt = transport.send_attempts + 1;
         transport.incoming.push_back(aisheng_telemetry(true));
-        fixture.driver->tick(fixture.now + 210ms);
+        fixture.driver->tick(fixture.now + 360ms);
         const auto failed_size = transport.outgoing.size();
         transport.incoming.push_back(aisheng_telemetry(false));
-        fixture.driver->tick(fixture.now + 270ms);
+        fixture.driver->tick(fixture.now + 620ms);
         require(transport.outgoing.size() == failed_size,
                 "艾晟自动解除电锁重试失败后仍执行了待发点选命令");
     }
@@ -719,10 +776,10 @@ void test_repeat_send_failure() {
                 "艾晟未接受等待解锁的点选命令");
         transport.fail_on_send_attempt = transport.send_attempts + 1;
         transport.incoming.push_back(aisheng_telemetry(false));
-        fixture.driver->tick(fixture.now + 70ms);
+        fixture.driver->tick(fixture.now + 260ms);
         const auto failed_size = transport.outgoing.size();
         transport.incoming.push_back(aisheng_telemetry(false));
-        fixture.driver->tick(fixture.now + 130ms);
+        fixture.driver->tick(fixture.now + 320ms);
         require(transport.outgoing.size() == failed_size, "艾晟待发点选发送失败后仍继续发送");
     }
 }
@@ -1731,7 +1788,21 @@ void test_motion_limits_from_ini() {
         const auto& frame = fixture.transport->outgoing.back();
         const int raw_yaw = decode_i16(frame, 4);
         const int raw_pitch = decode_i16(frame, 6);
-        require(raw_yaw == -50 && raw_pitch == 25, "艾晟未按自定义 az_rate_max_deg_s / el_rate_max_deg_s 分轴限幅");
+        require(raw_yaw == -100 && raw_pitch == 100, "艾晟超出 0xB1 满量程时未饱和在 [-100, +100]");
+
+        PodMotionLimits fine_rate_limits = loaded;
+        fine_rate_limits.max_yaw_rate_deg_s = 8.0;
+        fine_rate_limits.max_pitch_rate_deg_s = 4.5;
+        DriverFixture fine_fixture("aisheng-d75", false, fine_rate_limits);
+        fine_fixture.transport->incoming.push_back(aisheng_telemetry(false));
+        require(fine_fixture.driver->tick(fine_fixture.now).has_value(), "艾晟细粒度限速测试未收到初始遥测");
+        require(fine_fixture.driver->apply(PodCommand{PodCommandType::SetRate, 20.0, -20.0},
+                                           fine_fixture.now + 60ms, fine_fixture.error) &&
+                    fine_fixture.transport->outgoing.size() == 1,
+                "艾晟细粒度自定义角速度限幅下发失败");
+        const auto& fine_frame = fine_fixture.transport->outgoing.back();
+        require(decode_i16(fine_frame, 4) == -80 && decode_i16(fine_frame, 6) == 45,
+                "艾晟未按自定义 az_rate_max_deg_s / el_rate_max_deg_s 分轴限幅");
     }
     {
         DriverFixture fixture("zhongke_d80", false, loaded);
