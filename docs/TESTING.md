@@ -171,7 +171,7 @@ cd /home/firefly/plane
 
 ### 3.3 部署预置板端验收
 
-1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_d75` 一号机，在 `192.168.1.56:14580` 提供飞控 UDP 连接、`192.168.1.56:8001` 提供吊舱 TCP 服务端，并提供 `rtsp://192.168.1.56:8554/aisheng_d75` 视频流。
+1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_d75` 一号机，在 `192.168.1.56:14580` 提供飞控 UDP 连接、`192.168.1.56:8001` 提供吊舱 TCP 服务端，并提供 `rtsp://192.168.1.56:8554/aisheng_d75_1` 视频流。
 2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_aisheng-d75.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
 3. 确认机载监听 `192.168.1.100:7447`，主动连接正在 TCP `7447` 监听的地面站 `192.168.1.41` 及其他飞机。检查地面站收到 `uav1` 的 `AgentInfo` 和持续的 `VehicleState`。可从同一网络显式连接机载并查询：
 
@@ -180,7 +180,7 @@ cd /home/firefly/plane
 ```
 
 通过标准为启动日志显示匹配 `uav1`、飞控实际连接到 `14580`、吊舱 TCP 使用本地源地址 `192.168.1.120` 连接远端 `8001`，并收到 `fcLinkState=connected` 的有效位置遥测。
-查询结果应包含 `agentId=uav1`、`boardIp=192.168.1.100`、`videoUrl=rtsp://192.168.1.56:8554/aisheng_d75` 和 `isSim=true`。
+查询结果应包含 `agentId=uav1`、`boardIp=192.168.1.100`、`videoUrl=rtsp://192.168.1.56:8554/aisheng_d75_1` 和 `isSim=true`。
 
 ### 3.4 开机自启和崩溃恢复验收
 
@@ -210,7 +210,7 @@ cd /home/firefly/plane
   覆盖按 `board_ip` 匹配飞机 ID/RTSP、UDP 与串口飞控、单机预置及 `profile` 缺失/为空、读取失败、重复 ID/IP、必填项无效（含 `camera.pod_state_report_hz`、`behavior_tree.tree_update_rate_hz`、`midcourse.target_history_size`、`midcourse.target_timeout_ms`）、零匹配和多匹配。
   覆盖 `pod_local_ip` 正常读取及缺失/格式非法/非本机地址时仍完成主配置加载且不参与身份匹配、不阻塞 `fleetctl` 部署；覆盖状态帧转发缺省/显式关闭、UDP/串口地址及非法值校验；
   覆盖 `midcourse.handover_signal`（缺省 `handover_ready`、显式 `handover_ready`/`following` 及非法值）、`terminal_guidance.enter_on_handover`（缺省 `true`、显式 `true/false` 及非法值）与 `status_validity_ms`、`start_timeout_ms`、`status_timeout_ms`、`stop_timeout_ms`（默认值 `200`/`200`/`1000`/`200` ms、正整数、零、负数及非法值）；
-  覆盖三款 `pod_model` 到 `plane::common::SeekerType` 映射、`[deployment].seeker_config_dir` 两轴 `<pod_model>.ini` 含 `[seeker]` 节校验（捷联 `jielian_a2416a` 不读取）、`[midcourse].algorithm_config_file` 显式配置时含 `[midcourse_algorithm]` 节校验、主配置拒绝 `[midcourse_algorithm]` 节、`target_history_size` 边界 `5` 和 `30` 及越界值，以及 `tree_update_rate_hz` 到 `update_dt_s` 换算。所有重载失败均保留原有效配置，切换预置不残留旧飞控连接或转发地址。
+  覆盖四款 `pod_model`（`aisheng-d75`、`aisheng-d65`、`zhongke_d80`、`jielian_a2416a`）到 `plane::common::SeekerType` 映射、`[deployment].seeker_config_dir` 两轴 `<pod_model>.ini` 含 `[seeker]` 节校验（捷联 `jielian_a2416a` 不读取）、`[midcourse].algorithm_config_file` 显式配置时含 `[midcourse_algorithm]` 节校验、主配置拒绝 `[midcourse_algorithm]` 节、`target_history_size` 边界 `5` 和 `30` 及越界值，以及 `tree_update_rate_hz` 到 `update_dt_s` 换算。所有重载失败均保留原有效配置，切换预置不残留旧飞控连接或转发地址。
 - `fleetctl` 单测：验证默认清单路径、`--config` 覆盖及完整运行包唯一配置来源（板端旧配置损坏或为空不影响部署；包内 `profile` 无效在停机前拒绝部署；包内 `safe_height_m = 20` 覆盖板端 `30`，
   预置全覆盖、包外遗留文件删除、`logs/` 与 `logs/core/` 保留；SITL 端口及启用的 UDP 状态转发目的端口唯一、不冲突且远端实际监听，串口转发不检查远端 UDP）。
 - `radar_target_filter`（`tools/gcs_sim/tests`）：验证无速度/方位角航迹、JSON 容错、空扫描、`coasting` 忽略、`confirmed` 过滤、严格递增时间戳、多友机全局匹配、`50 米`门限、NED 状态外推、过期状态失败关闭，以及友机未出现在雷达帧时仍转发靶机。
@@ -303,7 +303,7 @@ TCP 另须验证流式拆包/粘包/坏帧重同步、对端断开后的自动�
 校验和错误帧不转发、关闭配置不创建输出；回环 UDP 核对一帧一数据报，PTY 串口核对 raw `8N1`、完整字节序列、部分写入和重连；
 输出断开、发送失败和队列溢出时丢弃旧帧、限频告警并恢复新帧转发，不改变吊舱控制、遥测连接状态和 `PodState`。
 
-板端默认使用 `rocket_aisheng_d75`，其他型号按 `--aircraft-model` 切换 `rocket_jielian_a2416a` 或 `rocket_zhongke_d80`，
+板端默认使用 `rocket_aisheng_d75`，其他型号按 `--aircraft-model` 切换 `rocket_aisheng_d65`、`rocket_jielian_a2416a` 或 `rocket_zhongke_d80`，
 按 `interfaces.tsv` 核对飞控 UDP 与吊舱控制（艾晟与捷联为 `control_tcp`，中科为 `control_udp`）端口。部署到 `uav1` 前确认同一网口同时存在
 `192.168.1.100/24` 和 `192.168.1.120/24`（真机导引头网段板卡辅助 IP 要求见 [`README.md`](../README.md#部署独立运行目录)）；启动后确认吊舱使用 `.120`，Zenoh 监听 `.100:7447`，并收到 `fcLinkState=connected`
 的实际位置遥测。艾晟 SITL 须在仿真主机同时抓取 TCP `8001` 和 UDP `9000` 载荷，确认提取的每个有效 `104` 字节帧逐字节送达 `9000`，
@@ -336,7 +336,7 @@ TCP 另须验证流式拆包/粘包/坏帧重同步、对端断开后的自动�
   --control-settle-ms 700 --listen-seconds 4 --pod-disable-electric-lock
 ```
 
-三款型号分别以 `sitl_aisheng-d75.ini`（TCP `8001`）、`sitl_jielian_a2416a.ini`（TCP `8001`）和 `sitl_zhongke_d80.ini`（UDP `8880`）
+四款型号分别以 `sitl_aisheng-d75.ini`（TCP `8001`）、`sitl_aisheng-d65.ini`（TCP `8001`）、`sitl_jielian_a2416a.ini`（TCP `8001`）和 `sitl_zhongke_d80.ini`（UDP `8880`）
 全量部署，过滤源地址 `192.168.1.120` 保存单指令时间窗 pcap 与十六进制证据（排除中科 UDP 的 `0x00` 心跳，艾晟与捷联 TCP 模式均无 `0x00` 心跳；
 逐帧校验帧长、命令字、参数、时间戳、校验和及离散帧节拍间隔，每轮确认飞控连接、有效位置遥测、`.120` 源地址及 `PodState.connected=true`）：
 
@@ -445,7 +445,7 @@ LD_LIBRARY_PATH=/home/firefly/plane/lib ./midcourse_controller_log_test
 
 自动化与板端联调必须逐项通过以下量化核对清单：
 
-- [ ] **运行包与配置就位**：`ldd output/plane/plane` 包含 `libmidcourse_alg.so` 且可由 `$ORIGIN/lib` 解析，不包含 `Pluma`；`output/plane/lib/midcourse_algorithm.ini`（其中 `enable_internal_terminal_confirmation = false`）与从 `../common/config/seekers/` 收集的 `output/plane/config/seekers/{aisheng-d75,zhongke_d80,jielian_a2416a}.ini` 随包就位；主配置 `config/plane.ini` 不含 `[midcourse_algorithm]` 节，未知 `pod_model` 拒绝启动中制导；飞控参数缓存未就绪不阻塞中制导初始化。
+- [ ] **运行包与配置就位**：`ldd output/plane/plane` 包含 `libmidcourse_alg.so` 且可由 `$ORIGIN/lib` 解析，不包含 `Pluma`；`output/plane/lib/midcourse_algorithm.ini`（其中 `enable_internal_terminal_confirmation = false`）与从 `../common/config/seekers/` 收集的 `output/plane/config/seekers/{aisheng-d75,aisheng-d65,zhongke_d80,jielian_a2416a}.ini` 随包就位；主配置 `config/plane.ini` 不含 `[midcourse_algorithm]` 节，未知 `pod_model` 拒绝启动中制导；飞控参数缓存未就绪不阻塞中制导初始化。
 - [ ] **前置等待与目标锁定**：`AntiUav` 按飞行状态展开前置节点；指定 `trackId` 锁定该目标，未指定时只允许唯一候选且不得跨目标自动跳换。任务启动后零帧或只有已超时帧时停留在 `WaitTarget`（要求本次任务首帧在 `5 秒`内到达且最新接收时间未超时），超时失败且日志中不得出现 `"中制导会话启动"`、算法调用或 Offboard 设定值。
 - [ ] **历史累计与超时边界**：未随 `TaskInfo(Start)` 下发的任务前缓存及重复、乱序、其他航迹数据不计入本次 `N` 帧（`[midcourse].target_history_size`，范围 `5～30`）且不刷新计时；本次任务从 `TaskInfo(Start)` 随带的有效 `targetHistory`（最多 `20` 帧）及任务启动后新到达数据（含 `Arm`/`Takeoff` 期间数据，该阶段不受目标更新超时限制）累计 `N` 帧时间戳严格递增数据后，以 `update_dt_s = 1.0 / tree_update_rate_hz` 调用 `initFromIni`（收齐前禁调 `initFromIni` 或启动 Offboard；预置历史已满 `N` 帧或进入 `Midcourse` 时已收齐且未超时则首拍立即初始化，不足 `N` 帧时继续补齐剩余帧），第 `N+1` 帧产生首次增量 `updateTarget`，每个 `50 ms` tick 先调用 `update` 再调用 `updateTarget`。
   持续有数据但满 `30 秒`仍不足 `N` 帧时初始化超时失败；`3 秒`预测宽限期结束后至 `target_timeout_ms` 前保持算法控制，未更新时长恰好等于 `target_timeout_ms` 时继续，严格超过 `target_timeout_ms` 后下一次 `50 ms` tick 失败且失败拍不再调用算法或下发控制；慢 `initFromIni` 或慢 `update` 耗时跨过 `target_timeout_ms` 时当拍拦截后续算法调用与控制下发。

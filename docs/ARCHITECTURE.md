@@ -116,7 +116,7 @@ Radar UDP :7790 ── gcs_sim ──┘
   `serial:///绝对设备路径:<波特率>`。TCP 与 UDP 连接远端前均绑定预置 IPv4 `pod_local_ip` 与系统临时端口；
   地址缺失、非法、绑定失败或远端不可达仅使 `Camera Control` 报告吊舱不可用并按周期重试，不影响其他模块启动。
 - **型号链路与帧流参数**：
-  - 艾晟（`aisheng-d75`）：TCP 客户端启用 `TCP_NODELAY` 与 `SO_KEEPALIVE`，主动建连流式接收 `104`
+  - 艾晟（`aisheng-d75`、`aisheng-d65`）：TCP 客户端启用 `TCP_NODELAY` 与 `SO_KEEPALIVE`，主动建连流式接收 `104`
     字节遥测，不发送 `0x00` 心跳，断连、建连失败或遥测超时时自动重连并清空流缓存；相邻离散控制帧及
     离散帧后的首帧 `0xB1`（速度控制帧）保持 `≥50 ms` 间隔。
   - 捷联（`jielian_a2416a`）：TCP 客户端启用 `TCP_NODELAY` 与 `SO_KEEPALIVE`，主动建连流式接收 `104`
@@ -226,7 +226,7 @@ Radar UDP :7790 ── gcs_sim ──┘
    单一 `commands_` 队列容量为 `32`：相邻人工连续 `SetRate` 在队尾原地合并；人工离散指令在满 `32` 时淘汰最旧；
    `set_task_gimbal_angles()` 先清除队列内旧 `task_gimbal` 项以保证队列中最多 `1` 条任务角度，且队列满
    `32` 时直接丢弃任务角度而不挤占人工指令；工作线程实际下发前二次校验 `tracking_valid()` 拦截在途角度且
-   不误判人工接管；模块正常退出前仅在下发停机安全指令（停止速度或 `UnlockTarget`）时最多等待 `600 ms` 排空待发队列。`AishengD75Driver` 另设独立
+   不误判人工接管；模块正常退出前仅在下发停机安全指令（停止速度或 `UnlockTarget`）时最多等待 `600 ms` 排空待发队列。`AishengGimbalDriver` 另设独立
    容量 `1` 的 `pending_task_angles_` 最新值槽位，避免任务角度打断 `tx_queue_` 中需保持 `≥50 ms` 间隔的
    自动锁定离散帧序列。
 5. **PodFrameForwarder**：使用独立工作线程与容量 `128` 的有界队列；链路拥塞或打开／发送失败时丢旧保新、
@@ -244,7 +244,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 **契约 B：`MidcourseController` 唯一 C++ 接口调用顺序契约**
 
 1. **会话首拍（等待 N 帧雷达历史前）**：按 `pod_model` 映射 `plane::common::SeekerType`；两轴型号
-   （`aisheng-d75`、`zhongke_d80` → `TwoAxisGimbal`）调用
+   （`aisheng-d75`、`aisheng-d65`、`zhongke_d80` → `TwoAxisGimbal`）调用
    `MidcourseAlgorithm::initSeekerFromIni(ini_path, seeker_type, error)` 加载
    `<seeker_config_dir>/<pod_model>.ini` 的 `[seeker]` 节（算法库内将 deg 与 deg/s 换算为 rad 与 rad/s），
    失败首拍即终止任务；捷联型号（`jielian_a2416a` → `Strapdown`）不调用该接口。

@@ -83,13 +83,16 @@ int main() {
     };
     const plane::core::AppConfig defaults;
     const auto strapdown = plane::core::seeker_type_for_pod_model("jielian_a2416a");
-    const auto aisheng = plane::core::seeker_type_for_pod_model("aisheng-d75");
+    const auto aisheng_d75 = plane::core::seeker_type_for_pod_model("aisheng-d75");
+    const auto aisheng_d65 = plane::core::seeker_type_for_pod_model("aisheng-d65");
     const auto zhongke = plane::core::seeker_type_for_pod_model("zhongke_d80");
     if (strapdown != plane::common::SeekerType::Strapdown ||
-        aisheng != plane::common::SeekerType::TwoAxisGimbal ||
+        aisheng_d75 != plane::common::SeekerType::TwoAxisGimbal ||
+        aisheng_d65 != plane::common::SeekerType::TwoAxisGimbal ||
         zhongke != plane::common::SeekerType::TwoAxisGimbal ||
         plane::core::seeker_type_for_pod_model("aisheng_asd2") != plane::common::SeekerType::Unknown ||
         plane::core::seeker_type_for_pod_model("aisheng-D75") != plane::common::SeekerType::Unknown ||
+        plane::core::seeker_type_for_pod_model("aisheng-D65") != plane::common::SeekerType::Unknown ||
         plane::core::seeker_type_for_pod_model("two_axis") != plane::common::SeekerType::Unknown ||
         plane::core::seeker_type_for_pod_model("") != plane::common::SeekerType::Unknown) {
         return 62;
@@ -220,6 +223,16 @@ int main() {
     }
     if (plane::core::load_config(path, config, &first)) {
         return 73;
+    }
+
+    // 艾晟 D65 型号自动解析 aisheng-d65.ini。
+    if (!write_profile("[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
+                       "pod_model = aisheng-d65\n") ||
+        !write_seeker("aisheng-d65", valid_seeker_ini) ||
+        !write_main("", custom_options) ||
+        !plane::core::load_config(path, config, &first) ||
+        config.seeker_config_file != cleanup.seeker_dir + "/aisheng-d65.ini") {
+        return 78;
     }
 
     // 中科型号自动解析 zhongke_d80.ini。

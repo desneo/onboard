@@ -167,7 +167,7 @@
 ### 5.2 导引头与中制导初始化
 
 - **导引头型号与静态参数**：按部署预置 `pod_model` 区分导引头类型（映射定义在 `../common/common_include/device/seeker.h`，参数真源在 `../common/config/seekers/<pod_model>.ini` 并随包分发至 `config/seekers/`）——`jielian_a2416a` 为固定光轴捷联导引头，不要求也不读取导引头 INI 文件；
-  `aisheng-d75` 与 `zhongke_d80` 为两轴导引头，启动加载、吊舱驱动初始化（加载机械角度限位与最大角速度）及进入 `"Midcourse"` 首拍（等待 N 帧历史前）读取 `[deployment].seeker_config_dir`
+  `aisheng-d75`、`aisheng-d65` 与 `zhongke_d80` 为两轴导引头，启动加载、吊舱驱动初始化（加载机械角度限位与最大角速度）及进入 `"Midcourse"` 首拍（等待 N 帧历史前）读取 `[deployment].seeker_config_dir`
   （两轴必填非空，代码默认空，随包 `config/seekers`）下 `<pod_model>.ini` 的 `[seeker]` 节，须包含 `mount_yaw_deg`、`mount_pitch_deg`、`az_min_deg`、`az_max_deg`、
   `el_min_deg`、`el_max_deg`、`az_rate_max_deg_s`、`el_rate_max_deg_s`、`state_timeout_s` 共 9 项必填参数。未知、留空或通用 `two_axis` 的 `pod_model` 在进入
   `"Midcourse"` 首拍立即失败（不等收齐 N 帧），上报 `TaskState(currentBehaviorTree = "AntiUav", currentNode = "Midcourse", status = "Failed")`。
@@ -219,7 +219,7 @@
 
 ### 5.5 端到端（E2E）制导与退出清理
 
-- **配置校验与导引头一致性**：当 `[anti-uav].guidance_mode` 为 `e2e` 或 `midcourse_e2e` 时，启动阶段校验 `[e2e].config_file`（默认及随包值为 `config/e2e/config/e2e.json`）非空且可读。进入 `"E2e"`（或在 `midcourse_e2e` 进入 `"Midcourse"` 启动后台预热）首拍要求本机 `pod_model` 属于受支持导引头型号（`aisheng-d75`、`zhongke_d80` 或 `jielian_a2416a`），且 `e2e.json` 声明的规范导引头型号须与本机 `pod_model` 一致，不一致或本机位置遥测无效时立即判任务失败。黑匣子日志输出至 `<log_dir>/e2e/*.e2elog`。
+- **配置校验与导引头一致性**：当 `[anti-uav].guidance_mode` 为 `e2e` 或 `midcourse_e2e` 时，启动阶段校验 `[e2e].config_file`（默认及随包值为 `config/e2e/config/e2e.json`）非空且可读。进入 `"E2e"`（或在 `midcourse_e2e` 进入 `"Midcourse"` 启动后台预热）首拍要求本机 `pod_model` 属于受支持导引头型号（`aisheng-d75`、`aisheng-d65`、`zhongke_d80` 或 `jielian_a2416a`），且 `e2e.json` 声明的规范导引头型号须与本机 `pod_model` 一致，不一致或本机位置遥测无效时立即判任务失败。黑匣子日志输出至 `<log_dir>/e2e/*.e2elog`。
 - **预热与 `60` Hz 闭环控制**：
   - 全程 `e2e` 模式：会话以进入 `"E2e"` 时的本机 WGS84 坐标（以海拔高度 `altitude` 为高度基准）锁存局部 `NED` 参考原点，按 `[e2e].v_max_m_s`（范围 `18.0`～`65.0` m/s，默认 `40.0` m/s）设置速度上限，先进入 `Warmup` 悬停预热阶段（持续 `[e2e].warmup_duration_ms`，默认 `2000` ms，正整数），满预热时长后无扰切入 `Active` 闭环追击；
   - `midcourse_e2e` 末端模式：在 `"Midcourse"` 首拍锁存局部 `NED` 参考原点并启动后台静默 `Warmup` 预热（不干预飞控指令、云台角度与 `200` m 距离自动锁定，不计入末端超时也不触发光学失锁保护），满足中制导配置信号、`跟踪有效 = true` 且预热满 `[e2e].warmup_duration_ms` 时无缝激活为 `Active` 接管末端打击，并从接管时刻起算 `[e2e].terminal_timeout_ms` 与光学失锁监测；若预热初始化或运行异常，立即使任务失败。
@@ -235,9 +235,9 @@
 
 ### 6.1 相机与吊舱控制
 
-- **型号能力与断流保护**：艾晟 D75（`aisheng-d75`，TCP 客户端，支持流式切帧与断线重连）与中科 D80（`zhongke_d80`，UDP）支持双轴连续速度（`SetRate`，
+- **型号能力与断流保护**：艾晟 D75（`aisheng-d75`）、艾晟 D65（`aisheng-d65`，均使用 TCP 客户端，支持流式切帧与断线重连）与中科 D80（`zhongke_d80`，UDP）支持双轴连续速度（`SetRate`，
   `500` ms 无新输入自动停车）、单轴归零（`ZeroPitch`/`ZeroYaw`，保持另一轴最新实测角）、双轴指定角度（`SetAngles`）及框架电锁开关；捷联 A2416A
-  （`jielian_a2416a`，TCP 客户端，支持流式切帧与断线重连）为固定光轴，不支持机械转向与电锁（拒绝时通过 `PodState.fields["控制提示"]` 反馈原因）。三款型号均支持左上原点 `[0, 1]`
+  （`jielian_a2416a`，TCP 客户端，支持流式切帧与断线重连）为固定光轴，不支持机械转向与电锁（拒绝时通过 `PodState.fields["控制提示"]` 反馈原因）。四款型号均支持左上原点 `[0, 1]`
   归一化图像坐标点选锁定（`LockClickTarget`）、自动锁定（`AutoLockTarget`，先开启检测再自动锁定）、取消锁定（`UnlockTarget`，退出自动模式并取消锁定）与
   目标检测开关。`PodState.seekerType` 上报公共 `plane::common::SeekerType` 枚举名（`TwoAxisGimbal` / `Strapdown` / `Unknown`），供地面站判断可执行的操作能力。
 - **自动锁定退出规则**：自动锁定模式下，人工点选锁定、人工机械控制（含地面站 `SetAngles`，连续速度控制仅首帧执行一次退出动作）、关闭目标检测和打开电锁

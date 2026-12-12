@@ -63,9 +63,13 @@ struct AutoLockFeedback {
     bool tracking = false;
 };
 
+bool is_aisheng_gimbal_model(std::string_view pod_model) {
+    return pod_model == common::kSeekerModelAishengD75 || pod_model == common::kSeekerModelAishengD65;
+}
+
 bool task_auto_lock_confirmed(const std::string& pod_model, bool desired, const AutoLockFeedback& feedback) {
     if (desired) {
-        if (pod_model == common::kSeekerModelAishengD75) {
+        if (is_aisheng_gimbal_model(pod_model)) {
             return feedback.enabled.value_or(false);
         }
         if (pod_model == common::kSeekerModelJielianA2416a || pod_model == common::kSeekerModelZhongkeD80) {
@@ -73,7 +77,7 @@ bool task_auto_lock_confirmed(const std::string& pod_model, bool desired, const 
         }
         return false;
     }
-    if (pod_model == common::kSeekerModelAishengD75) {
+    if (is_aisheng_gimbal_model(pod_model)) {
         return feedback.enabled.has_value() && !*feedback.enabled;
     }
     return (pod_model == common::kSeekerModelJielianA2416a || pod_model == common::kSeekerModelZhongkeD80) &&

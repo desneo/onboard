@@ -573,6 +573,40 @@ int main() {
     if (count_applied(*zhongke_pod, plane::common::PodCommandType::UnlockTarget) != unlock_count) return 59;
     zhongke_camera.stop();
 
+    auto d65 = std::make_unique<FakePod>();
+    auto* d65_pod = d65.get();
+    auto d65_config = config;
+    d65_config.pod_model = "aisheng-d65";
+    plane::camera::CameraControlModule d65_camera(d65_config, std::move(d65));
+    if (!d65_camera.init() || !d65_camera.start() ||
+        !wait_for([&] { return d65_camera.pod_state()->connected; })) {
+        return 60;
+    }
+    set_auto_lock_feedback(*d65_pod, false, true);
+    auto_lock_count = count_applied(*d65_pod, plane::common::PodCommandType::AutoLockTarget);
+    d65_camera.set_task_auto_lock_enabled(true);
+    if (!wait_for([&] {
+            return count_applied(*d65_pod, plane::common::PodCommandType::AutoLockTarget) > auto_lock_count;
+        })) {
+        return 61;
+    }
+    set_auto_lock_feedback(*d65_pod, true, false);
+    std::this_thread::sleep_for(80ms);
+    auto_lock_count = count_applied(*d65_pod, plane::common::PodCommandType::AutoLockTarget);
+    std::this_thread::sleep_for(320ms);
+    if (count_applied(*d65_pod, plane::common::PodCommandType::AutoLockTarget) != auto_lock_count) return 62;
+    unlock_count = count_applied(*d65_pod, plane::common::PodCommandType::UnlockTarget);
+    d65_camera.set_task_auto_lock_enabled(false);
+    if (!wait_for([&] { return count_applied(*d65_pod, plane::common::PodCommandType::UnlockTarget) > unlock_count; })) {
+        return 63;
+    }
+    set_auto_lock_feedback(*d65_pod, false, true);
+    std::this_thread::sleep_for(80ms);
+    unlock_count = count_applied(*d65_pod, plane::common::PodCommandType::UnlockTarget);
+    std::this_thread::sleep_for(320ms);
+    if (count_applied(*d65_pod, plane::common::PodCommandType::UnlockTarget) != unlock_count) return 64;
+    d65_camera.stop();
+
     auto unavailable_config = config;
     unavailable_config.pod_local_ip = "192.0.2.1";
     unavailable_config.pod_control_url = "udp://192.0.2.2:8001";

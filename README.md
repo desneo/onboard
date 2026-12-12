@@ -204,37 +204,38 @@ pgrep -a -x plane
 | `[<plane_id>].board_ip` | 必填（文件内唯一） | 板卡非回环网卡 IPv4，用于匹配 `plane_id`、监听 `tcp/<board_ip>:7447` 并按 IPv4 升序与其他飞机互连 |
 | `[<plane_id>].fc_url` | 必填 | 飞控链路地址，支持 `udp://`、`udpin://`、`udpout://<host>:<port>` 或 `serial:///绝对路径:<波特率>` |
 | `[<plane_id>].pod_local_ip` | TCP/UDP 吊舱必填 | 吊舱 socket 绑定的板卡本地单播源 IPv4（需由系统网络预先配置在对应网口；串口吊舱免填） |
-| `[<plane_id>].pod_model` | 可选（默认空） | 吊舱型号标识（`aisheng-d75`、`jielian_a2416a`、`zhongke_d80`、`two_axis`） |
+| `[<plane_id>].pod_model` | 可选（默认空） | 吊舱型号标识（`aisheng-d75`、`aisheng-d65`、`jielian_a2416a`、`zhongke_d80`、`two_axis`） |
 | `[<plane_id>].pod_control_url` | 可选（默认空） | 吊舱控制与遥测地址，支持 `tcp://<host>:<port>`、`udp://<host>:<port>` 或 `serial:///绝对路径:<波特率>` |
 | `[<plane_id>].pod_video_url` | 可选（默认空） | 吊舱 RTSP 视频流地址，随 `AgentInfo.videoUrl` 对外发布 |
 | `[<plane_id>].pod_status_forward_enabled` | 可选（默认 `false`） | 是否转发驱动校验通过的导引头原始状态帧（仅接受 `true` 或 `false`） |
 | `[<plane_id>].pod_status_forward_url` | 启用转发时必填 | 状态帧转发端点，支持 `udp://<单播IPv4>:<端口>` 或 `serial:///绝对路径:<波特率>`（拥塞时丢旧帧重试） |
 
-随包提供 5 份机群预置（`uav1`～`uav4` 的 `board_ip` 统一为 `192.168.1.100`～`192.168.1.103`，SITL 预置 `pod_local_ip` 为 `192.168.1.120`～`192.168.1.123`）：
+随包提供 6 份机群预置（`uav1`～`uav4` 的 `board_ip` 统一为 `192.168.1.100`～`192.168.1.103`，SITL 预置 `pod_local_ip` 为 `192.168.1.120`～`192.168.1.123`，SITL 视频流统一使用端口 `8554` 并按 `_{1..4}` 区分各机）：
 
 | 随包预置文件 | 地面站 IP | 飞控链路（`uav1`～`uav4`） | 吊舱型号与控制/视频端点 | 原始状态帧转发 |
 | --- | --- | --- | --- | --- |
-| `sitl_aisheng-d75.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 艾晟 D75（`aisheng-d75`，安装直径 `75 mm`），`tcp://...:8001~8004`，RTSP `8554~8557` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
-| `sitl_jielian_a2416a.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 捷联固定光轴（`jielian_a2416a`），`tcp://...:8001~8004`，RTSP `8554~8557` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
-| `sitl_zhongke_d80.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 中科两轴（`zhongke_d80`），`udp://...:8880~8883`，RTSP `8566~8569` | 开启（`32` 字节帧 → `udp://192.168.1.56:9000~9003`） |
-| `sitl_two_axis.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 通用两轴（`two_axis`），`udp://...:8770~8773`，RTSP `8555` | 关闭（`false`） |
+| `sitl_aisheng-d75.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 艾晟 D75（`aisheng-d75`，安装直径 `75 mm`），`tcp://...:8001~8004`，RTSP `:8554/aisheng_d75_1~4` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
+| `sitl_aisheng-d65.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 艾晟 D65（`aisheng-d65`，`ASD-2-065-DD0`），`tcp://...:8001~8004`，RTSP `:8554/aisheng_d65_1~4` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
+| `sitl_jielian_a2416a.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 捷联固定光轴（`jielian_a2416a`），`tcp://...:8001~8004`，RTSP `:8554/jielian_a2416a_1~4` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
+| `sitl_zhongke_d80.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 中科两轴（`zhongke_d80`），`udp://...:8880~8883`，RTSP `:8554/zhongke_d80_1~4` | 开启（`32` 字节帧 → `udp://192.168.1.56:9000~9003`） |
+| `sitl_two_axis.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 通用两轴（`two_axis`），`udp://...:8770~8773`，RTSP `:8554/two_axis_pod_1~4` | 关闭（`false`） |
 | `real_test.ini` | `192.168.1.200` | `uav3` 为 `serial:///dev/ttyS1:115200`，其余为 `serial:///dev/ttyS7:115200` | `uav1`、`uav3` 艾晟 D75（`aisheng-d75`，分别使用 `192.168.8.120`、`192.168.8.122` → `tcp://192.168.8.2:8001`）；`uav4` 捷联（`jielian_a2416a`，`192.168.8.123` → `tcp://192.168.8.2:8001`），RTSP `:554/H264Stream` | 关闭（`false`） |
 
 ### 导引头静态硬件参数（真源 `../common/config/seekers/*.ini`，随包 `config/seekers/<pod_model>.ini`）
 
-两轴平台式型号（`aisheng-d75`、`zhongke_d80`）在 `[seeker]` 节维护全部 9 项必填参数，供中制导算法 `initSeekerFromIni` 与机载两轴吊舱驱动共同读取；三款型号均在 `[optics]` 节维护全视场角参数（`aisheng-d75` 广角 `38.0°×22.0°` / 长焦 `12.7°×7.0°`，`zhongke_d80` `7.03°×3.95°`，`jielian_a2416a` `37.0°×21.0°`）。捷联 `jielian_a2416a` 为固定光轴（`[seeker]` 节留空），运行期不要求读取导引头 INI 文件。
+两轴平台式型号（`aisheng-d75`、`aisheng-d65`、`zhongke_d80`）在 `[seeker]` 节维护全部 9 项必填参数，供中制导算法 `initSeekerFromIni` 与机载两轴吊舱驱动共同读取；四款型号均在 `[optics]` 节维护全视场角参数（`aisheng-d75` 与 `aisheng-d65` 广角 `38.0°×22.0°` / 长焦 `12.7°×7.0°`，`zhongke_d80` `7.03°×3.95°`，`jielian_a2416a` `37.0°×21.0°`）。捷联 `jielian_a2416a` 为固定光轴（`[seeker]` 节留空），运行期不要求读取导引头 INI 文件。
 
-| `[seeker]` 参数 | `aisheng-d75.ini` | `zhongke_d80.ini` | 说明 |
-| --- | --- | --- | --- |
-| `mount_yaw_deg` | `0.0` | `0.0` | 零位相对机体的安装方位角（deg） |
-| `mount_pitch_deg` | `90.0` | `90.0` | 零位相对机体的安装俯仰角（deg；模型零位光轴朝 FLU `+Z`，对应算法 FRD 向上 `90°`） |
-| `az_min_deg` | `-60.0` | `-90.0` | 方位机械角下限（deg） |
-| `az_max_deg` | `60.0` | `90.0` | 方位机械角上限（deg） |
-| `el_min_deg` | `-80.0` | `-90.0` | 俯仰机械角下限（deg） |
-| `el_max_deg` | `30.0` | `30.0` | 俯仰机械角上限（deg） |
-| `az_rate_max_deg_s` | `60.0` | `20.0` | 方位轴最大角速度（deg/s） |
-| `el_rate_max_deg_s` | `60.0` | `20.0` | 俯仰轴最大角速度（deg/s） |
-| `state_timeout_s` | `0.1` | `0.1` | 吊舱状态反馈可用于算法角度控制的时效上限（s） |
+| `[seeker]` 参数 | `aisheng-d75.ini` | `aisheng-d65.ini` | `zhongke_d80.ini` | 说明 |
+| --- | --- | --- | --- | --- |
+| `mount_yaw_deg` | `0.0` | `0.0` | `0.0` | 零位相对机体的安装方位角（deg） |
+| `mount_pitch_deg` | `90.0` | `90.0` | `90.0` | 零位相对机体的安装俯仰角（deg；模型零位光轴朝 FLU `+Z`，对应算法 FRD 向上 `90°`） |
+| `az_min_deg` | `-60.0` | `-110.0` | `-90.0` | 方位机械角下限（deg） |
+| `az_max_deg` | `60.0` | `110.0` | `90.0` | 方位机械角上限（deg） |
+| `el_min_deg` | `-80.0` | `-85.0` | `-90.0` | 俯仰机械角下限（deg） |
+| `el_max_deg` | `30.0` | `25.0` | `30.0` | 俯仰机械角上限（deg） |
+| `az_rate_max_deg_s` | `60.0` | `60.0` | `20.0` | 方位轴最大角速度（deg/s） |
+| `el_rate_max_deg_s` | `60.0` | `60.0` | `20.0` | 俯仰轴最大角速度（deg/s） |
+| `state_timeout_s` | `0.1` | `0.1` | `0.1` | 吊舱状态反馈可用于算法角度控制的时效上限（s） |
 
 ### 算法配置、Zenoh 配置与排障红线
 
@@ -247,7 +248,7 @@ pgrep -a -x plane
 脱机配置与排障红线：
 
 1. `config/plane.ini` 严禁写入 `[midcourse_algorithm]` 节或废弃键 `deployment.gimbal_config_file`（存在即启动失败），且机载不以飞控 `MPC_*` 参数缓存覆盖算法限值。
-2. `pod_model` 留空、未知或设为 `two_axis` 时无法映射算法导引头类型，禁止启动 `AntiUav` 中制导任务（仅支持 `aisheng-d75`、`zhongke_d80`、`jielian_a2416a`）。
+2. `pod_model` 留空、未知或设为 `two_axis` 时无法映射算法导引头类型，禁止启动 `AntiUav` 中制导任务（仅支持 `aisheng-d75`、`aisheng-d65`、`zhongke_d80`、`jielian_a2416a`）。
 3. 本机已启用非回环网卡 IPv4 无法在 `profile` 中唯一命中 `board_ip` 时程序启动即退出；`pod_local_ip` 缺失、非法或绑定失败仅禁用吊舱控制并通过日志与 `PodState` 提示，不阻断飞控和 Zenoh 启动。
 4. UDP 飞控端口位于 `14580`～`14589`（或兼容段 `14280`～`14289`）时判定 `isSim=true`，自动禁用低电压告警并以 MAVSDK `GroundStation` 身份发送 GCS 心跳（串口及其他 UDP 端口为 `CompanionComputer` 实机身份）。
 5. PX4 侧末制导状态上报频率由飞控参数 `DYT_TG_STAT_HZ`（默认 `20 Hz`）控制。

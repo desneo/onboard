@@ -1105,7 +1105,7 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
         if not e2e_config_reference:
             raise FleetError(f"运行包 {PLANE_CONFIG} 的 e2e.config_file 不能为空")
         bundle_config_file(bundle, e2e_config_reference, "e2e.config_file")
-    if configuration.get("camera", "pod_model") in {"aisheng-d75", "zhongke_d80"}:
+    if configuration.get("camera", "pod_model") in {"aisheng-d75", "aisheng-d65", "zhongke_d80"}:
         seeker_dir = configuration.get("deployment", "seeker_config_dir").strip()
         if not seeker_dir:
             raise FleetError(f"运行包 {PLANE_CONFIG} 的 deployment.seeker_config_dir 缺失或为空")
@@ -1931,6 +1931,7 @@ def midcourse_handover_evidence(
     plane_text: str,
     gcs_text: str,
     handover_signal: str = "handover_ready",
+    pod_model: str = "aisheng-d75",
 ) -> dict[str, object] | None:
     """核对首次交班的调用顺序、PX4 接管和导引头确认。"""
     signal_marker = f"{handover_signal}=true"
@@ -1973,7 +1974,7 @@ def midcourse_handover_evidence(
     if "中制导算法 MidcourseAlgorithm::updateGimbal" in plane_text[indices["handover_complete"]:]:
         return None
 
-    dispatched_marker = "任务请求吊舱自动锁定状态: pod_model=aisheng-d75 enabled=true"
+    dispatched_marker = f"任务请求吊舱自动锁定状态: pod_model={pod_model} enabled=true"
     # set_task_auto_lock_enabled() 只负责提交异步请求；吊舱线程实际发送命令时，
     # 交班线程可能已经完成 PX4 Start。这里验证请求先于交班，并验证命令最终发送、
     # 收到真实状态确认，不对两个线程的日志先后作额外假设。
@@ -1984,7 +1985,7 @@ def midcourse_handover_evidence(
 
     required = (
         dispatched_marker,
-        "任务吊舱自动锁定状态已确认: pod_model=aisheng-d75 enabled=true",
+        f"任务吊舱自动锁定状态已确认: pod_model={pod_model} enabled=true",
         "末制导已进入打击状态: state=Striking",
     )
     if any(marker not in plane_text for marker in required):
@@ -2004,12 +2005,14 @@ def midcourse_handover_evidence(
     }
 
 
-def midcourse_cleanup_evidence(plane_text: str, gcs_text: str) -> dict[str, object] | None:
+def midcourse_cleanup_evidence(
+    plane_text: str, gcs_text: str, pod_model: str = "aisheng-d75"
+) -> dict[str, object] | None:
     """核对外部 Task Stop 后的末制导停止和导引头解锁顺序。"""
     markers = (
         "末制导 Stop 已下发，开始清理自动控制",
-        "任务请求吊舱自动锁定状态: pod_model=aisheng-d75 enabled=false",
-        "任务吊舱自动锁定状态已确认: pod_model=aisheng-d75 enabled=false",
+        f"任务请求吊舱自动锁定状态: pod_model={pod_model} enabled=false",
+        f"任务吊舱自动锁定状态已确认: pod_model={pod_model} enabled=false",
     )
     indices = [plane_text.find(marker) for marker in markers]
     if any(index < 0 for index in indices):
@@ -2269,12 +2272,13 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         seeker_type = {
             "jielian_a2416a": "Strapdown",
             "aisheng-d75": "TwoAxisGimbal",
+            "aisheng-d65": "TwoAxisGimbal",
             "zhongke_d80": "TwoAxisGimbal",
         }.get(pod_model)
         if seeker_type is None:
             raise FleetError(f"中制导验收不支持当前 pod_model: {pod_model or '<空>'}")
-        if sitl_auto_target and pod_model != "aisheng-d75":
-            raise FleetError("--sitl-auto-target 要求默认 aisheng-d75 场景预置")
+        if sitl_auto_target and pod_model not in {"aisheng-d75", "aisheng-d65"}:
+            raise FleetError("--sitl-auto-target 要求艾晟两轴（aisheng-d75 或 aisheng-d65）场景预置")
         raw_target_history_size = configuration.get("midcourse", "target_history_size", "20")
         try:
             target_history_size = int(raw_target_history_size)
@@ -2600,7 +2604,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
                 if "行为树结束: currentBehaviorTree=AntiUav status=Failed" in task_text:
                     raise FleetError("反无任务在交班验收期间失败")
                 handover = midcourse_handover_evidence(
-                    task_text, gcs_log("handover-wait"), handover_signal)
+                    task_text, gcs_log("handover-wait"), handover_signal, pod_model)
                 return handover is not None
 
             wait_until(
@@ -2648,7 +2652,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             def cleanup_finished() -> bool:
                 nonlocal cleanup
                 task_text = anti_uav_task_log(plane_log("cleanup-wait"), task_id)
-                cleanup = midcourse_cleanup_evidence(task_text, gcs_log("cleanup-wait"))
+                cleanup = midcourse_cleanup_evidence(task_text, gcs_log("cleanup-wait"), pod_model)
                 return cleanup is not None
 
             wait_until("Task Stop 后末制导停止和导引头解锁清理", cleanup_finished, 15)

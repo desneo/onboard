@@ -115,7 +115,7 @@ constexpr double kAishengRateUnitDegPerSec = 0.1;
 constexpr long kAishengMaxRawRate = 100;
 constexpr auto kJielianDiscreteSpacing = 250ms;
 
-enum class Variant { AishengD75, JielianA2416a };
+enum class Variant { AishengGimbal, JielianA2416a };
 
 PodFrame encode(std::uint8_t command, long yaw = 0, long pitch = 0, std::uint32_t timestamp_ms = 0) {
     PodFrame frame(45, 0);
@@ -143,7 +143,7 @@ bool valid(const PodFrame& frame) {
 PodTelemetry decode_shared_fast(const PodFrame& frame, Variant variant) {
     const bool tracking = (frame[4] & 0x01) != 0;
     PodTelemetry result;
-    if (variant == Variant::AishengD75) {
+    if (variant == Variant::AishengGimbal) {
         const unsigned mode = (frame[76] >> 2) & 0x03;
         result.auto_lock_enabled = (mode == 3);
     }
@@ -174,7 +174,7 @@ void populate_shared_fields(const PodFrame& frame, Variant variant,
     fields.emplace("工作状态字", std::int64_t{frame[4]});
     fields.emplace("视频推流已启用", (frame[4] & 0x80) != 0);
     fields.emplace("自主识别已启用", autonomous_enabled);
-    if (variant == Variant::AishengD75) {
+    if (variant == Variant::AishengGimbal) {
         fields.emplace("自动锁定已启用", mode == 3);
         fields.emplace("导引头模式", std::string(modes[mode]));
     } else {
@@ -585,10 +585,10 @@ class MovingPodDriver : public FramePodDriver {
     double measured_pitch_ = 0.0;
 };
 
-class AishengD75Driver final : public MovingPodDriver {
+class AishengGimbalDriver final : public MovingPodDriver {
    public:
-    AishengD75Driver(std::unique_ptr<PodTransport> transport, std::optional<SessionKeepalive> keepalive,
-                      PodMotionLimits limits, std::unique_ptr<PodFrameForwarder> forwarder)
+    AishengGimbalDriver(std::unique_ptr<PodTransport> transport, std::optional<SessionKeepalive> keepalive,
+                        PodMotionLimits limits, std::unique_ptr<PodFrameForwarder> forwarder)
         : MovingPodDriver(std::move(transport), std::move(keepalive), limits, std::move(forwarder)) {}
 
     bool has_pending_commands() const override { return !tx_queue_.empty(); }
@@ -619,7 +619,7 @@ class AishengD75Driver final : public MovingPodDriver {
         if (!aisheng_frame::valid(frame)) {
             return;
         }
-        aisheng_frame::populate_shared_fields(frame, aisheng_frame::Variant::AishengD75, fields);
+        aisheng_frame::populate_shared_fields(frame, aisheng_frame::Variant::AishengGimbal, fields);
         populate_gimbal_fields(read_i16(frame, 7) / 100.0, read_i16(frame, 5) / 100.0,
                                read_i16(frame, 15) / 100.0, read_i16(frame, 13) / 100.0, fields);
         const unsigned lens = (frame[4] >> 3) & 0x03;
@@ -649,7 +649,7 @@ class AishengD75Driver final : public MovingPodDriver {
         if (!aisheng_frame::valid(frame)) {
             return std::nullopt;
         }
-        auto telemetry = aisheng_frame::decode_shared_fast(frame, aisheng_frame::Variant::AishengD75);
+        auto telemetry = aisheng_frame::decode_shared_fast(frame, aisheng_frame::Variant::AishengGimbal);
         set_measurement(telemetry, read_i16(frame, 7) / 100.0, read_i16(frame, 5) / 100.0,
                         read_i16(frame, 15) / 100.0, read_i16(frame, 13) / 100.0);
         const unsigned servo = (frame[26] >> 5) & 0x07;
@@ -665,7 +665,7 @@ class AishengD75Driver final : public MovingPodDriver {
         if (telemetry.tracking_valid) {
             pending_task_angles_.reset();
         }
-        telemetry.fields_decoder = &AishengD75Driver::decode_fields;
+        telemetry.fields_decoder = &AishengGimbalDriver::decode_fields;
         return telemetry;
     }
 
@@ -1436,7 +1436,9 @@ std::unique_ptr<PodDriver> make_pod_driver(std::string_view model, std::unique_p
         error = "吊舱驱动缺少有效传输";
         return nullptr;
     }
-    if (model == plane::common::kSeekerModelAishengD75 || model == plane::common::kSeekerModelZhongkeD80) {
+    const bool is_aisheng_gimbal =
+        model == plane::common::kSeekerModelAishengD75 || model == plane::common::kSeekerModelAishengD65;
+    if (is_aisheng_gimbal || model == plane::common::kSeekerModelZhongkeD80) {
         if (!motion_limits) {
             error = "两轴吊舱驱动缺少导引头机械限位配置";
             return nullptr;
@@ -1444,9 +1446,9 @@ std::unique_ptr<PodDriver> make_pod_driver(std::string_view model, std::unique_p
         if (!validate_pod_motion_limits(*motion_limits, error)) {
             return nullptr;
         }
-        if (model == plane::common::kSeekerModelAishengD75) {
-            return std::make_unique<AishengD75Driver>(std::move(transport), std::nullopt, *motion_limits,
-                                                      std::move(forwarder));
+        if (is_aisheng_gimbal) {
+            return std::make_unique<AishengGimbalDriver>(std::move(transport), std::nullopt, *motion_limits,
+                                                         std::move(forwarder));
         }
         return std::make_unique<ZhongkeD80Driver>(std::move(transport),
                                                  SessionKeepalive{zhongke_frame::encode(0), 200ms}, *motion_limits,

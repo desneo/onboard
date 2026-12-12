@@ -46,6 +46,9 @@ std::optional<PodMotionLimits> default_test_limits(std::string_view model) {
     if (model == "aisheng-d75") {
         return PodMotionLimits{-60.0, 60.0, -80.0, 30.0, 60.0, 60.0};
     }
+    if (model == "aisheng-d65") {
+        return PodMotionLimits{-110.0, 110.0, -85.0, 25.0, 60.0, 60.0};
+    }
     if (model == "zhongke_d80") {
         return PodMotionLimits{-90.0, 90.0, -90.0, 30.0, 20.0, 20.0};
     }
@@ -1726,6 +1729,7 @@ void test_lazy_fields_decoding() {
     };
 
     verify_model("aisheng-d75", aisheng_telemetry(true));
+    verify_model("aisheng-d65", aisheng_telemetry(true));
     verify_model("jielian_a2416a", aisheng_telemetry(true));
     verify_model("zhongke_d80", zhongke_telemetry());
 }
@@ -1733,7 +1737,7 @@ void test_lazy_fields_decoding() {
 void test_motion_limits_from_ini() {
     std::string error;
     // 两轴型号缺失或非法机械限位时必须拒绝构造，捷联型号允许空限位。
-    for (const char* model : {"aisheng-d75", "zhongke_d80"}) {
+    for (const char* model : {"aisheng-d75", "aisheng-d65", "zhongke_d80"}) {
         require(!make_pod_driver(model, std::make_unique<MemoryTransport>(), error),
                 "两轴吊舱驱动接受了缺失的机械限位配置");
         require(!error.empty(), "两轴吊舱缺少限位失败时未返回错误信息");
@@ -1820,6 +1824,45 @@ void test_motion_limits_from_ini() {
         const auto& fine_frame = fine_fixture.transport->outgoing.back();
         require(decode_i16(fine_frame, 4) == -80 && decode_i16(fine_frame, 6) == 45,
                 "艾晟未按自定义 az_rate_max_deg_s / el_rate_max_deg_s 分轴限幅");
+    }
+    // 验证艾晟 D65 大范围机械限位（方位 ±110°、俯仰 -85°～+25°）及协议收发、自动锁定与状态转发。
+    {
+        write_ini("[seeker]\nmount_yaw_deg = 0.0\nmount_pitch_deg = 90.0\n"
+                  "az_min_deg = -110.0\naz_max_deg = 110.0\n"
+                  "el_min_deg = -85.0\nel_max_deg = 25.0\n"
+                  "az_rate_max_deg_s = 60.0\nel_rate_max_deg_s = 60.0\n"
+                  "state_timeout_s = 0.1\n");
+        PodMotionLimits d65_limits;
+        require(load_pod_motion_limits_from_ini(guard.path, d65_limits, error) && error.empty(),
+                "解析艾晟 D65 机械限位 INI 失败");
+        DriverFixture d65("aisheng-d65", true, d65_limits);
+        require(d65.driver->seeker_type() == plane::common::SeekerType::TwoAxisGimbal && d65.driver->can_move(),
+                "艾晟 D65 seeker_type 必须为 TwoAxisGimbal");
+        const auto sample = aisheng_telemetry(/*locked=*/false, /*mode=*/3, /*target_count=*/1, /*lens=*/1);
+        d65.transport->incoming.push_back(sample);
+        const auto telemetry = d65.driver->tick(d65.now);
+        require(telemetry.has_value() && telemetry->auto_lock_enabled == true && d65.forwarder->frames.size() == 1 &&
+                    d65.forwarder->frames.front() == sample,
+                "艾晟 D65 遥测解码与原始帧转发异常");
+        require(d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, -40.0, 95.0}, d65.now + 60ms,
+                                  d65.error) &&
+                    d65.transport->outgoing.size() == 1 && d65.transport->outgoing.back()[3] == 0x90,
+                "艾晟 D65 拒绝了超出 D75 但在 D65 限位内的合法大角度 (yaw=95, pitch=-40)");
+        require(decode_i16(d65.transport->outgoing.back(), 4) == 9500 &&
+                    decode_i16(d65.transport->outgoing.back(), 6) == -4000,
+                "艾晟 D65 0x90 大角度编码不正确");
+        require(d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, -85.0, -110.0}, d65.now + 120ms,
+                                  d65.error) &&
+                    d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 25.0, 110.0}, d65.now + 180ms,
+                                      d65.error),
+                "艾晟 D65 边界角度 [-110, 110] / [-85, 25] 下发失败");
+        require(!d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 0.0, 111.0}, d65.now + 240ms,
+                                   d65.error) &&
+                    !d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, -86.0, 0.0}, d65.now + 300ms,
+                                       d65.error) &&
+                    !d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 26.0, 0.0}, d65.now + 360ms,
+                                       d65.error),
+                "艾晟 D65 未拦截超出 [-110, 110] / [-85, 25] 机械限位的角度");
     }
     {
         DriverFixture fixture("zhongke_d80", false, loaded);

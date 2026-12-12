@@ -95,7 +95,7 @@ class FleetCtlTest(unittest.TestCase):
             self.assertEqual(entry["pod_model"], "aisheng-d75")
             self.assertEqual(entry["fc_url"], f"udpout://192.168.1.56:{14579 + index}")
             self.assertEqual(entry["pod_control_url"], f"tcp://192.168.1.56:{8000 + index}")
-            self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.1.56:{8553 + index}/aisheng_d75")
+            self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.1.56:8554/aisheng_d75_{index}")
             self.assertEqual(entry["pod_status_forward_enabled"], "true")
             self.assertEqual(entry["pod_status_forward_url"], f"udp://192.168.1.56:{8999 + index}")
 
@@ -103,21 +103,27 @@ class FleetCtlTest(unittest.TestCase):
         self.assertEqual(fleet.simulator.start_command, "./start.sh --aircraft-model rocket_aisheng_d75")
 
     def test_repository_profiles_select_pod_status_forwarding_by_environment(self):
-        for filename in (
-            "sitl_aisheng-d75.ini",
-            "sitl_jielian_a2416a.ini",
-            "sitl_zhongke_d80.ini",
-        ):
+        sitl_expectations = (
+            ("sitl_aisheng-d75.ini", "aisheng-d75", "tcp://192.168.1.56", 8000, "aisheng_d75", "true"),
+            ("sitl_aisheng-d65.ini", "aisheng-d65", "tcp://192.168.1.56", 8000, "aisheng_d65", "true"),
+            ("sitl_jielian_a2416a.ini", "jielian_a2416a", "tcp://192.168.1.56", 8000, "jielian_a2416a", "true"),
+            ("sitl_zhongke_d80.ini", "zhongke_d80", "udp://192.168.1.56", 8879, "zhongke_d80", "true"),
+            ("sitl_two_axis.ini", "two_axis", "udp://192.168.1.56", 8769, "two_axis_pod", "false"),
+        )
+        for filename, model, control_prefix, control_base, stream_prefix, forward_enabled in sitl_expectations:
             with self.subTest(filename=filename):
                 profile = configparser.ConfigParser(interpolation=None)
                 profile.read(ROOT / fleetctl.PROFILE_DIR / filename, encoding="utf-8")
                 for index in range(1, 5):
                     entry = profile[f"uav{index}"]
-                    self.assertEqual(entry["pod_status_forward_enabled"], "true")
-                    self.assertEqual(entry["pod_status_forward_url"], f"udp://192.168.1.56:{8999 + index}")
-                    if filename == "sitl_jielian_a2416a.ini":
-                        self.assertEqual(entry["pod_model"], "jielian_a2416a")
-                        self.assertEqual(entry["pod_control_url"], f"tcp://192.168.1.56:{8000 + index}")
+                    self.assertEqual(entry["pod_model"], model)
+                    self.assertEqual(entry["pod_control_url"], f"{control_prefix}:{control_base + index}")
+                    self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.1.56:8554/{stream_prefix}_{index}")
+                    self.assertEqual(entry["pod_status_forward_enabled"], forward_enabled)
+                    if forward_enabled == "true":
+                        self.assertEqual(entry["pod_status_forward_url"], f"udp://192.168.1.56:{8999 + index}")
+                    else:
+                        self.assertEqual(entry["pod_status_forward_url"], "")
 
         real_profile = configparser.ConfigParser(interpolation=None)
         real_profile.read(ROOT / fleetctl.PROFILE_DIR / "real_test.ini", encoding="utf-8")
@@ -125,13 +131,8 @@ class FleetCtlTest(unittest.TestCase):
         self.assertEqual(real_profile["uav4"]["pod_local_ip"], "192.168.8.123")
         self.assertEqual(real_profile["uav4"]["pod_control_url"], "tcp://192.168.8.2:8001")
         self.assertEqual(real_profile["uav4"]["pod_video_url"], "rtsp://192.168.8.2:554/H264Stream")
-
-        for filename in ("real_test.ini", "sitl_two_axis.ini"):
-            with self.subTest(filename=filename):
-                profile = configparser.ConfigParser(interpolation=None)
-                profile.read(ROOT / fleetctl.PROFILE_DIR / filename, encoding="utf-8")
-                for index in range(1, 5):
-                    self.assertEqual(profile[f"uav{index}"]["pod_status_forward_enabled"], "false")
+        for index in range(1, 5):
+            self.assertEqual(real_profile[f"uav{index}"]["pod_status_forward_enabled"], "false")
 
     def test_parse_dynamic_endpoints_by_uri_and_port(self):
         output = """
@@ -460,7 +461,7 @@ class FleetCtlTest(unittest.TestCase):
                 fleetctl.read_bundle_config(plane, remote, bundle)
 
     def test_common_seeker_configs_match_profile_models(self):
-        expected = {"aisheng-d75.ini", "zhongke_d80.ini", "jielian_a2416a.ini"}
+        expected = {"aisheng-d75.ini", "aisheng-d65.ini", "zhongke_d80.ini", "jielian_a2416a.ini"}
         actual = {path.name for path in fleetctl.COMMON_SEEKER_SOURCE_DIR.glob("*.ini")}
         self.assertTrue(expected.issubset(actual))
 
@@ -471,6 +472,23 @@ class FleetCtlTest(unittest.TestCase):
         self.assertEqual(d75.getfloat("optics", "vfov_deg"), 22.0)
         self.assertEqual(d75.getfloat("optics", "tele_hfov_deg"), 12.7)
         self.assertEqual(d75.getfloat("optics", "tele_vfov_deg"), 7.0)
+
+        d65 = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+        d65.read(fleetctl.COMMON_SEEKER_SOURCE_DIR / "aisheng-d65.ini", encoding="utf-8")
+        self.assertTrue(d65.has_section("seeker"))
+        self.assertEqual(d65.getfloat("seeker", "mount_yaw_deg"), 0.0)
+        self.assertEqual(d65.getfloat("seeker", "mount_pitch_deg"), 90.0)
+        self.assertEqual(d65.getfloat("seeker", "az_min_deg"), -110.0)
+        self.assertEqual(d65.getfloat("seeker", "az_max_deg"), 110.0)
+        self.assertEqual(d65.getfloat("seeker", "el_min_deg"), -85.0)
+        self.assertEqual(d65.getfloat("seeker", "el_max_deg"), 25.0)
+        self.assertEqual(d65.getfloat("seeker", "az_rate_max_deg_s"), 60.0)
+        self.assertEqual(d65.getfloat("seeker", "el_rate_max_deg_s"), 60.0)
+        self.assertEqual(d65.getfloat("seeker", "state_timeout_s"), 0.1)
+        self.assertEqual(d65.getfloat("optics", "hfov_deg"), 38.0)
+        self.assertEqual(d65.getfloat("optics", "vfov_deg"), 22.0)
+        self.assertEqual(d65.getfloat("optics", "tele_hfov_deg"), 12.7)
+        self.assertEqual(d65.getfloat("optics", "tele_vfov_deg"), 7.0)
 
         d80 = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
         d80.read(fleetctl.COMMON_SEEKER_SOURCE_DIR / "zhongke_d80.ini", encoding="utf-8")
