@@ -359,6 +359,8 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     {
         std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         cache_.position_updated = {};
+        cache_.motion_updated = {};
+        cache_.body_rate_valid = false;
     }
     // subscribe_is_connected 只保证通知后续变化；接入时系统可能已经连接，
     // 因此必须先同步当前状态，避免 connected_ 永久保留默认 false。
@@ -1203,9 +1205,10 @@ OwnMotionState FlightControlModule::build_own_motion_state_locked() const {
     motion.pitch_rate_rad_s = cache_.pitch_rate_rad_s;
     motion.yaw_rate_rad_s = cache_.yaw_rate_rad_s;
     motion.body_rate_valid = cache_.body_rate_valid;
-    const auto stamp =
-        cache_.motion_updated != ManualTakeover::Clock::time_point{} ? cache_.motion_updated : ManualTakeover::Clock::now();
-    motion.receive_time_s = std::chrono::duration<double>(stamp.time_since_epoch()).count();
+    motion.receive_time_s =
+        cache_.motion_updated != ManualTakeover::Clock::time_point{}
+            ? std::chrono::duration<double>(cache_.motion_updated.time_since_epoch()).count()
+            : 0.0;
     return motion;
 }
 
@@ -1239,8 +1242,6 @@ void FlightControlModule::offboard_loop() {
                 report_offboard_result("Offboard 速度", send_velocity_setpoint_locked());
             } else if (offboard_setpoint_kind_ == OffboardSetpointKind::Attitude) {
                 report_offboard_result("Offboard Attitude", offboard_->set_attitude(attitude_setpoint_));
-            } else if (offboard_setpoint_kind_ == OffboardSetpointKind::AttitudeRate) {
-                report_offboard_result("Offboard AttitudeRate", offboard_->set_attitude_rate(attitude_rate_setpoint_));
             }
         }
     }
@@ -1823,9 +1824,8 @@ bool FlightControlModule::set_body_rate_thrust(const BodyRateThrustSetpoint& com
         return false;
     }
     diagnostics_.offboard_input_validity(connection_generation_.load(), "Offboard AttitudeRate", true);
-    attitude_rate_setpoint_ = setpoint;
     offboard_setpoint_kind_ = OffboardSetpointKind::AttitudeRate;
-    const mavsdk::Offboard::Result result = offboard_->set_attitude_rate(attitude_rate_setpoint_);
+    const mavsdk::Offboard::Result result = offboard_->set_attitude_rate(setpoint);
     report_offboard_result("Offboard AttitudeRate", result);
     if (result != mavsdk::Offboard::Result::Success) {
         error = "Offboard AttitudeRate 设定值下发失败: " + result_text(result);
@@ -1852,10 +1852,9 @@ bool FlightControlModule::set_body_rate_thrust(const BodyRateThrustSetpoint& com
     SPDLOG_INFO(
         "下发飞控指令成功: Offboard 角速率{}（roll_deg_s={:.2f} pitch_deg_s={:.2f} "
         "yaw_deg_s={:.2f} thrust_value={:.3f}）",
-        restarting ? "重新启动" : "启动", normalize_log_zero(attitude_rate_setpoint_.roll_deg_s, 2),
-        normalize_log_zero(attitude_rate_setpoint_.pitch_deg_s, 2),
-        normalize_log_zero(attitude_rate_setpoint_.yaw_deg_s, 2),
-        normalize_log_zero(attitude_rate_setpoint_.thrust_value, 3));
+        restarting ? "重新启动" : "启动", normalize_log_zero(setpoint.roll_deg_s, 2),
+        normalize_log_zero(setpoint.pitch_deg_s, 2), normalize_log_zero(setpoint.yaw_deg_s, 2),
+        normalize_log_zero(setpoint.thrust_value, 3));
     return true;
 }
 

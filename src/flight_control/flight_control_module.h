@@ -217,7 +217,6 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     mavsdk::Offboard::VelocityNedYaw velocity_setpoint_;
     std::optional<mavsdk::Offboard::AccelerationNed> acceleration_setpoint_;
     mavsdk::Offboard::Attitude attitude_setpoint_;
-    mavsdk::Offboard::AttitudeRate attitude_rate_setpoint_;
     OffboardSetpointKind offboard_setpoint_kind_ = OffboardSetpointKind::None;
     bool offboard_active_ = false;
     bool offboard_handover_ = false;

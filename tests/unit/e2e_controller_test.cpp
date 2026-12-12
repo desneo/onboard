@@ -41,6 +41,42 @@ void require(bool condition, const char* message) {
 
 class FakeFlightControl final : public plane::flight_control::FlightControlApi {
    public:
+    explicit FakeFlightControl(bool start_streaming = true) {
+        if (start_streaming) {
+            motion.receive_time_s = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+            telemetry_streaming.store(true, std::memory_order_release);
+        }
+        telemetry_thread = std::thread([this]() {
+            while (!stop_thread.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (!telemetry_streaming.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                std::function<void(const plane::flight_control::OwnMotionState&)> cb;
+                plane::flight_control::OwnMotionState copy;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (!motion.connected) {
+                        continue;
+                    }
+                    motion.receive_time_s = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+                    copy = motion;
+                    cb = listener;
+                }
+                if (cb) {
+                    cb(copy);
+                }
+            }
+        });
+    }
+
+    ~FakeFlightControl() override {
+        stop_thread.store(true, std::memory_order_release);
+        if (telemetry_thread.joinable()) {
+            telemetry_thread.join();
+        }
+    }
+
     bool arm(std::string&) override { return true; }
     bool disarm(std::string&) override { return true; }
     bool takeoff(float, std::string&) override { return true; }
@@ -108,9 +144,11 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
 
     plane::flight_control::OwnMotionState own_motion_state() const override {
         std::lock_guard<std::mutex> lock(mutex);
-        auto copy = motion;
-        copy.receive_time_s = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
-        return copy;
+        return motion;
+    }
+
+    void set_telemetry_streaming(bool enabled) {
+        telemetry_streaming.store(enabled, std::memory_order_release);
     }
 
     void set_motion_state_listener(std::function<void(const plane::flight_control::OwnMotionState&)> cb) override {
@@ -162,6 +200,9 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     std::atomic<int> clear_offboard_calls{0};
     std::atomic<int> hold_calls{0};
     std::atomic<int> stop_terminal_guidance_calls{0};
+    std::atomic<bool> telemetry_streaming{false};
+    std::atomic<bool> stop_thread{false};
+    std::thread telemetry_thread;
 };
 
 class FakeStateStore final : public plane::state::StateStoreApi {
@@ -468,6 +509,98 @@ void test_e2e_auto_track_gaze_handover_and_timeout(const std::string& e2e_config
     target_store.stop();
 }
 
+void test_invalid_receive_time_and_telemetry_timeout(const std::string& e2e_config_file, const std::string& log_dir) {
+    // 1) 未收到真实运动遥测时标（receive_time_s == 0.0）时，禁止用当前时间伪造，begin() 必须拒绝启动
+    {
+        plane::core::AppConfig config = make_base_config(e2e_config_file, log_dir);
+        plane::core::EventBus bus;
+        FakeFlightControl fc(/*start_streaming=*/false);
+        FakeStateStore state_store(fc);
+        plane::target::TargetStore target_store(bus, config);
+        target_store.start();
+
+        plane::common::GcsTarget target;
+        target.trackId = "T1";
+        target.timestamp_ms = 20000;
+        target.geoPos = offset_north_m(fc.motion.geoPos, 250.0, 50.0F);
+        bus.publish(plane::communication::events::kGcsTargetReceived, target);
+
+        FakeCameraControl camera;
+        plane::task::E2eController controller(config, fc, state_store, target_store, camera);
+        std::string error;
+        const bool started = controller.begin("T1", 0, error);
+        require(!started && error.find("本机状态数值非法") != std::string::npos,
+                "receive_time_s 无效时 E2eController::begin 应拒绝启动");
+        target_store.stop();
+    }
+
+    // 2) 运行期仅由飞控异步回调单源推入 OwnState；停止异步遥测推送超过 own_telemetry_timeout_s（0.5 s）后，
+    //    control_loop 不得从缓存重复推入旧样本掩盖断流，必须触发安全回退切回 Hold。
+    {
+        plane::core::AppConfig config = make_base_config(e2e_config_file, log_dir);
+        config.e2e_warmup_duration_ms = 60;
+        config.e2e_timeout_ms = 5000;
+
+        plane::core::EventBus bus;
+        FakeFlightControl fc(/*start_streaming=*/true);
+        FakeStateStore state_store(fc);
+        FakeSystemParam system_param;
+        plane::target::TargetStore target_store(bus, config);
+        target_store.start();
+        FakeCameraControl camera;
+        camera.push_optical_frame(/*tracking=*/false);
+
+        plane::task::TaskExecutionEngine engine(bus, config, fc, state_store, system_param, target_store, camera);
+        engine.init();
+        engine.start();
+
+        std::mutex result_mutex;
+        std::optional<plane::task::TaskEngineResult> finished_result;
+        bus.subscribe<plane::task::TaskEngineResult>(plane::task::events::kEngineResult,
+                                                     [&](const plane::task::TaskEngineResult& result) {
+                                                         std::lock_guard<std::mutex> lock(result_mutex);
+                                                         finished_result = result;
+                                                     });
+
+        plane::common::TaskInfo task;
+        task.taskId = "e2e-task-telemetry-loss";
+        task.taskCode = plane::common::TaskCode::AntiUav;
+        task.targetTrackId = "T2";
+        task.taskAction = plane::common::TaskAction::Start;
+        plane::common::GcsTarget far_target;
+        far_target.trackId = "T2";
+        far_target.timestamp_ms = 30000;
+        far_target.geoPos = offset_north_m(fc.motion.geoPos, 260.0, 50.0F);
+        task.targetHistory.push_back(far_target);
+
+        std::string error;
+        require(engine.start(2, task, error), "启动遥测断流验证任务失败");
+        require(wait_until([&]() { return fc.body_rate_count() >= 3; }, std::chrono::milliseconds(300)),
+                "遥测断流验证任务未进入 Active");
+
+        // 停止异步遥测推送，模拟飞控运动包断流（own_motion_state 缓存仍保留旧包且 connected=true）
+        fc.set_telemetry_streaming(false);
+        require(wait_until(
+                    [&]() {
+                        std::lock_guard<std::mutex> lock(result_mutex);
+                        return finished_result.has_value();
+                    },
+                    std::chrono::milliseconds(1500)),
+                "飞控运动遥测断流后 E2E 未按 own_telemetry_timeout_s 触发安全回退");
+        {
+            std::lock_guard<std::mutex> lock(result_mutex);
+            require(finished_result->status == plane::common::TaskStatus::Failed,
+                    "飞控运动遥测断流终态应为 Failed");
+            require(finished_result->detail.find("安全回退") != std::string::npos,
+                    "飞控运动遥测断流失败原因应为安全回退而非任务总超时");
+        }
+        require(fc.clear_offboard_calls.load() >= 1, "飞控运动遥测断流回退未停止 Offboard 切回 Hold");
+
+        engine.stop();
+        target_store.stop();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -482,6 +615,7 @@ int main(int argc, char** argv) {
     test_command_tree_plan();
     test_seeker_mismatch_rejected(e2e_config_file, temp_dir.string());
     test_e2e_auto_track_gaze_handover_and_timeout(e2e_config_file, temp_dir.string());
+    test_invalid_receive_time_and_telemetry_timeout(e2e_config_file, temp_dir.string());
 
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);

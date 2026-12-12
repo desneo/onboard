@@ -94,7 +94,7 @@ struct OwnMotionState {
     double pitch_rate_rad_s = 0.0;
     double yaw_rate_rad_s = 0.0;
     bool body_rate_valid = false;
-    double receive_time_s = 0.0;  ///< 本机 CLOCK_MONOTONIC 单调时间戳（秒）
+    double receive_time_s = 0.0;  ///< 最新飞控运动遥测的本机 CLOCK_MONOTONIC 单调接收时间戳（秒）；未收到有效运动遥测时为 0
 };
 
 enum class TerminalGuidanceState : std::uint8_t {
@@ -155,6 +155,7 @@ class FlightControlApi {
     virtual bool set_ned_velocity_acceleration(const plane::common::VelocityCommand& command,
                                                double current_yaw_deg, std::string& error) = 0;
     virtual bool set_attitude(const AttitudeSetpoint& setpoint, std::string& error) = 0;
+    /// 直接向飞控下发机体 FRD 角速率与归一化推力（由调用方高频独占直发，后台 offboard_loop 不重复重发）。
     virtual bool set_body_rate_thrust(const BodyRateThrustSetpoint&, std::string& error) {
         error = "飞控不支持机体角速率推力控制";
         return false;
@@ -192,7 +193,9 @@ class FlightControlApi {
         motion.pitch_deg = own.pitch_deg;
         motion.yaw_deg = own.yaw_deg;
         motion.receive_time_s =
-            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            status.connected
+                ? std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()
+                : 0.0;
         return motion;
     }
     /// 注册或注销飞控运动遥测实时回调（传空函数注销）。

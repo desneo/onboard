@@ -186,6 +186,9 @@ bool build_own_state(const plane::flight_control::OwnMotionState& motion, const 
     if (!motion.connected || !motion.position_valid || !valid_geo_point(motion.geoPos)) {
         return false;
     }
+    if (!std::isfinite(motion.receive_time_s) || motion.receive_time_s <= 0.0) {
+        return false;
+    }
     if (!std::isfinite(motion.vn_m_s) || !std::isfinite(motion.ve_m_s) || !std::isfinite(motion.vd_m_s) ||
         !std::isfinite(motion.roll_deg) || !std::isfinite(motion.pitch_deg) || !std::isfinite(motion.yaw_deg)) {
         return false;
@@ -217,7 +220,7 @@ bool build_own_state(const plane::flight_control::OwnMotionState& motion, const 
         out.agl_valid = true;
         out.agl_m = static_cast<double>(motion.geoPos.height);
     }
-    out.receive_time_s = motion.receive_time_s > 0.0 ? motion.receive_time_s : monotonic_seconds(Clock::now());
+    out.receive_time_s = motion.receive_time_s;
     return true;
 }
 
@@ -459,11 +462,6 @@ struct E2eController::Impl {
                 return;
             }
 
-            plane::algorithm::E2eOwnState own{};
-            if (build_own_state(motion, s->ned_origin, own)) {
-                static_cast<void>(s->algorithm.push_own_state(own));
-            }
-
             const auto optical = camera_control.optical_state();
             sync_optical(*s, optical, now_s);
             sync_latest_target(*s, now_s);
@@ -675,8 +673,9 @@ bool E2eController::begin(const std::string& target_track_id, std::uint64_t targ
     }
 
     const double now_s = monotonic_seconds(Clock::now());
+    const auto initial_motion = impl_->flight_control.own_motion_state();
     plane::algorithm::E2eOwnState initial_own{};
-    if (!build_own_state(motion, s->ned_origin, initial_own)) {
+    if (!build_own_state(initial_motion, s->ned_origin, initial_own)) {
         error = "E2E 启动失败: 本机状态数值非法";
         return false;
     }
@@ -689,7 +688,7 @@ bool E2eController::begin(const std::string& target_track_id, std::uint64_t targ
     const auto initial_optical = impl_->camera_control.optical_state();
     impl_->sync_optical(*s, initial_optical, now_s);
     impl_->sync_latest_target(*s, now_s);
-    impl_->check_auto_track_distance(*s, motion.geoPos, s->session_start_ms);
+    impl_->check_auto_track_distance(*s, initial_motion.geoPos, s->session_start_ms);
 
     s->algorithm.set_mode(plane::algorithm::E2eMode::Warmup);
     if (seeker_type == plane::common::SeekerType::TwoAxisGimbal && impl_->config.e2e_gaze_assist_enable) {

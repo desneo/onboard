@@ -486,7 +486,8 @@ dyt_tg_sim start -m status_timeout
 | 场景 | 通过标准 |
 | --- | --- |
 | 分支选择与导引头防错配 | `[anti-uav].guidance_mode` 仅接受 `midcourse` 或 `e2e`；进入 `E2e` 时校验 `e2e.config_file` 的 `seeker` 与本机 `pod_model` 一致，不匹配立即拒绝启动 |
-| 单帧启动与 60 Hz 追击 | 收到至少 1 帧有效目标（含 `TaskInfo.targetHistory` 预置首帧）后无需等待 20 帧即可进入 `E2e`，完成 `Warmup` 预热后切入 `Active` 并持续下发 `BodyRateThrust` |
+| 单帧启动与 60 Hz 独占追击 | 收到至少 1 帧有效目标（含 `TaskInfo.targetHistory` 预置首帧）后无需等待 20 帧即可进入 `E2e`，完成 `Warmup` 预热后切入 `Active` 并以 `60 Hz` 独占直发 `BodyRateThrust`（无后台 `20 Hz` 重发穿插） |
+| 单源运动遥测时标与断流回退 | 未收到真实飞控运动遥测时标（`receive_time_s <= 0`）拒绝启动；运行期仅由飞控遥测回调单源推入 `OwnState`，遥测停止更新超过 `own_telemetry_timeout_s` 后不被 `60 Hz` 循环旧缓存掩盖，立即触发安全回退切回 `Hold` |
 | 水平距离 `< auto_track_distance_m` 自动跟踪 | 有效锁定靶机与本机水平大地线距离 `>= e2e.auto_track_distance_m`（默认 `200.0` m）时不触发自动锁定；首次严格小于该阈值时立即触发一次 `AutoLockTarget`，距离重新拉大不取消锁定，任务结束统一触发 `UnlockTarget` |
 | 双轴待命与预锁凝视交权 | 两轴导引头（如 `aisheng-d75`）在未有效跟踪时下发 `caged_pitch_deg` 待命角与预锁凝视角，一旦 `tracking_valid = true` 立即不可逆释放任务云台角度控制权 |
 | 最长运行超时与黑匣子落盘 | 自进入 `E2e` 起运行严格超过 `e2e.timeout_ms`（默认 `300000` ms 即 5 分钟）后立即停止 Offboard 切回 `Hold`、释放云台、刷盘非空 `<log_dir>/e2e/*.e2elog` 并上报 `TaskStatus::Failed`（不发送末制导 `TUNNEL Stop`） |

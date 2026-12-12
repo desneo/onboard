@@ -175,7 +175,7 @@ pgrep -a -x plane
 | `behavior_tree.mission_start_timeout_ms` | `3000` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |
 | `behavior_tree.height_adjust_tolerance_m` | `1.0` | `1.0` | 航线开始前相对高度调整的到达容差（m） |
 | `safety.alert_voltage_threshold_v` | `21.0` | `21.0` | 实机电池低电压告警阈值（V；命中 SITL 端口时自动禁用） |
-| `anti-uav.guidance_mode` | `midcourse` | `midcourse` | 反无任务制导分支（仅支持 `midcourse` 两阶段方案或 `e2e` 端到端方案，重启生效） |
+| `anti-uav.guidance_mode` | `midcourse` | `e2e` | 反无任务制导分支（仅支持 `midcourse` 两阶段方案或 `e2e` 端到端方案，重启生效） |
 | `midcourse.target_history_size` | 必填（`5`～`30`） | `20` | 单航迹缓存帧数及两阶段 `AntiUav` 中制导初始化所需的严格递增有效雷达帧数 |
 | `midcourse.init_timeout_ms` | `30000` | `30000` | 进入中制导节点后等待集齐 `target_history_size` 帧雷达历史的超时（ms） |
 | `midcourse.target_timeout_ms` | 必填（正整数） | `5000` | `WaitTarget` 首帧门控及中制导阶段当前目标连续无有效更新的失败超时（ms） |

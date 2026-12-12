@@ -145,7 +145,7 @@
 
 ## 5. 反无人机任务
 
-`"AntiUav"` 任务按本机状态与 `[anti-uav].guidance_mode`（仅支持 `midcourse` 或 `e2e`，默认及随包值为 `midcourse`，非热加载，非法值拒绝启动）顺序编排：
+`"AntiUav"` 任务按本机状态与 `[anti-uav].guidance_mode`（仅支持 `midcourse` 或 `e2e`，代码缺省值为 `midcourse`，随包配置值为 `e2e`，非热加载，非法值拒绝启动）顺序编排：
 - 未在空中时先按解锁状态执行自动解锁与起飞，已在空中则直接进入 `"WaitTarget"`；
 - 当 `guidance_mode = midcourse`（两阶段方案）时：满足首帧目标门控后进入 `"Midcourse"`，满足完整交班条件后按 `terminal_guidance.enter_on_handover` 决定保持中制导或交班进入 `"TerminalGuidance"`（飞控负责末制导开始条件判定与打击控制算法，机载负责目标门控、中制导解算、云台引导、交班条件组合与打击状态跟踪）；
 - 当 `guidance_mode = e2e`（并行端到端方案）时：满足首帧目标门控后进入 `"E2e"`，由机载集成的端到端制导库按 `60` Hz 闭环输出机体角速率与归一化推力并协同双轴预锁凝视与导引头自动跟踪。
