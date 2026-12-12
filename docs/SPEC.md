@@ -145,10 +145,11 @@
 
 ## 5. 反无人机任务
 
-`"AntiUav"` 任务按本机状态与 `[anti-uav].guidance_mode`（仅支持 `midcourse` 或 `e2e`，默认及随包值为 `midcourse`，非热加载，非法值拒绝启动）顺序编排：
+`"AntiUav"` 任务按本机状态与 `[anti-uav].guidance_mode`（支持 `midcourse`、`midcourse_e2e` 或 `e2e`，代码缺省值为 `midcourse`，随包值为 `midcourse_e2e`，非热加载，非法值拒绝启动）顺序编排：
 - 未在空中时先按解锁状态执行自动解锁与起飞，已在空中则直接进入 `"WaitTarget"`；
-- 当 `guidance_mode = midcourse`（两阶段方案）时：满足首帧目标门控后进入 `"Midcourse"`，满足完整交班条件后按 `terminal_guidance.enter_on_handover` 决定保持中制导或交班进入 `"TerminalGuidance"`（飞控负责末制导开始条件判定与打击控制算法，机载负责目标门控、中制导解算、云台引导、交班条件组合与打击状态跟踪）；
-- 当 `guidance_mode = e2e`（并行端到端方案）时：满足首帧目标门控后进入 `"E2e"`，由机载集成的端到端制导库按 `60` Hz 闭环输出机体角速率与归一化推力并协同双轴预锁凝视与导引头自动跟踪。
+- 当 `guidance_mode = midcourse`（中制导+飞控末制导两阶段方案）时：满足首帧目标门控后进入 `"Midcourse"`，满足完整交班条件后按 `terminal_guidance.enter_on_handover` 决定保持中制导或交班进入 `"TerminalGuidance"`（飞控负责末制导开始条件判定与打击控制算法，机载负责目标门控、中制导解算、云台引导、交班条件组合与打击状态跟踪）；
+- 当 `guidance_mode = midcourse_e2e`（中制导+机载 E2E 末制导两阶段方案）时：满足首帧目标门控后进入 `"Midcourse"`，首拍锁定航迹的同时在后台启动机载 E2E `60` Hz `Warmup` 静默预热（仅演进算法隐状态与姿态消旋缓冲，不占用飞控与云台控制权）；当同时满足中制导配置信号（`[midcourse].handover_signal`）、导引头有效光学跟踪（`跟踪有效 = true`）且后台预热满 `[e2e].warmup_duration_ms` 时，按 `terminal_guidance.enter_on_handover` 决定保持中制导或在同一 `Offboard` 会话内零跳变交班进入 `"E2e"` 执行 `60` Hz 末端闭环打击（不依赖飞控末制导 `TUNNEL` 状态，也不发送 `TUNNEL Start/Stop`）；
+- 当 `guidance_mode = e2e`（全程端到端方案）时：满足首帧目标门控后进入 `"E2e"`，由机载集成的端到端制导库按 `60` Hz 闭环输出机体角速率与归一化推力并协同双轴预锁凝视与导引头自动跟踪。
 
 ### 5.1 目标门控与超时
 
@@ -218,11 +219,17 @@
 
 ### 5.5 端到端（E2E）制导与退出清理
 
-- **配置校验与导引头一致性**：当 `[anti-uav].guidance_mode = e2e` 时，启动阶段校验 `[e2e].config_file`（默认及随包值为 `config/e2e/config/e2e.json`）非空且可读。进入 `"E2e"` 首拍要求本机 `pod_model` 属于受支持导引头型号（`aisheng-d75`、`zhongke_d80` 或 `jielian_a2416a`），且 `e2e.json` 声明的规范导引头型号须与本机 `pod_model` 一致，不一致或本机位置遥测无效时立即判任务失败。黑匣子日志输出至 `<log_dir>/e2e/*.e2elog`。
-- **预热与 `60` Hz 闭环控制**：会话以进入 `"E2e"` 时的本机 WGS84 坐标（以海拔高度 `altitude` 为高度基准）锁存局部 `NED` 参考原点，按 `[e2e].v_max_m_s`（范围 `18.0`～`65.0` m/s，默认 `40.0` m/s）设置速度上限，先进入 `Warmup` 悬停预热阶段（持续 `[e2e].warmup_duration_ms`，默认 `2000` ms，正整数），满预热时长后无扰切入 `Active` 闭环追击，由独立 `60` Hz 单调时钟线程向飞控下发机体 FRD 三轴角速率与 `[0, 1]` 归一化总推力（`BodyRateThrust`）。
+- **配置校验与导引头一致性**：当 `[anti-uav].guidance_mode` 为 `e2e` 或 `midcourse_e2e` 时，启动阶段校验 `[e2e].config_file`（默认及随包值为 `config/e2e/config/e2e.json`）非空且可读。进入 `"E2e"`（或在 `midcourse_e2e` 进入 `"Midcourse"` 启动后台预热）首拍要求本机 `pod_model` 属于受支持导引头型号（`aisheng-d75`、`zhongke_d80` 或 `jielian_a2416a`），且 `e2e.json` 声明的规范导引头型号须与本机 `pod_model` 一致，不一致或本机位置遥测无效时立即判任务失败。黑匣子日志输出至 `<log_dir>/e2e/*.e2elog`。
+- **预热与 `60` Hz 闭环控制**：
+  - 全程 `e2e` 模式：会话以进入 `"E2e"` 时的本机 WGS84 坐标（以海拔高度 `altitude` 为高度基准）锁存局部 `NED` 参考原点，按 `[e2e].v_max_m_s`（范围 `18.0`～`65.0` m/s，默认 `40.0` m/s）设置速度上限，先进入 `Warmup` 悬停预热阶段（持续 `[e2e].warmup_duration_ms`，默认 `2000` ms，正整数），满预热时长后无扰切入 `Active` 闭环追击；
+  - `midcourse_e2e` 末端模式：在 `"Midcourse"` 首拍锁存局部 `NED` 参考原点并启动后台静默 `Warmup` 预热（不干预飞控指令、云台角度与 `200` m 距离自动锁定，不计入末端超时也不触发光学失锁保护），满足中制导配置信号、`跟踪有效 = true` 且预热满 `[e2e].warmup_duration_ms` 时无缝激活为 `Active` 接管末端打击，并从接管时刻起算 `[e2e].terminal_timeout_ms` 与光学失锁监测；若预热初始化或运行异常，立即使任务失败。
+  - 两种模式切入 `Active` 后均由独立 `60` Hz 单调时钟线程向飞控独占直发机体 FRD 三轴角速率与 `[0, 1]` 归一化总推力（`BodyRateThrust`）。
 - **水平距离触发导引头自动跟踪**：`[e2e].auto_track_distance_m`（有限正数，默认及随包值为 `200.0` m）配置开启自动跟踪的水平距离阈值。`"E2e"` 运行期间，基于未超过 `midcourse.target_timeout_ms` 的最新有效锁定靶机坐标与本机当前经纬度实时计算水平大地线距离；同一任务会话内首次满足水平距离严格小于 `auto_track_distance_m` 时，立即触发一次吊舱自动锁定（`AutoLockTarget`，由相机模块按 `250` ms 周期维持重试，后续距离波动拉大不自动取消锁定）。
-- **双轴吊舱待命与预锁凝视交权**：两轴导引头且 `[e2e].gaze_assist_enable = true`（默认 `true`）时，`Warmup` 未有效跟踪期间将吊舱驱动至固定待命俯仰角 `[e2e].caged_pitch_deg`（默认 `-52.0°`，范围 `[-90, 90]`）；`Active` 阶段在尚未有效光学跟踪前按算法预锁凝视建议下发任务级机械角。一旦导引头进入有效光学跟踪（`跟踪有效 = true`）、发生人工机械接管或触发 `PassAbortLatched` 越点改平保护，立即不可逆释放任务云台角度控制权并停止后续任务角度下发（不撤销已触发的自动锁定维持）。
-- **最长运行超时、安全回退与退出清理**：`[e2e].timeout_ms`（正整数，默认及随包值为 `300000` ms 即 `5` 分钟）约束自进入 `"E2e"` 节点起算的最长允许运行时长。严格超过 `timeout_ms`、算法 `step` 返回非 `Ok`、输出无效、请求 `hold_fallback_requested`、飞控断连或角速率设定值下发失败时，立即释放任务云台角度控制、退出 Offboard 切回飞控 `Hold` 并上报 `TaskState(currentBehaviorTree = "AntiUav", currentNode = "E2e", status = "Failed")`。任务停止、替换、超时、失败、人工接管或进程退出清理时：停止 `60` Hz 控制线程、释放任务云台通道、阻塞调用 `flush_log()` 确保 `.e2elog` 完整落盘、**仅在本次任务曾触发过自动锁定时**下发 `UnlockTarget`，并停止 Offboard 切回 `Hold`（人工接管保留飞控实际模式；E2E 分支不向飞控发送末制导 `TUNNEL Stop`）。
+- **双轴吊舱待命、凝视重捕与可逆让权**：两轴导引头且 `[e2e].gaze_assist_enable = true`（默认 `true`）时，进入 `"E2e"` 正式控制即开启任务云台通道：独立 `Warmup` 未有效跟踪期间驱动至固定待命俯仰角 `[e2e].caged_pitch_deg`（默认 `-52.0°`，范围 `[-90, 90]`）；`Active` 阶段未有效跟踪且算法输出有效凝视建议（首次锁定前立即启用；曾锁定后失锁需连续失锁满导引头 `state_timeout_s` 且目标斜距 `> 10` m）时下发任务级机械角引导捕获或重捕。当导引头处于有效光学跟踪（`跟踪有效 = true`）时暂停角度下发并清空待发队列、让权给导引头内部跟踪环；发生人工机械接管、触发 `PassAbortLatched` 越点改平保护或会话退出时永久释放任务云台角度控制通道（不撤销已触发的自动锁定维持）。
+- **最长运行超时、末端失锁保护与退出清理**：
+  - 按制导模式独立约束自进入 `"E2e"` 节点起算的最长允许运行时长：全程 `e2e` 模式使用 `[e2e].timeout_ms`（正整数，默认及随包值为 `300000` ms 即 `5` 分钟，面向 `5000` m 全向远距追击）；`midcourse_e2e` 模式使用 `[e2e].terminal_timeout_ms`（正整数，默认及随包值为 `60000` ms 即 `1` 分钟，面向交班后高速末端冲刺安全封顶）。
+  - `midcourse_e2e` 末端失锁保护：仅在 `midcourse_e2e` 正式进入 `"E2e"` 节点后生效（不影响全程 `e2e` 远距未锁段与中制导后台预热期）。若导引头光学跟踪连续无效达到 `[e2e].optical_loss_timeout_ms`（正整数，默认及随包值为 `2000` ms；期间重新锁定即清零计时），立即释放任务云台角度控制、退出 Offboard 切回飞控 `Hold` 悬停并结束任务。
+  - 严格超过对应模式运行超时、触发末端连续失锁超时、算法 `step` 返回非 `Ok`、输出无效、请求 `hold_fallback_requested`、飞控断连或角速率设定值下发失败时，立即释放任务云台角度控制、退出 Offboard 切回飞控 `Hold` 并上报 `TaskState(currentBehaviorTree = "AntiUav", currentNode = "E2e", status = "Failed")`。任务停止、替换、超时、失败、人工接管或进程退出清理时：停止 `60` Hz 控制线程、释放任务云台通道、阻塞调用 `flush_log()` 确保 `.e2elog` 完整落盘、**仅在本次任务曾触发过自动锁定时**下发 `UnlockTarget`，并停止 Offboard 切回 `Hold`（人工接管保留飞控实际模式；E2E 分支不向飞控发送末制导 `TUNNEL Stop`）。
 
 ## 6. 吊舱控制与目标管理
 

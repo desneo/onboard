@@ -89,7 +89,10 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool stop_motor(std::string&) override { return true; }
     bool goto_waypoint(const plane::common::GeoPoint&, std::string&) override { return true; }
     bool execute_route(const std::vector<plane::common::GeoPoint>&, std::string&) override { return true; }
-    bool set_ned_velocity(const plane::common::NedVelocity&, std::string&) override { return true; }
+    bool set_ned_velocity(const plane::common::NedVelocity&, std::string&) override {
+        ++velocity_calls;
+        return true;
+    }
     bool set_ned_velocity_acceleration(const plane::common::VelocityCommand&, double, std::string&) override {
         return true;
     }
@@ -107,10 +110,15 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool get_cached_flight_control_params(plane::flight_control::FlightControlParams&, std::string&) const override {
         return false;
     }
+    bool start_terminal_guidance(std::uint64_t, std::string&) override {
+        ++start_terminal_guidance_calls;
+        return true;
+    }
     bool stop_terminal_guidance(std::string&) override {
         ++stop_terminal_guidance_calls;
         return true;
     }
+    void release_offboard_setpoints() override { ++release_offboard_calls; }
     void clear_offboard() override { ++clear_offboard_calls; }
 
     std::string link_state() const override { return "connected"; }
@@ -131,7 +139,7 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
         plane::common::VehicleState state;
         state.planeId = "uav1";
         state.geoPos = motion.geoPos;
-        state.startPos = motion.geoPos;
+        state.startPos = plane::common::GeoPoint{motion.geoPos.latitude, motion.geoPos.longitude, 0.0F, 0.0F};
         state.vn_m_s = static_cast<float>(motion.vn_m_s);
         state.ve_m_s = static_cast<float>(motion.ve_m_s);
         state.vd_m_s = static_cast<float>(motion.vd_m_s);
@@ -197,8 +205,11 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool fail_body_rate_thrust = false;
     std::vector<plane::flight_control::BodyRateThrustSetpoint> body_rate_setpoints;
     std::function<void(const plane::flight_control::OwnMotionState&)> listener;
+    std::atomic<int> velocity_calls{0};
+    std::atomic<int> release_offboard_calls{0};
     std::atomic<int> clear_offboard_calls{0};
     std::atomic<int> hold_calls{0};
+    std::atomic<int> start_terminal_guidance_calls{0};
     std::atomic<int> stop_terminal_guidance_calls{0};
     std::atomic<bool> telemetry_streaming{false};
     std::atomic<bool> stop_thread{false};
@@ -252,9 +263,11 @@ class FakeCameraControl final : public plane::camera::CameraControlApi {
     }
     bool set_task_gimbal_angles(std::optional<plane::camera::TaskGimbalAngles> angles) override {
         std::lock_guard<std::mutex> lock(mutex);
-        if (!task_gimbal_active) return false;
+        if (!task_gimbal_active || simulate_manual_override) return false;
         if (angles) {
             gimbal_angle_history.push_back(*angles);
+        } else {
+            ++clear_gimbal_calls;
         }
         return true;
     }
@@ -281,7 +294,9 @@ class FakeCameraControl final : public plane::camera::CameraControlApi {
     std::vector<plane::camera::TaskGimbalAngles> gimbal_angle_history;
     int begin_gimbal_calls = 0;
     int end_gimbal_calls = 0;
+    int clear_gimbal_calls = 0;
     bool task_gimbal_active = false;
+    bool simulate_manual_override = false;
 };
 
 plane::common::GeoPoint offset_north_m(const plane::common::GeoPoint& origin, double north_m, float alt_m) {
@@ -289,16 +304,22 @@ plane::common::GeoPoint offset_north_m(const plane::common::GeoPoint& origin, do
     return plane::common::GeoPoint{origin.latitude + north_m / 111195.0, origin.longitude, alt_m, alt_m};
 }
 
-std::string resolve_e2e_config_path(int argc, char** argv) {
-    if (argc > 1 && std::filesystem::exists(argv[1])) {
-        return argv[1];
-    }
-    for (const char* candidate : {"config/e2e/config/e2e.json", "../algorithm/e2e_alg/config/e2e.json"}) {
+std::string resolve_existing_file(const std::vector<const char*>& candidates) {
+    for (const char* candidate : candidates) {
         if (std::filesystem::exists(candidate)) {
             return candidate;
         }
     }
-    return "config/e2e/config/e2e.json";
+    return {};
+}
+
+std::string resolve_e2e_config_path(int argc, char** argv) {
+    if (argc > 1 && std::filesystem::exists(argv[1])) {
+        return argv[1];
+    }
+    const std::string found =
+        resolve_existing_file({"config/e2e/config/e2e.json", "../algorithm/e2e_alg/config/e2e.json"});
+    return found.empty() ? "config/e2e/config/e2e.json" : found;
 }
 
 bool wait_until(const std::function<bool()>& predicate, std::chrono::milliseconds timeout) {
@@ -338,12 +359,22 @@ void test_command_tree_plan() {
     require(mid_nodes == std::vector<std::string>({"WaitTarget", "Midcourse", "TerminalGuidance"}),
             "Midcourse 分支节点序列错误");
 
+    const auto mid_e2e_nodes =
+        plane::task::anti_uav_node_names(in_air, plane::core::AntiUavGuidanceMode::MidcourseE2e);
+    require(mid_e2e_nodes == std::vector<std::string>({"WaitTarget", "Midcourse", "E2e"}),
+            "MidcourseE2e 在空分支节点序列错误");
+
     const auto e2e_nodes = plane::task::anti_uav_node_names(in_air, plane::core::AntiUavGuidanceMode::E2e);
     require(e2e_nodes == std::vector<std::string>({"WaitTarget", "E2e"}), "E2e 在空分支节点序列错误");
 
     plane::flight_control::FlightStatus on_ground;
     on_ground.in_air = false;
     on_ground.armed = false;
+    const auto mid_e2e_ground_nodes =
+        plane::task::anti_uav_node_names(on_ground, plane::core::AntiUavGuidanceMode::MidcourseE2e);
+    require(mid_e2e_ground_nodes == std::vector<std::string>({"Arm", "Takeoff", "WaitTarget", "Midcourse", "E2e"}),
+            "MidcourseE2e 地面分支节点序列错误");
+
     const auto e2e_ground_nodes =
         plane::task::anti_uav_node_names(on_ground, plane::core::AntiUavGuidanceMode::E2e);
     require(e2e_ground_nodes == std::vector<std::string>({"Arm", "Takeoff", "WaitTarget", "E2e"}),
@@ -374,7 +405,10 @@ void test_e2e_auto_track_gaze_handover_and_timeout(const std::string& e2e_config
     plane::core::AppConfig config = make_base_config(e2e_config_file, log_dir);
     config.e2e_auto_track_distance_m = 200.0;
     config.e2e_warmup_duration_ms = 60;
-    config.e2e_timeout_ms = 450;
+    config.e2e_timeout_ms = 550;
+    // 故意设极小的末端专用阈值，验证全程 e2e 不受 terminal_timeout_ms 与 optical_loss_timeout_ms 误截断
+    config.e2e_terminal_timeout_ms = 80;
+    config.e2e_optical_loss_timeout_ms = 50;
 
     plane::core::EventBus bus;
     FakeFlightControl fc;
@@ -460,15 +494,51 @@ void test_e2e_auto_track_gaze_handover_and_timeout(const std::string& e2e_config
                 "距离重新大于等于 200m 时不应取消自动跟踪");
     }
 
-    // 导引头进入真实光学跟踪（tracking_valid = true），应立即永久交权释放任务云台角度控制
+    // 导引头进入真实光学跟踪（tracking_valid = true），应立即暂停下发角度并清空待发队列（可逆让权，不关闭通道）
     camera.push_optical_frame(/*tracking=*/true, 0.5, -0.3);
+    require(wait_until(
+                [&]() {
+                    std::lock_guard<std::mutex> lock(camera.mutex);
+                    return camera.clear_gimbal_calls >= 1;
+                },
+                std::chrono::milliseconds(200)),
+            "导引头进入 tracking_valid 后 E2E 未暂停任务云台角度下发并清空待发队列");
+    std::size_t angles_at_lock = 0;
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        require(camera.task_gimbal_active && camera.end_gimbal_calls == 0,
+                "光学锁定期间应保持可逆让权，不永久关闭任务云台通道");
+        angles_at_lock = camera.gimbal_angle_history.size();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        require(camera.gimbal_angle_history.size() == angles_at_lock,
+                "光学锁定期间 E2E 不得继续下发任务云台角度");
+    }
+
+    // 中途光学失锁超过 state_timeout_s（0.10 s），应自动恢复凝视角度引导重捕目标
+    camera.push_optical_frame(/*tracking=*/false);
+    require(wait_until(
+                [&]() {
+                    std::lock_guard<std::mutex> lock(camera.mutex);
+                    return camera.gimbal_angle_history.size() > angles_at_lock;
+                },
+                std::chrono::milliseconds(300)),
+            "光学失锁确认后 E2E 未自动恢复凝视角度引导重捕目标");
+
+    // 模拟人工机械接管，应立即永久释放任务云台通道
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        camera.simulate_manual_override = true;
+    }
     require(wait_until(
                 [&]() {
                     std::lock_guard<std::mutex> lock(camera.mutex);
                     return !camera.task_gimbal_active && camera.end_gimbal_calls >= 1;
                 },
                 std::chrono::milliseconds(200)),
-            "导引头进入 tracking_valid 后 E2E 未立即交权释放任务云台角度控制");
+            "人工机械接管后 E2E 未永久释放任务云台控制通道");
 
     // 等待 e2e_timeout_ms 到期，验证超时失败、切 Hold 清理、UnlockTarget 以及不发末制导 TUNNEL Stop
     require(wait_until(
@@ -601,6 +671,321 @@ void test_invalid_receive_time_and_telemetry_timeout(const std::string& e2e_conf
     }
 }
 
+void test_midcourse_e2e_prewarm_and_handover(const std::string& e2e_config_file, const std::string& log_dir) {
+    const std::string midcourse_ini = resolve_existing_file(
+        {"lib/midcourse_algorithm.ini",
+         "../algorithm/midcourse_alg/config/midcourse_algorithm.ini"});
+    const std::string seeker_ini = resolve_existing_file(
+        {"config/seekers/aisheng-d75.ini",
+         "../common/config/seekers/aisheng-d75.ini"});
+    require(!midcourse_ini.empty() && !seeker_ini.empty(), "缺少 midcourse_algorithm.ini 或 aisheng-d75.ini 测试资产");
+
+    plane::core::AppConfig config = make_base_config(e2e_config_file, log_dir);
+    config.anti_uav_guidance_mode = plane::core::AntiUavGuidanceMode::MidcourseE2e;
+    config.midcourse_handover_signal = plane::core::MidcourseHandoverSignal::Following;
+    config.midcourse_config_file = midcourse_ini;
+    config.seeker_config_file = seeker_ini;
+    config.e2e_warmup_duration_ms = 120;
+    config.e2e_timeout_ms = 300000;
+    config.e2e_terminal_timeout_ms = 900;
+    config.e2e_optical_loss_timeout_ms = 500;
+
+    plane::core::EventBus bus;
+    FakeFlightControl fc(/*start_streaming=*/true);
+    fc.motion.geoPos = plane::common::GeoPoint{30.0, 120.0, 50.0F, 50.0F};
+    FakeStateStore state_store(fc);
+    FakeSystemParam system_param;
+    plane::target::TargetStore target_store(bus, config);
+    target_store.start();
+    FakeCameraControl camera;
+    camera.push_optical_frame(/*tracking=*/false);
+
+    plane::task::TaskExecutionEngine engine(bus, config, fc, state_store, system_param, target_store, camera);
+    engine.init();
+    engine.start();
+
+    std::mutex result_mutex;
+    std::optional<plane::task::TaskEngineResult> finished_result;
+    std::vector<std::string> progress_nodes;
+    bus.subscribe<plane::task::TaskProgress>(plane::task::events::kExecutionProgress,
+                                             [&](const plane::task::TaskProgress& progress) {
+                                                 std::lock_guard<std::mutex> lock(result_mutex);
+                                                 progress_nodes.push_back(progress.currentNode);
+                                             });
+    bus.subscribe<plane::task::TaskEngineResult>(plane::task::events::kEngineResult,
+                                                 [&](const plane::task::TaskEngineResult& result) {
+                                                     std::lock_guard<std::mutex> lock(result_mutex);
+                                                     finished_result = result;
+                                                 });
+
+    // 预置 20 帧位于本机正上方偏北 5 m、高度 75 m 的靶机历史，使顶装两轴中制导立即进入 following 段
+    plane::common::TaskInfo task;
+    task.taskId = "midcourse-e2e-task-1";
+    task.taskCode = plane::common::TaskCode::AntiUav;
+    task.targetTrackId = "T3";
+    task.taskAction = plane::common::TaskAction::Start;
+    for (int i = 0; i < 20; ++i) {
+        plane::common::GcsTarget frame;
+        frame.trackId = "T3";
+        frame.timestamp_ms = 100000 + static_cast<std::int64_t>(i) * 100;
+        frame.geoPos = offset_north_m(fc.motion.geoPos, 5.0, 75.0F);
+        task.targetHistory.push_back(frame);
+    }
+
+    std::string error;
+    require(engine.start(3, task, error), "启动 MidcourseE2e AntiUav 任务失败");
+
+    // 1) 等待中制导初始化并开始下发速度，随后按 100 ms 步进推送第 21+ 帧实时增量目标触发规划与 following
+    require(wait_until([&]() { return fc.velocity_calls.load() >= 1; }, std::chrono::milliseconds(500)),
+            "MidcourseE2e 中制导未初始化并下发首帧速度");
+    std::int64_t next_target_ts = 102000;
+    auto push_target_frame = [&]() {
+        plane::common::GcsTarget frame;
+        frame.trackId = "T3";
+        frame.timestamp_ms = next_target_ts;
+        next_target_ts += 100;
+        frame.geoPos = offset_north_m(fc.motion.geoPos, 5.0, 75.0F);
+        bus.publish(plane::communication::events::kGcsTargetReceived, frame);
+    };
+    const auto follow_deadline = Clock::now() + std::chrono::milliseconds(2000);
+    bool auto_lock_seen = false;
+    while (Clock::now() < follow_deadline) {
+        push_target_frame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        if (!camera.auto_lock_history.empty() && camera.auto_lock_history.front()) {
+            auto_lock_seen = true;
+            break;
+        }
+    }
+    require(auto_lock_seen, "MidcourseE2e 中制导满足 following 时未触发自动锁定");
+    // 此时导引头尚未光学锁定，不应提前交班，且 E2E 后台预热零飞控输出
+    for (int i = 0; i < 3; ++i) {
+        push_target_frame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    }
+    require(fc.body_rate_count() == 0, "中制导预热期间且未光学锁定时，E2E 不得提前下发 BodyRateThrust");
+    require(fc.start_terminal_guidance_calls.load() == 0 && fc.release_offboard_calls.load() == 0,
+            "MidcourseE2e 模式不应调用 PX4 末制导接口或释放 Offboard 句柄");
+
+    // 2) 导引头进入有效光学跟踪（预热此时已超过 120 ms），应立即交班至 E2e 并快速输出 BodyRateThrust
+    camera.push_optical_frame(/*tracking=*/true, 0.2, -0.1);
+    push_target_frame();
+    require(wait_until([&]() { return fc.body_rate_count() >= 3; }, std::chrono::milliseconds(300)),
+            "MidcourseE2e 光学锁定后未平滑交班给预热 E2E 下发 BodyRateThrust");
+    require(fc.start_terminal_guidance_calls.load() == 0 && fc.release_offboard_calls.load() == 0,
+            "MidcourseE2e 交班给机载 E2E 不得调用 PX4 Start 或析构重置 Offboard");
+    require(fc.clear_offboard_calls.load() == 0, "MidcourseE2e 交班瞬间不得调用 clear_offboard 退回 Hold");
+    {
+        std::lock_guard<std::mutex> lock(result_mutex);
+        require(progress_nodes.size() >= 2 && progress_nodes[progress_nodes.size() - 2] == "Midcourse" &&
+                    progress_nodes.back() == "E2e",
+                "MidcourseE2e 节点进度应按 Midcourse -> E2e 推进");
+    }
+
+    // 2b) 已光学锁定态交班后，E2e 应建立任务云台通道并在锁定期间不发角度；若中途失锁超过 state_timeout_s 应自动恢复凝视重捕
+    std::size_t midcourse_e2e_angles_before_loss = 0;
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        require(camera.task_gimbal_active, "MidcourseE2e 已锁定交班后仍应保持可逆任务云台通道就绪");
+        midcourse_e2e_angles_before_loss = camera.gimbal_angle_history.size();
+    }
+    camera.push_optical_frame(/*tracking=*/false);
+    require(wait_until(
+                [&]() {
+                    std::lock_guard<std::mutex> lock(camera.mutex);
+                    return camera.gimbal_angle_history.size() > midcourse_e2e_angles_before_loss;
+                },
+                std::chrono::milliseconds(300)),
+            "MidcourseE2e 交班后若中途失锁，E2e 未自动恢复凝视引导重捕目标");
+    camera.push_optical_frame(/*tracking=*/true, 0.1, 0.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    std::size_t midcourse_e2e_angles_after_relock = 0;
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        midcourse_e2e_angles_after_relock = camera.gimbal_angle_history.size();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        require(camera.gimbal_angle_history.size() == midcourse_e2e_angles_after_relock,
+                "MidcourseE2e 重新锁定后应立即再次暂停凝视角度下发");
+    }
+
+    // 3) 等待末端 e2e_terminal_timeout_ms 到期（不受全程 e2e_timeout_ms=300000 拖长），验证切 Hold 与 UnlockTarget
+    require(wait_until(
+                [&]() {
+                    std::lock_guard<std::mutex> lock(result_mutex);
+                    return finished_result.has_value();
+                },
+                std::chrono::milliseconds(1500)),
+            "MidcourseE2e 末端阶段未按 e2e_terminal_timeout_ms 正常超时结束");
+    {
+        std::lock_guard<std::mutex> lock(result_mutex);
+        require(finished_result->status == plane::common::TaskStatus::Failed &&
+                    finished_result->currentNode == "E2e" &&
+                    finished_result->detail.find("timeout_ms=900") != std::string::npos,
+                "MidcourseE2e 末端超时终态或节点上报错误");
+    }
+    require(fc.clear_offboard_calls.load() >= 1, "MidcourseE2e 末端退出未切回 Hold");
+    require(fc.stop_terminal_guidance_calls.load() == 0, "MidcourseE2e 退出不应发送 PX4 末制导 TUNNEL Stop");
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        require(camera.auto_lock_history.size() == 2 && camera.auto_lock_history[0] && !camera.auto_lock_history[1],
+                "MidcourseE2e 退出清理未执行 UnlockTarget");
+    }
+
+    engine.stop();
+    target_store.stop();
+}
+
+void test_midcourse_e2e_optical_loss_exit(const std::string& e2e_config_file, const std::string& log_dir) {
+    const std::string midcourse_ini = resolve_existing_file(
+        {"lib/midcourse_algorithm.ini",
+         "../algorithm/midcourse_alg/config/midcourse_algorithm.ini"});
+    const std::string seeker_ini = resolve_existing_file(
+        {"config/seekers/aisheng-d75.ini",
+         "../common/config/seekers/aisheng-d75.ini"});
+    require(!midcourse_ini.empty() && !seeker_ini.empty(), "缺少 midcourse_algorithm.ini 或 aisheng-d75.ini 测试资产");
+
+    const auto case_log_dir = std::filesystem::path(log_dir) / "optical_loss_case";
+    std::filesystem::create_directories(case_log_dir);
+
+    plane::core::AppConfig config = make_base_config(e2e_config_file, case_log_dir.string());
+    config.anti_uav_guidance_mode = plane::core::AntiUavGuidanceMode::MidcourseE2e;
+    config.midcourse_handover_signal = plane::core::MidcourseHandoverSignal::Following;
+    config.midcourse_config_file = midcourse_ini;
+    config.seeker_config_file = seeker_ini;
+    config.e2e_warmup_duration_ms = 120;
+    config.e2e_timeout_ms = 300000;
+    config.e2e_terminal_timeout_ms = 60000;
+    config.e2e_optical_loss_timeout_ms = 220;
+
+    plane::core::EventBus bus;
+    FakeFlightControl fc(/*start_streaming=*/true);
+    fc.motion.geoPos = plane::common::GeoPoint{30.0, 120.0, 50.0F, 50.0F};
+    FakeStateStore state_store(fc);
+    FakeSystemParam system_param;
+    plane::target::TargetStore target_store(bus, config);
+    target_store.start();
+    FakeCameraControl camera;
+    camera.push_optical_frame(/*tracking=*/false);
+
+    plane::task::TaskExecutionEngine engine(bus, config, fc, state_store, system_param, target_store, camera);
+    engine.init();
+    engine.start();
+
+    std::mutex result_mutex;
+    std::optional<plane::task::TaskEngineResult> finished_result;
+    bus.subscribe<plane::task::TaskEngineResult>(plane::task::events::kEngineResult,
+                                                 [&](const plane::task::TaskEngineResult& result) {
+                                                     std::lock_guard<std::mutex> lock(result_mutex);
+                                                     finished_result = result;
+                                                 });
+
+    plane::common::TaskInfo task;
+    task.taskId = "midcourse-e2e-optical-loss";
+    task.taskCode = plane::common::TaskCode::AntiUav;
+    task.targetTrackId = "T4";
+    task.taskAction = plane::common::TaskAction::Start;
+    for (int i = 0; i < 20; ++i) {
+        plane::common::GcsTarget frame;
+        frame.trackId = "T4";
+        frame.timestamp_ms = 200000 + static_cast<std::int64_t>(i) * 100;
+        frame.geoPos = offset_north_m(fc.motion.geoPos, 5.0, 75.0F);
+        task.targetHistory.push_back(frame);
+    }
+
+    std::string error;
+    require(engine.start(4, task, error), "启动 MidcourseE2e 失锁退出验证任务失败");
+    require(wait_until([&]() { return fc.velocity_calls.load() >= 1; }, std::chrono::milliseconds(500)),
+            "MidcourseE2e 失锁验证任务中制导未启动");
+
+    std::int64_t next_target_ts = 202000;
+    auto push_target_frame = [&]() {
+        plane::common::GcsTarget frame;
+        frame.trackId = "T4";
+        frame.timestamp_ms = next_target_ts;
+        next_target_ts += 100;
+        frame.geoPos = offset_north_m(fc.motion.geoPos, 5.0, 75.0F);
+        bus.publish(plane::communication::events::kGcsTargetReceived, frame);
+    };
+    const auto follow_deadline = Clock::now() + std::chrono::milliseconds(2000);
+    bool auto_lock_seen = false;
+    while (Clock::now() < follow_deadline) {
+        push_target_frame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        if (!camera.auto_lock_history.empty() && camera.auto_lock_history.front()) {
+            auto_lock_seen = true;
+            break;
+        }
+    }
+    require(auto_lock_seen, "MidcourseE2e 失锁验证任务中制导未触发自动锁定");
+    // 后台预热阶段即便一直未光学锁定超过 optical_loss_timeout_ms，也不得误触发失锁退出
+    std::this_thread::sleep_for(std::chrono::milliseconds(260));
+    {
+        std::lock_guard<std::mutex> lock(result_mutex);
+        require(!finished_result.has_value(), "MidcourseE2e 后台预热未进入 E2e 前不应触发光学失锁超时");
+    }
+
+    // 光学锁定交班进入 E2e
+    camera.push_optical_frame(/*tracking=*/true, 0.1, -0.1);
+    push_target_frame();
+    require(wait_until([&]() { return fc.body_rate_count() >= 3; }, std::chrono::milliseconds(300)),
+            "MidcourseE2e 失锁验证任务未交班进入 E2e");
+
+    // 1) 短暂失锁（< 220 ms）后重新锁定，计时器应清零，任务继续运行
+    camera.push_optical_frame(/*tracking=*/false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    camera.push_optical_frame(/*tracking=*/true, 0.05, 0.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    {
+        std::lock_guard<std::mutex> lock(result_mutex);
+        require(!finished_result.has_value(), "MidcourseE2e 短暂失锁并重锁后应清零计时，不应提前退出");
+    }
+
+    // 2) 连续失锁满 optical_loss_timeout_ms（220 ms），应立即结束任务、切 Hold 悬停、UnlockTarget 并落盘 .e2elog
+    camera.push_optical_frame(/*tracking=*/false);
+    require(wait_until(
+                [&]() {
+                    std::lock_guard<std::mutex> lock(result_mutex);
+                    return finished_result.has_value();
+                },
+                std::chrono::milliseconds(800)),
+            "MidcourseE2e 连续失锁满 optical_loss_timeout_ms 后未自动结束任务");
+    {
+        std::lock_guard<std::mutex> lock(result_mutex);
+        require(finished_result->status == plane::common::TaskStatus::Failed &&
+                    finished_result->currentNode == "E2e" &&
+                    finished_result->detail.find("导引头连续丢失目标超时") != std::string::npos,
+                "MidcourseE2e 连续失锁退出终态或失败原因不符合预期");
+    }
+    require(fc.clear_offboard_calls.load() >= 1, "MidcourseE2e 连续失锁退出未调用 clear_offboard 切回 Hold 悬停");
+    require(fc.stop_terminal_guidance_calls.load() == 0, "MidcourseE2e 失锁退出不应发送 PX4 末制导 TUNNEL Stop");
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        require(!camera.task_gimbal_active, "MidcourseE2e 连续失锁退出未释放任务云台通道");
+        require(camera.auto_lock_history.size() == 2 && camera.auto_lock_history[0] && !camera.auto_lock_history[1],
+                "MidcourseE2e 连续失锁退出未执行 UnlockTarget");
+    }
+
+    bool found_e2elog = false;
+    const auto e2e_log_path = case_log_dir / "e2e";
+    if (std::filesystem::exists(e2e_log_path)) {
+        for (const auto& entry : std::filesystem::directory_iterator(e2e_log_path)) {
+            if (entry.path().extension() == ".e2elog" && entry.file_size() > 0) {
+                found_e2elog = true;
+                break;
+            }
+        }
+    }
+    require(found_e2elog, "MidcourseE2e 连续失锁退出后未发现已刷盘的非空 .e2elog 文件");
+
+    engine.stop();
+    target_store.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -616,6 +1001,8 @@ int main(int argc, char** argv) {
     test_seeker_mismatch_rejected(e2e_config_file, temp_dir.string());
     test_e2e_auto_track_gaze_handover_and_timeout(e2e_config_file, temp_dir.string());
     test_invalid_receive_time_and_telemetry_timeout(e2e_config_file, temp_dir.string());
+    test_midcourse_e2e_prewarm_and_handover(e2e_config_file, temp_dir.string());
+    test_midcourse_e2e_optical_loss_exit(e2e_config_file, temp_dir.string());
 
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);

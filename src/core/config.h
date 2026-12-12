@@ -15,20 +15,35 @@ inline constexpr int kMinMidcourseTargetHistorySize = 5;
 inline constexpr int kMaxMidcourseTargetHistorySize = 30;
 inline constexpr double kDefaultE2eAutoTrackDistanceM = 200.0;
 inline constexpr int kDefaultE2eTimeoutMs = 300000;
+inline constexpr int kDefaultE2eTerminalTimeoutMs = 60000;
+inline constexpr int kDefaultE2eOpticalLossTimeoutMs = 2000;
 inline constexpr int kDefaultE2eWarmupDurationMs = 2000;
 inline constexpr double kDefaultE2eVMaxMS = 40.0;
 inline constexpr double kMinE2eVMaxMS = 18.0;
 inline constexpr double kMaxE2eVMaxMS = 65.0;
 inline constexpr double kDefaultE2eCagedPitchDeg = -52.0;
 
-/// 反无任务制导分支：两阶段（中制导+末制导）或端到端（E2E）。
+/// 反无任务制导分支：中制导+飞控末制导、中制导+机载 E2E 末制导，或全程端到端（E2E）。
 enum class AntiUavGuidanceMode {
     Midcourse,
+    MidcourseE2e,
     E2e,
 };
 
 inline constexpr std::string_view anti_uav_guidance_mode_name(AntiUavGuidanceMode mode) {
-    return mode == AntiUavGuidanceMode::E2e ? "e2e" : "midcourse";
+    switch (mode) {
+        case AntiUavGuidanceMode::Midcourse:
+            return "midcourse";
+        case AntiUavGuidanceMode::MidcourseE2e:
+            return "midcourse_e2e";
+        case AntiUavGuidanceMode::E2e:
+            return "e2e";
+    }
+    return "midcourse";
+}
+
+inline constexpr bool anti_uav_uses_e2e(AntiUavGuidanceMode mode) {
+    return mode == AntiUavGuidanceMode::E2e || mode == AntiUavGuidanceMode::MidcourseE2e;
 }
 
 /// 中制导满足交班与自动锁定判断使用的算法输出信号。
@@ -106,6 +121,8 @@ struct AppConfig {
     std::string e2e_config_file = "config/e2e/config/e2e.json";
     double e2e_auto_track_distance_m = kDefaultE2eAutoTrackDistanceM;
     int e2e_timeout_ms = kDefaultE2eTimeoutMs;
+    int e2e_terminal_timeout_ms = kDefaultE2eTerminalTimeoutMs;
+    int e2e_optical_loss_timeout_ms = kDefaultE2eOpticalLossTimeoutMs;
     int e2e_warmup_duration_ms = kDefaultE2eWarmupDurationMs;
     double e2e_v_max_m_s = kDefaultE2eVMaxMS;
     bool e2e_gaze_assist_enable = true;

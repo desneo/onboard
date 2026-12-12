@@ -1,4 +1,5 @@
 build*/
+/output/plane/
 logs/
 .fleet/
 __pycache__/

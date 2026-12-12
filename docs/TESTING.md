@@ -105,7 +105,7 @@ python3 tools/fleetctl.py verify --count 2 --run-id <run_id>
 python3 tools/fleetctl.py down --count 2
 ```
 
-`test` 使用完整的 `build/plane`。停止现有机载进程前，先校验包内 `profile` 非空、为包内相对路径且引用实际存在的预置；
+`test` 使用完整的 `output/plane`。停止现有机载进程前，先校验包内 `profile` 非空、为包内相对路径且引用实际存在的预置；
 每次部署在启动程序前均须在目标板完成相关 ARM64 单测、`ldd` 动态库解析检查和 `./plane --deps-check`，失败时不得启动：
 
 1. 校验板端架构与 Ubuntu 版本，将清单代理写入板端 `/etc/apt/apt.conf.d/99zz-fleet-proxy`。
@@ -139,24 +139,26 @@ cmake --build ../algorithm/e2e_alg/build --target e2e_alg -j
 再使用同一 ARM64 算法库构建完整机载运行包及测试程序：
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B /tmp/onboard_build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++ \
   -DPLANE_MIDCOURSE_ALG_LIBRARY=../algorithm/midcourse_alg/build/libmidcourse_alg.so \
   -DPLANE_E2E_ALG_LIBRARY=../algorithm/e2e_alg/build/libe2e_alg.so \
   -DBUILD_TESTING=ON
-cmake --build build -j
+cmake --build /tmp/onboard_build -j
 ```
 
 通过标准：
 
 - CMake 配置和编译成功，`file` 确认主程序、算法库和测试程序均为 AArch64 ELF；
-- 生成 `build/plane/plane`，打包阶段成功生成独立运行目录；
+- 生成 `output/plane/plane`，打包阶段成功生成独立运行目录；
 - 不新增编译警告；已有警告应在交付说明中列出。
 
 ### 3.2 依赖自检
 
+在 uav1 完整部署运行包后执行：
+
 ```bash
-cd build/plane
+cd /home/firefly/plane
 ./plane --deps-check
 ```
 
@@ -174,7 +176,7 @@ cd build/plane
 3. 确认机载监听 `192.168.1.100:7447`，主动连接正在 TCP `7447` 监听的地面站 `192.168.1.41` 及其他飞机。检查地面站收到 `uav1` 的 `AgentInfo` 和持续的 `VehicleState`。可从同一网络显式连接机载并查询：
 
 ```bash
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --query AgentInfo --agent-id uav1 --no-radar-udp --listen-seconds 5
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --query AgentInfo --agent-id uav1 --no-radar-udp --listen-seconds 5
 ```
 
 通过标准为启动日志显示匹配 `uav1`、飞控实际连接到 `14580`、吊舱 TCP 使用本地源地址 `192.168.1.120` 连接远端 `8001`，并收到 `fcLinkState=connected` 的有效位置遥测。
@@ -217,15 +219,16 @@ cd build/plane
   末制导单测验证连接代次、`200 ms` 状态有效期、禁交班持续控制与进入沿提示、同 tick 交班、`50 ms` `Start` 重试、`200 ms` 启动确认、`1000 ms` 状态超时及清理前缓存 `NotStarted` 不确认本次 `Stop`；`attitude_conversion` 验证四元数归一化与姿态转换。
   板端按 `logs/plane.log` 时间顺序核对 `initSeekerFromIni`、`initFromIni`（含算法库 `[配置]` 指纹与参数摘要）、有效控制输出、飞控进入/保持 Offboard 及首次增量更新，失败保留原始错误字符串。
 
+在开发宿主机运行 Python 单测；ARM64 二进制单测须在 ARM64 主机或部署到板端后执行，`ctest --test-dir /tmp/onboard_build` 仅适用于原生 ARM64 构建环境。
+
 ```bash
-ctest --test-dir build --output-on-failure
 python3 tests/unit/test_fleetctl.py
 ```
 
 **日志级别与刷新验证**（日志刷盘语义与非断电持久化边界见 [`ARCHITECTURE.md#71-基本规范`](ARCHITECTURE.md#71-基本规范)）：
 
 ```bash
-ctest --test-dir build -R '^(logging_flush|logging_level|config_simulation|task_scheduler_takeover|midcourse_controller_log)$' --output-on-failure
+ctest --test-dir /tmp/onboard_build -R '^(logging_flush|logging_level|config_simulation|task_scheduler_takeover|midcourse_controller_log)$' --output-on-failure
 ```
 
 - `logging_level` 与 `config_simulation`：覆盖 `logging.level` 默认值、全部合法值与非法输入，`logging.flush_interval_ms`
@@ -248,11 +251,11 @@ LD_LIBRARY_PATH=/home/firefly/plane/lib ./logging_flush_test --benchmark \
 
 ### 4.2 航线执行超时回归
 
-复用 3.1 节已配置的 ARM64 `build` 目录编译测试目标：
+复用 3.1 节已配置的 ARM64 `/tmp/onboard_build` 目录编译测试目标：
 
 ```bash
-cmake --build build --target mission_node_timeout_test -j
-ctest --test-dir build -R '^mission_node_timeout$' --output-on-failure
+cmake --build /tmp/onboard_build --target mission_node_timeout_test -j
+ctest --test-dir /tmp/onboard_build -R '^mission_node_timeout$' --output-on-failure
 ```
 
 使用模拟飞控与测试时间源验证：
@@ -272,8 +275,8 @@ ctest --test-dir build -R '^mission_node_timeout$' --output-on-failure
 ### 4.3 航线起飞与高度调整
 
 ```bash
-cmake --build build --target route_preflight_test -j
-ctest --test-dir build -R '^route_preflight$' --output-on-failure
+cmake --build /tmp/onboard_build --target route_preflight_test -j
+ctest --test-dir /tmp/onboard_build -R '^route_preflight$' --output-on-failure
 ```
 
 使用模拟飞控验证：
@@ -292,7 +295,7 @@ ctest --test-dir build -R '^route_preflight$' --output-on-failure
 
 吊舱控制规格、厂商指令映射与 SITL 仿真边界见 [`SPEC.md#61-相机与吊舱控制`](SPEC.md#61-相机与吊舱控制)、[`POD_PROTOCOLS.md#3-型号映射`](POD_PROTOCOLS.md#3-型号映射) 和 [`POD_PROTOCOLS.md#5-sitl-验证边界`](POD_PROTOCOLS.md#5-sitl-验证边界)。
 
-运行 `ctest --test-dir build --output-on-failure` 检查吊舱编解码、任务角度最新值、人工机械指令接管、自动锁定及人工操作优先级、
+运行 `ctest --test-dir /tmp/onboard_build --output-on-failure` 检查吊舱编解码、任务角度最新值、人工机械指令接管、自动锁定及人工操作优先级、
 断流停转、北向报文、默认上报频率和配置回退。TCP 与 UDP transport 测试须确认 socket 使用 `pod_local_ip` 作为源地址并由系统分配临时源端口；
 TCP 另须验证流式拆包/粘包/坏帧重同步、对端断开后的自动重连与流缓存重置。缺失或非法 `pod_local_ip` 使相机模块提示吊舱控制无法使用；
 有效但不属于本机的地址绑定失败并周期重试；以上场景中相机模块初始化和主程序启动均须成功，`PodState.connected=false` 且
@@ -308,7 +311,7 @@ TCP 另须验证流式拆包/粘包/坏帧重同步、对端断开后的自动�
 外的全部协议字段与独立解码结果比对（待机值符合网关状态，下发机械角后观察到非零角速度、`伺服状态="随动"` 及最终角度到位）。
 
 ```bash
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp --control-settle-ms 700 --listen-seconds 4 --pod-angles 10,15
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp --control-settle-ms 700 --listen-seconds 4 --pod-angles 10,15
 ```
 
 再分别执行 `--pod-zero-pitch`、`--pod-zero-yaw`、`--pod-rate 8,-5,1500` 和 `--pod-rate-timeout -8,5,1500`，
@@ -317,19 +320,19 @@ TCP 另须验证流式拆包/粘包/坏帧重同步、对端断开后的自动�
 收到 `Ack` 后须等待对应抓包或 `PodState` 状态再执行下一动作：
 
 ```bash
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
   --control-settle-ms 700 --listen-seconds 4 --pod-lock-click-target 0.5,0.5
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
   --control-settle-ms 700 --listen-seconds 4 --pod-auto-lock-target
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
   --control-settle-ms 700 --listen-seconds 4 --pod-unlock-target
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
   --control-settle-ms 700 --listen-seconds 4 --pod-enable-detection
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
   --control-settle-ms 700 --listen-seconds 4 --pod-disable-detection
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
   --control-settle-ms 700 --listen-seconds 4 --pod-enable-electric-lock
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
   --control-settle-ms 700 --listen-seconds 4 --pod-disable-electric-lock
 ```
 
@@ -375,7 +378,7 @@ TCP 另须验证流式拆包/粘包/坏帧重同步、对端断开后的自动�
 
 ### 6.1 人工接管
 
-运行 `ctest --test-dir build -R '^(manual_takeover|task_scheduler_takeover)$' --output-on-failure` 验证模式基线、快速切换、
+运行 `ctest --test-dir /tmp/onboard_build -R '^(manual_takeover|task_scheduler_takeover)$' --output-on-failure` 验证模式基线、快速切换、
 起飞结束的正常 `Hold` 交接、航点完成遥测核对、接管前后模式、任务中止，以及接管操作日志和告警的单次记录。
 
 将机载程序部署到 `uav1` 的 `/home/firefly/plane`。连接 `192.168.1.56` 的 PX4 SITL，使用 `mavlink status` 确认连到 `uav1`
@@ -404,7 +407,7 @@ mavlink stream -u <机载链路的PX4本地UDP端口> -s HEARTBEAT -r 20
 将仿真飞机设置为地面上锁状态和 `Posctl` 模式。若 PX4 配置要求摇杆输入，用模拟摇杆提供零油门输入，并确认 PX4 预检通过。从同一 Zenoh 网络运行以下命令：
 
 ```bash
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp --control-settle-ms 1000 --command-type SelfCheck
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp --control-settle-ms 1000 --command-type SelfCheck
 ```
 
 核对 `SelfCheckResult` 中的 `senderId`、`commandId`、`success` 和 `detail`。通过时核对 PX4 实际遥测的 `armed`
@@ -442,7 +445,7 @@ LD_LIBRARY_PATH=/home/firefly/plane/lib ./midcourse_controller_log_test
 
 自动化与板端联调必须逐项通过以下量化核对清单：
 
-- [ ] **运行包与配置就位**：`ldd build/plane/plane` 包含 `libmidcourse_alg.so` 且可由 `$ORIGIN/lib` 解析，不包含 `Pluma`；`build/plane/lib/midcourse_algorithm.ini`（其中 `enable_internal_terminal_confirmation = false`）与从 `../common/config/seekers/` 收集的 `build/plane/config/seekers/{aisheng-d75,zhongke_d80,jielian_a2416a}.ini` 随包就位；主配置 `config/plane.ini` 不含 `[midcourse_algorithm]` 节，未知 `pod_model` 拒绝启动中制导；飞控参数缓存未就绪不阻塞中制导初始化。
+- [ ] **运行包与配置就位**：`ldd output/plane/plane` 包含 `libmidcourse_alg.so` 且可由 `$ORIGIN/lib` 解析，不包含 `Pluma`；`output/plane/lib/midcourse_algorithm.ini`（其中 `enable_internal_terminal_confirmation = false`）与从 `../common/config/seekers/` 收集的 `output/plane/config/seekers/{aisheng-d75,zhongke_d80,jielian_a2416a}.ini` 随包就位；主配置 `config/plane.ini` 不含 `[midcourse_algorithm]` 节，未知 `pod_model` 拒绝启动中制导；飞控参数缓存未就绪不阻塞中制导初始化。
 - [ ] **前置等待与目标锁定**：`AntiUav` 按飞行状态展开前置节点；指定 `trackId` 锁定该目标，未指定时只允许唯一候选且不得跨目标自动跳换。任务启动后零帧或只有已超时帧时停留在 `WaitTarget`（要求本次任务首帧在 `5 秒`内到达且最新接收时间未超时），超时失败且日志中不得出现 `"中制导会话启动"`、算法调用或 Offboard 设定值。
 - [ ] **历史累计与超时边界**：未随 `TaskInfo(Start)` 下发的任务前缓存及重复、乱序、其他航迹数据不计入本次 `N` 帧（`[midcourse].target_history_size`，范围 `5～30`）且不刷新计时；本次任务从 `TaskInfo(Start)` 随带的有效 `targetHistory`（最多 `20` 帧）及任务启动后新到达数据（含 `Arm`/`Takeoff` 期间数据，该阶段不受目标更新超时限制）累计 `N` 帧时间戳严格递增数据后，以 `update_dt_s = 1.0 / tree_update_rate_hz` 调用 `initFromIni`（收齐前禁调 `initFromIni` 或启动 Offboard；预置历史已满 `N` 帧或进入 `Midcourse` 时已收齐且未超时则首拍立即初始化，不足 `N` 帧时继续补齐剩余帧），第 `N+1` 帧产生首次增量 `updateTarget`，每个 `50 ms` tick 先调用 `update` 再调用 `updateTarget`。
   持续有数据但满 `30 秒`仍不足 `N` 帧时初始化超时失败；`3 秒`预测宽限期结束后至 `target_timeout_ms` 前保持算法控制，未更新时长恰好等于 `target_timeout_ms` 时继续，严格超过 `target_timeout_ms` 后下一次 `50 ms` tick 失败且失败拍不再调用算法或下发控制；慢 `initFromIni` 或慢 `update` 耗时跨过 `target_timeout_ms` 时当拍拦截后续算法调用与控制下发。
@@ -481,16 +484,17 @@ dyt_tg_sim start -m status_timeout
 
 ### 8.1 端到端（E2E）分支验收
 
-当 `[anti-uav].guidance_mode = e2e` 时，通过板端 ARM64 单元测试 `e2e_controller_test`、`config_simulation_test`、`pod_driver_test` 及板端运行包部署验证以下通过标准：
+当 `[anti-uav].guidance_mode` 为 `e2e` 或 `midcourse_e2e` 时，通过板端 ARM64 单元测试 `e2e_controller_test`、`config_simulation_test`、`pod_driver_test` 及板端/SITL 部署验证以下通过标准：
 
 | 场景 | 通过标准 |
 | --- | --- |
-| 分支选择与导引头防错配 | `[anti-uav].guidance_mode` 仅接受 `midcourse` 或 `e2e`；进入 `E2e` 时校验 `e2e.config_file` 的 `seeker` 与本机 `pod_model` 一致，不匹配立即拒绝启动 |
+| 分支选择与导引头防错配 | `[anti-uav].guidance_mode` 接受 `midcourse`、`midcourse_e2e` 或 `e2e`；启动 E2E 会话或后台预热时校验 `e2e.config_file` 的 `seeker` 与本机 `pod_model` 一致，不匹配立即拒绝启动 |
+| 中制导预热与平滑交班（`midcourse_e2e`） | `Midcourse` 首拍即在后台启动 E2E `60 Hz` 静默预热（不下发 `BodyRateThrust` 也不抢占云台）；未光学锁定时保持中制导不提前交班；同时满足中制导配置信号、`tracking_valid = true` 与预热满 `e2e.warmup_duration_ms` 后在同一 `Offboard` 会话内零跳变切入 `E2e` 下发 `BodyRateThrust`（不发 `TUNNEL Start/Stop`，不调用 `clear_offboard` 退 `Hold`），退出清理正常切 `Hold`、执行 `UnlockTarget` 并落盘 `.e2elog` |
 | 单帧启动与 60 Hz 独占追击 | 收到至少 1 帧有效目标（含 `TaskInfo.targetHistory` 预置首帧）后无需等待 20 帧即可进入 `E2e`，完成 `Warmup` 预热后切入 `Active` 并以 `60 Hz` 独占直发 `BodyRateThrust`（无后台 `20 Hz` 重发穿插） |
 | 单源运动遥测时标与断流回退 | 未收到真实飞控运动遥测时标（`receive_time_s <= 0`）拒绝启动；运行期仅由飞控遥测回调单源推入 `OwnState`，遥测停止更新超过 `own_telemetry_timeout_s` 后不被 `60 Hz` 循环旧缓存掩盖，立即触发安全回退切回 `Hold` |
 | 水平距离 `< auto_track_distance_m` 自动跟踪 | 有效锁定靶机与本机水平大地线距离 `>= e2e.auto_track_distance_m`（默认 `200.0` m）时不触发自动锁定；首次严格小于该阈值时立即触发一次 `AutoLockTarget`，距离重新拉大不取消锁定，任务结束统一触发 `UnlockTarget` |
-| 双轴待命与预锁凝视交权 | 两轴导引头（如 `aisheng-d75`）在未有效跟踪时下发 `caged_pitch_deg` 待命角与预锁凝视角，一旦 `tracking_valid = true` 立即不可逆释放任务云台角度控制权 |
-| 最长运行超时与黑匣子落盘 | 自进入 `E2e` 起运行严格超过 `e2e.timeout_ms`（默认 `300000` ms 即 5 分钟）后立即停止 Offboard 切回 `Hold`、释放云台、刷盘非空 `<log_dir>/e2e/*.e2elog` 并上报 `TaskStatus::Failed`（不发送末制导 `TUNNEL Stop`） |
+| 双轴待命、可逆让权与失锁重捕 | 两轴导引头（如 `aisheng-d75`）未有效跟踪时下发 `caged_pitch_deg` 待命角与凝视重捕角；`tracking_valid = true` 时暂停角度下发并清空待发队列（可逆让权）；中途失锁确认后自动恢复凝视引导，仅在人工机械接管、`PassAbortLatched` 或会话结束时永久释放任务云台通道 |
+| 双模式独立超时与 `midcourse_e2e` 失锁悬停退出 | 全程 `e2e` 仅受 `e2e.timeout_ms`（默认 `300000` ms）约束，不受 `terminal_timeout_ms` 与 `optical_loss_timeout_ms` 误截断；`midcourse_e2e` 进入 `E2e` 后受 `e2e.terminal_timeout_ms`（默认 `60000` ms）约束，且导引头短暂失锁重锁清零计时、连续失锁满 `e2e.optical_loss_timeout_ms`（默认 `2000` ms）立即停止 Offboard 切回 `Hold` 悬停、释放云台、执行 `UnlockTarget`、刷盘非空 `<log_dir>/e2e/*.e2elog` 并上报 `TaskStatus::Failed`（不发送末制导 `TUNNEL Stop`） |
 
 ## 9. 不支持任务类型拒绝验证
 
@@ -527,7 +531,7 @@ dyt_tg_sim start -m status_timeout
 诊断信息上报规格见 [`SPEC.md#75-诊断信息上报`](SPEC.md#75-诊断信息上报)。构建后运行相关自动化测试：
 
 ```bash
-ctest --test-dir build -R '^(flight_control_diagnostics|alert_queue|task_scheduler_takeover|mission_node_timeout|route_preflight|self_check_node|midcourse_controller|agent_info)$' --output-on-failure
+ctest --test-dir /tmp/onboard_build -R '^(flight_control_diagnostics|alert_queue|task_scheduler_takeover|mission_node_timeout|route_preflight|self_check_node|midcourse_controller|agent_info)$' --output-on-failure
 ```
 
 | 场景 | 通过标准 |

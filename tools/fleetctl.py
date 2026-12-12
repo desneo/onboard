@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
+BUILD_DIR = Path("/tmp/onboard_build")
 DEFAULT_CONFIG = ROOT / "tests" / "fleet.ini"
 PLANE_CONFIG = "config/plane.ini"
 PROFILE_DIR = "config/profiles"
@@ -453,7 +454,7 @@ def check_bundle_dependencies(bundle: Path) -> None:
 
 
 def ensure_bundle() -> Path:
-    bundle = ROOT / "build" / "plane"
+    bundle = ROOT / "output" / "plane"
     problems = bundle_problems(bundle)
     if not problems:
         check_bundle_dependencies(bundle)
@@ -462,8 +463,9 @@ def ensure_bundle() -> Path:
 
     print("[build] 运行包不完整，开始配置、编译并打包: " + ", ".join(problems), flush=True)
     commands = [
-        ["cmake", "-S", str(ROOT), "-B", str(ROOT / "build"), "-DCMAKE_BUILD_TYPE=Release"],
-        ["cmake", "--build", str(ROOT / "build"), "-j"],
+        ["cmake", "-S", str(ROOT), "-B", str(BUILD_DIR), "-DCMAKE_BUILD_TYPE=Release",
+         "-DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++"],
+        ["cmake", "--build", str(BUILD_DIR), "-j"],
     ]
     for command in commands:
         result = subprocess.run(command, cwd=ROOT, check=False)
@@ -1094,10 +1096,12 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
     if not algorithm_parser.has_section("midcourse_algorithm"):
         raise FleetError("中制导算法参数文件缺少 [midcourse_algorithm] 章节")
     guidance_mode = parser.get("anti-uav", "guidance_mode", fallback="midcourse").strip()
-    if guidance_mode not in {"midcourse", "e2e"}:
-        raise FleetError(f"运行包 {PLANE_CONFIG} 的 anti-uav.guidance_mode 非法: {guidance_mode}（仅允许 midcourse 或 e2e）")
+    if guidance_mode not in {"midcourse", "midcourse_e2e", "e2e"}:
+        raise FleetError(
+            f"运行包 {PLANE_CONFIG} 的 anti-uav.guidance_mode 非法: {guidance_mode}（仅允许 midcourse、midcourse_e2e 或 e2e）"
+        )
     e2e_config_reference = parser.get("e2e", "config_file", fallback=DEFAULT_E2E_CONFIG).strip()
-    if guidance_mode == "e2e" or parser.has_option("e2e", "config_file"):
+    if guidance_mode in {"e2e", "midcourse_e2e"} or parser.has_option("e2e", "config_file"):
         if not e2e_config_reference:
             raise FleetError(f"运行包 {PLANE_CONFIG} 的 e2e.config_file 不能为空")
         bundle_config_file(bundle, e2e_config_reference, "e2e.config_file")
@@ -1353,7 +1357,7 @@ def write_report(
 def command_preflight(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
     planes = selected_planes(config, args.count)
     preflight(config, planes, remote)
-    problems = bundle_problems(ROOT / "build" / "plane")
+    problems = bundle_problems(ROOT / "output" / "plane")
     if problems:
         print("[preflight] 本地运行包不完整，执行 test 时将自动编译: " + ", ".join(problems))
     else:
@@ -1555,12 +1559,12 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
     plane = planes[0]
     preflight(config, planes, remote, include_simulator=False)
     bundle = ensure_bundle()
-    gcs_binary = ROOT / "build" / "gcs_sim"
+    gcs_binary = BUILD_DIR / "gcs_sim"
     if not gcs_binary.is_file():
-        raise FleetError("缺少 build/gcs_sim，请先完成构建")
-    agent_info_test_binary = ROOT / "build" / "agent_info_test"
+        raise FleetError(f"缺少 {gcs_binary}，请先完成构建")
+    agent_info_test_binary = BUILD_DIR / "agent_info_test"
     if not agent_info_test_binary.is_file():
-        raise FleetError("缺少 build/agent_info_test，请先完成构建")
+        raise FleetError(f"缺少 {agent_info_test_binary}，请先完成构建")
     run_id = new_run_id()
     run_dir = ROOT / "logs" / "fleet" / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -2251,9 +2255,9 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
     try:
         preflight(config, planes, remote, include_simulator=sitl_auto_target)
         bundle = ensure_bundle()
-        gcs_binary = ROOT / "build" / "gcs_sim"
+        gcs_binary = BUILD_DIR / "gcs_sim"
         if not gcs_binary.is_file():
-            raise FleetError("缺少 build/gcs_sim，请先完成构建")
+            raise FleetError(f"缺少 {gcs_binary}，请先完成构建")
 
         deployment = prepare_plane_deployment(plane, bundle, remote, run_dir, config.simulator.host)
         if sitl_auto_target:

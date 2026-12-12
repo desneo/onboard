@@ -58,8 +58,24 @@ TaskExecutionEngine::TaskExecutionEngine(plane::core::EventBus& event_bus, const
       system_param_(system_param),
       target_store_(target_store),
       camera_control_(camera_control),
-      midcourse_controller_(event_bus, config, flight_control, state_store, target_store, camera_control),
-      e2e_controller_(config, flight_control, state_store, target_store, camera_control) {}
+      e2e_controller_(config, flight_control, state_store, target_store, camera_control),
+      midcourse_controller_(
+          event_bus, config, flight_control, state_store, target_store, camera_control,
+          MidcourseController::E2eHandoverHooks{
+              /*begin_prewarm=*/[this](const std::string& locked_track_id, std::uint64_t target_revision,
+                                       std::string& error) {
+                  return e2e_controller_.begin_prewarm(locked_track_id, target_revision, error);
+              },
+              /*poll_healthy=*/[this](std::string& error) {
+                  return e2e_controller_.poll(error) != E2eController::Status::Failure;
+              },
+              /*prewarm_ready=*/[this](std::int64_t* elapsed_ms_out) {
+                  return e2e_controller_.prewarm_ready(elapsed_ms_out);
+              },
+              /*handoff_auto_lock=*/[this](bool auto_lock_requested) {
+                  e2e_controller_.handoff_auto_lock(auto_lock_requested);
+              },
+          }) {}
 
 TaskExecutionEngine::~TaskExecutionEngine() { halt_tree(); }
 
@@ -122,7 +138,7 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
         target_store_.prepare_task_targets(task.targetTrackId, task.targetHistory);
     command_context_.takeoffHeight_m = static_cast<float>(system_param_.current().safeHeight_m);
     is_task_tree_ = true;
-    is_e2e_task_tree_ = (guidance_mode == plane::core::AntiUavGuidanceMode::E2e);
+    active_guidance_mode_ = guidance_mode;
     target_store_.set_required_gcs_target(task.targetTrackId);
     target_requirement_active_ = true;
     launch_tree(execution_id, std::move(tree), "AntiUav", sequence_structure(node_names));
@@ -155,7 +171,7 @@ bool TaskExecutionEngine::start_command(std::uint64_t execution_id, const plane:
         return false;
     }
     is_task_tree_ = false;
-    is_e2e_task_tree_ = false;
+    active_guidance_mode_ = plane::core::AntiUavGuidanceMode::Midcourse;
     launch_tree(execution_id, std::move(tree), std::string("cmd-") + std::string(magic_enum::enum_name(command.type)),
                 sequence_structure(node_names));
     SPDLOG_INFO("指令行为树已创建: currentBehaviorTree={} commandId={}", current_tree_name_, command.commandId);
@@ -361,7 +377,7 @@ void TaskExecutionEngine::tick_loop() {
 }
 
 void TaskExecutionEngine::publish_progress(const std::string& node) {
-    if (is_e2e_task_tree_ && node == "E2e") {
+    if (plane::core::anti_uav_uses_e2e(active_guidance_mode_) && node == "E2e") {
         // 进入 E2e 阶段后允许雷达断更由光学与内部世界模型接续，不再输出 2 秒缺目标刷屏提示。
         cancel_target_requirement();
     }
@@ -394,7 +410,10 @@ void TaskExecutionEngine::finish(plane::common::TaskStatus status, const std::st
 }
 
 void TaskExecutionEngine::cleanup_control() {
-    if (is_task_tree_ && is_e2e_task_tree_) {
+    if (is_task_tree_ && plane::core::anti_uav_uses_e2e(active_guidance_mode_)) {
+        if (active_guidance_mode_ == plane::core::AntiUavGuidanceMode::MidcourseE2e) {
+            midcourse_controller_.stop();
+        }
         e2e_controller_.stop();
         camera_control_.set_task_auto_lock_enabled(false);
         flight_control_.clear_offboard();

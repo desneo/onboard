@@ -209,6 +209,8 @@ class FleetCtlTest(unittest.TestCase):
         bundle = Path(directory) / "bundle"
         (bundle / fleetctl.PROFILE_DIR).mkdir(parents=True)
         (bundle / fleetctl.SEEKER_DIR).mkdir(parents=True)
+        (bundle / "config/e2e/config").mkdir(parents=True)
+        (bundle / "config/e2e/models").mkdir(parents=True)
         (bundle / "lib").mkdir()
         for filename in ("plane", "runplane.sh", "stopplane.sh", "install-plane-service.sh", "README.md"):
             (bundle / filename).write_text("包内文件 " + filename, encoding="utf-8")
@@ -220,6 +222,8 @@ class FleetCtlTest(unittest.TestCase):
             )
         (bundle / "config/profiles/unused.ini").write_text("包内未选中预置", encoding="utf-8")
         (bundle / "config/zenoh.json5").write_text("{}", encoding="utf-8")
+        (bundle / fleetctl.DEFAULT_E2E_CONFIG).write_text("{}", encoding="utf-8")
+        (bundle / "config/e2e/models/test.e2ewgt").write_bytes(b"test")
         (bundle / fleetctl.PLANE_CONFIG).write_text(configuration.main, encoding="utf-8")
         (bundle / configuration.profile_path).write_text(configuration.profile_text, encoding="utf-8")
         (bundle / "lib/test.so").write_text("包内动态库", encoding="utf-8")
@@ -486,8 +490,8 @@ class FleetCtlTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="fleet deps ") as directory:
             root = Path(directory)
             source = self.write_bundle(root, plane)
-            (root / "build").mkdir()
-            bundle = root / "build/plane"
+            (root / "output").mkdir()
+            bundle = root / "output/plane"
             source.rename(bundle)
             binary = bundle / "plane"
             binary.write_text("#!/bin/sh\nprintf '缺少测试运行库\\n' >&2\nexit 1\n", encoding="utf-8")
@@ -499,6 +503,24 @@ class FleetCtlTest(unittest.TestCase):
                 self.assertEqual(fleetctl.ensure_bundle(), bundle)
                 with patch.object(fleetctl.subprocess, "run", side_effect=OSError(errno.ENOEXEC, "Exec format error")):
                     self.assertEqual(fleetctl.ensure_bundle(), bundle)
+
+    def test_ensure_bundle_configures_arm64_outside_workspace(self):
+        with tempfile.TemporaryDirectory(prefix="fleet build paths ") as directory:
+            root = Path(directory) / "onboard"
+            build_dir = Path(directory) / "build"
+            bundle = root / "output/plane"
+            with patch.object(fleetctl, "ROOT", root), \
+                 patch.object(fleetctl, "BUILD_DIR", build_dir), \
+                 patch.object(fleetctl, "bundle_problems", side_effect=[["缺少运行包"], []]), \
+                 patch.object(fleetctl, "check_bundle_dependencies"), \
+                 patch.object(fleetctl.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+                self.assertEqual(fleetctl.ensure_bundle(), bundle)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0].args[0], [
+                "cmake", "-S", str(root), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release",
+                "-DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++",
+            ])
+            self.assertEqual(run.call_args_list[1].args[0], ["cmake", "--build", str(build_dir), "-j"])
 
     def test_remote_dependency_check_runs_program_self_check(self):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
@@ -770,6 +792,7 @@ class FleetCtlTest(unittest.TestCase):
                 remote = self.local_remote({config.planes[0].host})
                 args = fleetctl.build_parser().parse_args([command, "--count", str(count)])
                 with patch.object(fleetctl, "ROOT", temporary_root), \
+                     patch.object(fleetctl, "BUILD_DIR", temporary_root / "build"), \
                      patch.object(fleetctl, "preflight"), \
                      patch.object(fleetctl, "ensure_bundle", return_value=bundle), \
                      patch.object(fleetctl, "stop_planes") as stop, \
@@ -810,6 +833,7 @@ class FleetCtlTest(unittest.TestCase):
                 endpoints = fleetctl.EndpointSet(("udpout://192.168.1.56:14580",), ())
                 failure = fleetctl.FleetError("测试终止：已到达统一全量上传")
                 with patch.object(fleetctl, "ROOT", temporary_root), \
+                     patch.object(fleetctl, "BUILD_DIR", temporary_root / "build"), \
                      patch.object(fleetctl, "preflight"), \
                      patch.object(fleetctl, "ensure_bundle", return_value=bundle), \
                      patch.object(fleetctl, "check_sitl_profile_listeners"), \
@@ -937,6 +961,9 @@ class FleetCtlTest(unittest.TestCase):
             (bundle / fleetctl.DEFAULT_MIDCOURSE_CONFIG).write_text(
                 midcourse_ini.read_text(encoding="utf-8"), encoding="utf-8"
             )
+            e2e_config = ROOT.parent / "algorithm" / "e2e_alg" / "config" / "e2e.json"
+            (bundle / fleetctl.DEFAULT_E2E_CONFIG).parent.mkdir(parents=True)
+            (bundle / fleetctl.DEFAULT_E2E_CONFIG).write_text(e2e_config.read_text(encoding="utf-8"), encoding="utf-8")
             configuration = fleetctl.read_bundle_config(plane, remote, bundle)
         self.assertEqual(configuration.get("communication", "plane_id"), "uav1")
         self.assertEqual(configuration.get("system", "board_ip"), plane.host)
@@ -1474,6 +1501,7 @@ class FleetCtlTest(unittest.TestCase):
                 self.configuration(plane, "[midcourse]\ntarget_history_size = 30\n"),
             )
             with patch.object(fleetctl, "ROOT", root), \
+                 patch.object(fleetctl, "BUILD_DIR", root / "build"), \
                  patch.object(fleetctl, "preflight") as preflight, \
                  patch.object(fleetctl, "ensure_bundle", return_value=root / "bundle"), \
                  patch.object(fleetctl, "prepare_plane_deployment", return_value=deployment), \

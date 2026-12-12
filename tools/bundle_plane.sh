@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 组装 build/plane 独立运行目录（供 CMake 构建时自动调用）。
-# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs] [midcourse_alg_config] [seeker_config_dir] [e2e_alg_library] [e2e_alg_config_dir] [e2e_alg_models_dir]
+# 组装 output/plane 独立运行目录（供 CMake 构建时自动调用）。
+# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs] [midcourse_alg_config] [seeker_config_dir] [e2e_alg_library] [e2e_alg_config_dir] [e2e_alg_models_dir] [package_dir]
 set -euo pipefail
 
 BUILD_DIR="${1:?需要 build 目录}"
@@ -12,7 +12,7 @@ SEEKER_CONFIG_DIR="${6:-${ROOT}/../common/config/seekers}"
 E2E_ALG_LIB="${7:-${ROOT}/../algorithm/e2e_alg/build/libe2e_alg.so}"
 E2E_ALG_CONFIG_DIR="${8:-${ROOT}/../algorithm/e2e_alg/config}"
 E2E_ALG_MODELS_DIR="${9:-${ROOT}/../algorithm/e2e_alg/models}"
-PLANE_DIR="${BUILD_DIR}/plane"
+PLANE_DIR="${10:-${ROOT}/output/plane}"
 
 if [ ! -f "${MIDCOURSE_ALG_CONFIG}" ]; then
   echo "未找到中制导算法配置文件: ${MIDCOURSE_ALG_CONFIG}" >&2

@@ -36,11 +36,11 @@ docs/                 需求规格、架构规范、测试方法与吊舱协议�
 项目全部使用本地离线依赖，构建过程不会在线下载；依赖缺失时请按以下相对工程根目录的默认路径补充，或通过对应 CMake 缓存变量指定路径：
 
 - 公共数据模型与算法门面头文件：`../common/common_include`（CMake 变量 `PLANE_COMMON_INCLUDE_DIR`）
-- 公共导引头硬件参数目录：`../common/config/seekers`（CMake 变量 `PLANE_COMMON_SEEKERS_DIR`，构建打包时自动复制全部 `*.ini` 至 `build/plane/config/seekers/`）
+- 公共导引头硬件参数目录：`../common/config/seekers`（CMake 变量 `PLANE_COMMON_SEEKERS_DIR`，构建打包时自动复制全部 `*.ini` 至 `output/plane/config/seekers/`）
 - 中制导算法动态库：`../algorithm/midcourse_alg/build/libmidcourse_alg.so`（CMake 变量 `PLANE_MIDCOURSE_ALG_LIBRARY`，可提供预编译产物或从同级 `../algorithm/midcourse_alg` 仓库交叉构建）
 - 中制导算法与平台共享配置：`../algorithm/midcourse_alg/config/midcourse_algorithm.ini`（CMake 变量 `PLANE_MIDCOURSE_ALG_CONFIG`）
 - 端到端反无算法动态库：`../algorithm/e2e_alg/build/libe2e_alg.so`（CMake 变量 `PLANE_E2E_ALG_LIBRARY`，可提供预编译产物或从同级 `../algorithm/e2e_alg` 仓库交叉构建）
-- 端到端反无算法配置与模型目录：`../algorithm/e2e_alg/config` 与 `../algorithm/e2e_alg/models`（CMake 变量 `PLANE_E2E_ALG_CONFIG_DIR`、`PLANE_E2E_ALG_MODELS_DIR`，构建打包时自动分发至 `build/plane/config/e2e/{config,models}/`）
+- 端到端反无算法配置与模型目录：`../algorithm/e2e_alg/config` 与 `../algorithm/e2e_alg/models`（CMake 变量 `PLANE_E2E_ALG_CONFIG_DIR`、`PLANE_E2E_ALG_MODELS_DIR`，构建打包时自动分发至 `output/plane/config/e2e/{config,models}/`）
 - 预编译第三方库根目录：`../../../3rdparty/common`（CMake 变量 `PLANE_3RDPARTY_DIR`，按目标架构自动匹配 `arm64/ubuntu22.04` 或 `x64/ubuntu22.04`，包含 MAVSDK、Zenoh `zenohc`/`zenohcxx`、BehaviorTree.CPP、Standalone Asio、eventpp、GeographicLib、spdlog、fmt、nlohmann-json、magic_enum）
 
 通过 `PLANE_MIDCOURSE_ALG_LIBRARY` 或 `PLANE_MIDCOURSE_ALG_CONFIG` 覆盖路径时，打包脚本会同步收集指定路径下的算法动态库与配置文件。算法库与机载程序须使用同一版本的 `common_include/algorithm/midcourse_alg.h`，公共接口变更后须先重新构建算法库。SONAME 分发与依赖链接红线见 [`docs/ARCHITECTURE.md#72-依赖规范`](docs/ARCHITECTURE.md#72-依赖规范)。
@@ -62,18 +62,18 @@ cmake -S ../algorithm/e2e_alg -B ../algorithm/e2e_alg/build \
   -DE2E_ALG_BUILD_PYTHON=OFF
 cmake --build ../algorithm/e2e_alg/build --target e2e_alg -j
 
-# 3. 交叉构建机载程序并自动组装 build/plane/ 独立运行包（ARM64）
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+# 3. 交叉构建机载程序并自动组装 output/plane/ 独立运行包（ARM64）
+cmake -S . -B /tmp/onboard_build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++ \
   -DPLANE_MIDCOURSE_ALG_LIBRARY=../algorithm/midcourse_alg/build/libmidcourse_alg.so \
   -DPLANE_E2E_ALG_LIBRARY=../algorithm/e2e_alg/build/libe2e_alg.so
-cmake --build build -j
+cmake --build /tmp/onboard_build -j
 
 # 对已有构建目录手动重新组装独立运行包
-./tools/package.sh build
+./tools/package.sh
 ```
 
-构建完成后自动生成可整体拷贝分发的 ARM64 独立运行目录 `build/plane/`（主程序 `RPATH` 设为 `$ORIGIN/lib`），包内组成如下：
+构建完成后自动生成可整体拷贝分发的 ARM64 独立运行目录 `output/plane/`（主程序 `RPATH` 设为 `$ORIGIN/lib`），包内组成如下：
 
 - 根目录：`plane` 主程序、`README.md`、`runplane.sh`、`stopplane.sh`、`install-plane-service.sh`
 - `config/`：`plane.ini`、`zenoh.json5`、`profiles/*.ini`、`seekers/*.ini`、`e2e/{config,models}/*`
@@ -83,7 +83,7 @@ cmake --build build -j
 
 ### 部署独立运行目录
 
-将 `build/plane/` 完整同步到目标机（例如 `/home/firefly/plane`）后，可在目录根部校验架构与动态库完整性：
+将 `output/plane/` 完整同步到目标机（例如 `/home/firefly/plane`）后，可在目录根部校验架构与动态库完整性：
 
 ```bash
 cd /home/firefly/plane
@@ -144,7 +144,7 @@ pgrep -a -x plane
 
 - **权限补齐与防重入**：`runplane.sh` 启动前自动为 `plane` 和 `stopplane.sh` 补齐执行权限（上传丢失 `runplane.sh` 自身权限时可用 `bash ./runplane.sh` 启动），并通过 `logs/.plane.lock` 文件锁与进程检查防止同一节点并发启动。`stopplane.sh [超时秒数]` 先发送 `SIGINT` 等待优雅退出，超时后依次发送 `SIGTERM` 和 `SIGKILL`。
 - **日志轮转、刷新与热加载**：主日志写入 `logs/plane.log`（重启追加），单文件达到 `50 MB` 后按 `plane.1.log`～`plane.5.log` 轮转（最多保留 5 份历史文件）。运行中修改并保存 `config/plane.ini` 的 `[logging].level` 后自动热加载（文件与前台终端同步生效，非法值保留原级别；其余配置须重启生效）。普通日志按 `[logging].flush_interval_ms` 周期刷新，`[warn]`、`[error]` 及任务/指令/自检结束摘要立即刷新。后台重定向的 `logs/plane.stdout.log` 记录标准输出与错误（含脚本和第三方库输出），每次后台启动时覆盖且不参与轮转。
-- **源码树与二进制直接运行**：源码树下可执行 `./scripts/runplane.sh [plane_dir]`（未传目录时默认进入 `build/plane`）与 `./scripts/stopplane.sh [超时秒数]`。直接运行二进制时须位于独立运行目录（`cd build/plane && ./plane`）：`plane` 固定从当前工作目录读取 `config/plane.ini`，默认通过 `$ORIGIN/lib`（或环境变量 `LD_LIBRARY_PATH`）解析动态库，支持 `--no-console`（关闭控制台日志）与 `--deps-check`（运行库依赖检查）。
+- **源码树与二进制直接运行**：源码树下可执行 `./scripts/runplane.sh [plane_dir]`（未传目录时默认进入 `output/plane`）与 `./scripts/stopplane.sh [超时秒数]`。直接运行二进制时须位于独立运行目录（`cd output/plane && ./plane`）：`plane` 固定从当前工作目录读取 `config/plane.ini`，默认通过 `$ORIGIN/lib`（或环境变量 `LD_LIBRARY_PATH`）解析动态库，支持 `--no-console`（关闭控制台日志）与 `--deps-check`（运行库依赖检查）。
 
 运行日志格式、小数位与限频规范见 [`docs/ARCHITECTURE.md#71-基本规范`](docs/ARCHITECTURE.md#71-基本规范)，反无任务状态机见 [`docs/SPEC.md#5-反无人机任务`](docs/SPEC.md#5-反无人机任务)。
 
@@ -175,7 +175,7 @@ pgrep -a -x plane
 | `behavior_tree.mission_start_timeout_ms` | `3000` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |
 | `behavior_tree.height_adjust_tolerance_m` | `1.0` | `1.0` | 航线开始前相对高度调整的到达容差（m） |
 | `safety.alert_voltage_threshold_v` | `21.0` | `21.0` | 实机电池低电压告警阈值（V；命中 SITL 端口时自动禁用） |
-| `anti-uav.guidance_mode` | `midcourse` | `midcourse` | 反无任务制导分支（仅支持 `midcourse` 两阶段方案或 `e2e` 端到端方案，重启生效） |
+| `anti-uav.guidance_mode` | `midcourse` | `midcourse_e2e` | 反无任务制导分支（支持 `midcourse` 中制导+飞控末制导、`midcourse_e2e` 中制导预热+机载 E2E 末制导或 `e2e` 全程端到端，重启生效） |
 | `midcourse.target_history_size` | 必填（`5`～`30`） | `20` | 单航迹缓存帧数及两阶段 `AntiUav` 中制导初始化所需的严格递增有效雷达帧数 |
 | `midcourse.init_timeout_ms` | `30000` | `30000` | 进入中制导节点后等待集齐 `target_history_size` 帧雷达历史的超时（ms） |
 | `midcourse.target_timeout_ms` | 必填（正整数） | `5000` | `WaitTarget` 首帧门控及中制导阶段当前目标连续无有效更新的失败超时（ms） |
@@ -186,12 +186,14 @@ pgrep -a -x plane
 | `terminal_guidance.start_timeout_ms` | `200` | `200` | 首次下发 `Start` 后等待飞控进入 `Striking` 的确认超时（ms，正整数） |
 | `terminal_guidance.status_timeout_ms` | `1000` | `1000` | `Striking` 期间允许的最大状态接收间隔（ms，正整数） |
 | `terminal_guidance.stop_timeout_ms` | `200` | `200` | 退出清理时按 `50 ms` 周期重发 `Stop` 的最大等待时间（ms，正整数） |
-| `e2e.config_file` | `config/e2e/config/e2e.json` | `config/e2e/config/e2e.json` | 端到端制导算法唯一顶层装配 JSON 路径（`guidance_mode=e2e` 或显式配置时启动期校验可读） |
+| `e2e.config_file` | `config/e2e/config/e2e.json` | `config/e2e/config/e2e.json` | 端到端制导算法唯一顶层装配 JSON 路径（`guidance_mode` 为 `e2e` 或 `midcourse_e2e`，或显式配置时启动期校验可读） |
 | `e2e.auto_track_distance_m` | `200.0` | `200.0` | 靶机与本机水平大地线距离小于该阈值（m，有限正数）时开启导引头自动跟踪（`AutoLockTarget`） |
-| `e2e.timeout_ms` | `300000` | `300000` | 进入 `E2e` 制导阶段后的最长允许运行时间（ms，正整数，默认 5 分钟），超时切回 `Hold` 并判任务失败 |
+| `e2e.timeout_ms` | `300000` | `300000` | 全程 `e2e` 模式进入 `E2e` 后的最长允许运行时间（ms，正整数，默认 5 分钟，按 `5000 m` 拦截空域核定），超时切回 `Hold` 并判任务失败 |
+| `e2e.terminal_timeout_ms` | `60000` | `60000` | `midcourse_e2e` 模式进入 `E2e` 末端冲刺节点后的最长允许运行时间（ms，正整数，默认 1 分钟），超时切回 `Hold` 并判任务失败 |
+| `e2e.optical_loss_timeout_ms` | `2000` | `2000` | `midcourse_e2e` 模式进入 `E2e` 末端节点后导引头连续丢失目标的最大允许时长（ms，正整数，默认 2 秒），超时立即结束任务并切回 `Hold` 悬停 |
 | `e2e.warmup_duration_ms` | `2000` | `2000` | `E2e` 切入 `Active` 闭环追击前的 `Warmup` 悬停预热时长（ms，正整数） |
 | `e2e.v_max_m_s` | `40.0` | `40.0` | `E2e` 闭环追击最大速度上限（m/s，合法范围 `18.0`～`65.0`） |
-| `e2e.gaze_assist_enable` | `true` | `true` | 两轴吊舱是否启用 `E2e` 预锁凝视辅助指向（真实光学跟踪有效后自动交权停发） |
+| `e2e.gaze_assist_enable` | `true` | `true` | 两轴吊舱是否启用 `E2e` 凝视辅助指向（光学锁定期间暂停让权，失锁确认后自动恢复重捕） |
 | `e2e.caged_pitch_deg` | `-52.0` | `-52.0` | 两轴吊舱 `E2e` `Warmup` 阶段待命固定俯仰角（deg，合法范围 `-90.0`～`90.0`） |
 
 ### 机群部署预置（`config/profiles/*.ini`）
@@ -254,19 +256,19 @@ pgrep -a -x plane
 
 ## 常用运行与联调命令
 
-> 以下 `tools/fleetctl.py` 自动化命令在开发宿主机源码仓库执行；ARM64 交叉构建生成的 `./build/gcs_sim` 在 ARM64 板端运行（在 `x86_64` 宿主机直连板端联调时需使用宿主机架构编译的 `gcs_sim`）。本文所有 `docs/*` 与 `../common/docs/*` 链接均基于源码仓库目录，不随独立运行包分发。
+> 以下 `tools/fleetctl.py` 自动化命令在开发宿主机源码仓库执行；ARM64 交叉构建生成的 `/tmp/onboard_build/gcs_sim` 在 ARM64 板端运行（在 `x86_64` 宿主机直连板端联调时需使用宿主机架构编译的 `gcs_sim`）。本文所有 `docs/*` 与 `../common/docs/*` 链接均基于源码仓库目录，不随独立运行包分发。
 
 ### `gcs_sim` 查询、控制与雷达入口联调
 
-`./build/gcs_sim` 默认以 `agentId="gcs-sim"`（`agentType="GroundStation"`, `isSim=true`）运行，并默认监听 UDP `0.0.0.0:7790` 接收 `radar_tracks` 扫描报文、过滤友机后发布 `GcsTarget`（每 `5` 秒至多输出一次接收与发布统计）：
+`/tmp/onboard_build/gcs_sim` 默认以 `agentId="gcs-sim"`（`agentType="GroundStation"`, `isSim=true`）运行，并默认监听 UDP `0.0.0.0:7790` 接收 `radar_tracks` 扫描报文、过滤友机后发布 `GcsTarget`（每 `5` 秒至多输出一次接收与发布统计）：
 
 ```bash
 # 独立查询目标节点 AgentInfo（跳过自身存活声明与雷达监听，失败返回非零退出码）
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --query AgentInfo --agent-id uav1 \
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --query AgentInfo --agent-id uav1 \
   --query-timeout-ms 2000 --no-presence --no-radar-udp --listen-seconds 1
 
 # 指定唯一地面站身份与路由收敛等待时间，顺序下发解锁、起飞与反无任务
-./build/gcs_sim --connect tcp/192.168.1.100:7447 --sender-id gcs-debug --board-ip 192.168.1.41 \
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --sender-id gcs-debug --board-ip 192.168.1.41 \
   --plane-id uav1 --control-settle-ms 300 --arm --takeoff --takeoff-height 20 --anti-uav
 ```
 

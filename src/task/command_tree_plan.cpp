@@ -49,6 +49,9 @@ std::vector<std::string> anti_uav_node_names(const plane::flight_control::Flight
     nodes.emplace_back("WaitTarget");
     if (guidance_mode == plane::core::AntiUavGuidanceMode::E2e) {
         nodes.emplace_back("E2e");
+    } else if (guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseE2e) {
+        nodes.emplace_back("Midcourse");
+        nodes.emplace_back("E2e");
     } else {
         nodes.emplace_back("Midcourse");
         nodes.emplace_back("TerminalGuidance");

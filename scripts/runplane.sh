@@ -160,8 +160,8 @@ runplane_main() {
         runtime_dir=$1
     elif [[ "$mode" == systemd || -f "$script_dir/plane" || -f "$script_dir/config/plane.ini" ]]; then
         runtime_dir=$script_dir
-    elif [[ -d "$source_root/build/plane" ]]; then
-        runtime_dir="$source_root/build/plane"
+    elif [[ -d "$source_root/output/plane" ]]; then
+        runtime_dir="$source_root/output/plane"
     else
         plane_service_error '未找到 plane 运行目录，可用参数指定'
         return 1

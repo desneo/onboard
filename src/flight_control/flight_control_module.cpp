@@ -917,7 +917,7 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
 
     const int configured_rate_hz = config_.fc_telemetry_rate_hz > 0 ? config_.fc_telemetry_rate_hz : 30;
     const int attitude_rate_hz =
-        config_.anti_uav_guidance_mode == plane::core::AntiUavGuidanceMode::E2e
+        plane::core::anti_uav_uses_e2e(config_.anti_uav_guidance_mode)
             ? std::max(configured_rate_hz, 100)
             : configured_rate_hz;
     const double rate_hz = static_cast<double>(configured_rate_hz);

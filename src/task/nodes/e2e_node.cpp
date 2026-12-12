@@ -5,7 +5,7 @@
 namespace plane::task {
 
 bool E2eNode::dispatch(std::string& error) {
-    if (controller_->begin(context_->targetTrackId, context_->targetHistoryStartRevision, error)) {
+    if (controller_->activate_or_begin(context_->targetTrackId, context_->targetHistoryStartRevision, error)) {
         return true;
     }
     record_failure(error);

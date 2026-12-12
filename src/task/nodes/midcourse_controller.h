@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,10 +21,19 @@ class MidcourseController {
    public:
     enum class TickResult { Running, Handover, Failure };
 
+    /// 中制导转机载 E2E 末制导时的后台预热与交班回调（仅 MidcourseE2e 模式使用）。
+    struct E2eHandoverHooks {
+        std::function<bool(const std::string& locked_track_id, std::uint64_t target_revision, std::string& error)>
+            begin_prewarm;
+        std::function<bool(std::string& error)> poll_healthy;
+        std::function<bool(std::int64_t* elapsed_ms_out)> prewarm_ready;
+        std::function<void(bool auto_lock_requested)> handoff_auto_lock;
+    };
+
     MidcourseController(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
                         plane::flight_control::FlightControlApi& flight_control,
                         plane::state::StateStoreApi& state_store, plane::target::TargetStoreApi& target_store,
-                        plane::camera::CameraControlApi& camera_control);
+                        plane::camera::CameraControlApi& camera_control, E2eHandoverHooks e2e_hooks = {});
     ~MidcourseController();
 
     void start();

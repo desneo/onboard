@@ -391,6 +391,8 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"e2e.config_file", "e2e_config_file"},
         {"e2e.auto_track_distance_m", "e2e_auto_track_distance_m"},
         {"e2e.timeout_ms", "e2e_timeout_ms"},
+        {"e2e.terminal_timeout_ms", "e2e_terminal_timeout_ms"},
+        {"e2e.optical_loss_timeout_ms", "e2e_optical_loss_timeout_ms"},
         {"e2e.warmup_duration_ms", "e2e_warmup_duration_ms"},
         {"e2e.v_max_m_s", "e2e_v_max_m_s"},
         {"e2e.gaze_assist_enable", "e2e_gaze_assist_enable"},
@@ -542,10 +544,12 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
         } else if (key == "anti_uav_guidance_mode") {
             if (value == "midcourse") {
                 out.anti_uav_guidance_mode = AntiUavGuidanceMode::Midcourse;
+            } else if (value == "midcourse_e2e") {
+                out.anti_uav_guidance_mode = AntiUavGuidanceMode::MidcourseE2e;
             } else if (value == "e2e") {
                 out.anti_uav_guidance_mode = AntiUavGuidanceMode::E2e;
             } else {
-                throw std::invalid_argument("anti-uav.guidance_mode 必须为 midcourse 或 e2e");
+                throw std::invalid_argument("anti-uav.guidance_mode 必须为 midcourse、midcourse_e2e 或 e2e");
             }
         } else if (key == "midcourse_init_timeout_ms") {
             out.midcourse_init_timeout_ms = std::stoi(value);
@@ -629,6 +633,18 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
                 throw std::invalid_argument("e2e.timeout_ms 必须为正整数");
             }
             out.e2e_timeout_ms = timeout_ms;
+        } else if (key == "e2e_terminal_timeout_ms") {
+            const int timeout_ms = parse_positive_int(value);
+            if (timeout_ms == 0) {
+                throw std::invalid_argument("e2e.terminal_timeout_ms 必须为正整数");
+            }
+            out.e2e_terminal_timeout_ms = timeout_ms;
+        } else if (key == "e2e_optical_loss_timeout_ms") {
+            const int timeout_ms = parse_positive_int(value);
+            if (timeout_ms == 0) {
+                throw std::invalid_argument("e2e.optical_loss_timeout_ms 必须为正整数");
+            }
+            out.e2e_optical_loss_timeout_ms = timeout_ms;
         } else if (key == "e2e_warmup_duration_ms") {
             const int warmup_ms = parse_positive_int(value);
             if (warmup_ms == 0) {
@@ -673,7 +689,7 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             throw std::invalid_argument(std::string("缺少必填配置项 ") + key);
         }
     }
-    if (out.anti_uav_guidance_mode == AntiUavGuidanceMode::E2e && !e2e_config_configured) {
+    if (anti_uav_uses_e2e(out.anti_uav_guidance_mode) && !e2e_config_configured) {
         if (out.e2e_config_file.empty()) {
             throw std::invalid_argument("e2e.config_file 不能为空");
         }
@@ -703,6 +719,8 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
     loaded.e2e_config_file = "config/e2e/config/e2e.json";
     loaded.e2e_auto_track_distance_m = kDefaultE2eAutoTrackDistanceM;
     loaded.e2e_timeout_ms = kDefaultE2eTimeoutMs;
+    loaded.e2e_terminal_timeout_ms = kDefaultE2eTerminalTimeoutMs;
+    loaded.e2e_optical_loss_timeout_ms = kDefaultE2eOpticalLossTimeoutMs;
     loaded.e2e_warmup_duration_ms = kDefaultE2eWarmupDurationMs;
     loaded.e2e_v_max_m_s = kDefaultE2eVMaxMS;
     loaded.e2e_gaze_assist_enable = true;

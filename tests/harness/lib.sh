@@ -3,7 +3,7 @@
 set -euo pipefail
 
 PLANE_TEST_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-PLANE_BIN="${PLANE_BIN:-${PLANE_TEST_ROOT}/build/plane/plane}"
+PLANE_BIN="${PLANE_BIN:-${PLANE_TEST_ROOT}/output/plane/plane}"
 PLANE_FIXTURES_DIR="${PLANE_FIXTURES_DIR:-${PLANE_TEST_ROOT}/tests/fixtures}"
 SKIP_HW="${SKIP_HW:-0}"
 

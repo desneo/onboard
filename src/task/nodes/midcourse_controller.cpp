@@ -184,13 +184,19 @@ struct MidcourseController::Impl {
 
     Impl(plane::core::EventBus& event_bus_value, const plane::core::AppConfig& config_value,
          plane::flight_control::FlightControlApi& flight_control_value, plane::state::StateStoreApi& state_store_value,
-         plane::target::TargetStoreApi& target_store_value, plane::camera::CameraControlApi& camera_control_value)
+         plane::target::TargetStoreApi& target_store_value, plane::camera::CameraControlApi& camera_control_value,
+         E2eHandoverHooks e2e_hooks_value)
         : event_bus(event_bus_value),
           config(config_value),
           flight_control(flight_control_value),
           state_store(state_store_value),
           target_store(target_store_value),
-          camera_control(camera_control_value) {}
+          camera_control(camera_control_value),
+          e2e_hooks(std::move(e2e_hooks_value)) {}
+
+    bool uses_e2e_terminal() const {
+        return config.anti_uav_guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseE2e;
+    }
 
     void on_target(const plane::common::GcsTarget& target) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -322,6 +328,16 @@ struct MidcourseController::Impl {
         if (!error.empty() || !check_target_timeout_locked(error) || !resolved) {
             return false;
         }
+        if (uses_e2e_terminal() && !e2e_prewarm_started) {
+            if (!e2e_hooks.begin_prewarm || !e2e_hooks.poll_healthy || !e2e_hooks.prewarm_ready) {
+                error = "MidcourseE2e 模式缺少 E2E 后台预热回调";
+                return false;
+            }
+            if (!e2e_hooks.begin_prewarm(locked_track_id, target_revision, error)) {
+                return false;
+            }
+            e2e_prewarm_started = true;
+        }
         if (initialized) {
             return true;
         }
@@ -331,18 +347,20 @@ struct MidcourseController::Impl {
         if (history.size() < required_history_size) {
             return false;
         }
-        const auto terminal_status = flight_control.terminal_guidance_status();
-        const auto terminal_status_now = std::chrono::steady_clock::now();
-        const bool terminal_status_valid = terminal_status &&
-                                           terminal_status->received_at != std::chrono::steady_clock::time_point{} &&
-                                           terminal_status->received_at <= terminal_status_now &&
-                                           terminal_status_now - terminal_status->received_at <=
-                                               std::chrono::milliseconds(config.terminal_guidance_status_validity_ms);
-        if (!terminal_status_valid ||
-            terminal_status->state != plane::flight_control::TerminalGuidanceState::NotStarted) {
-            SPDLOG_WARN("中制导启动时飞控末制导状态异常，继续启动 Offboard: 状态在有效期内={} ready={} state={}",
-                        terminal_status_valid, terminal_status ? terminal_status->ready : false,
-                        terminal_status ? magic_enum::enum_name(terminal_status->state) : "<无>");
+        if (!uses_e2e_terminal()) {
+            const auto terminal_status = flight_control.terminal_guidance_status();
+            const auto terminal_status_now = std::chrono::steady_clock::now();
+            const bool terminal_status_valid =
+                terminal_status && terminal_status->received_at != std::chrono::steady_clock::time_point{} &&
+                terminal_status->received_at <= terminal_status_now &&
+                terminal_status_now - terminal_status->received_at <=
+                    std::chrono::milliseconds(config.terminal_guidance_status_validity_ms);
+            if (!terminal_status_valid ||
+                terminal_status->state != plane::flight_control::TerminalGuidanceState::NotStarted) {
+                SPDLOG_WARN("中制导启动时飞控末制导状态异常，继续启动 Offboard: 状态在有效期内={} ready={} state={}",
+                            terminal_status_valid, terminal_status ? terminal_status->ready : false,
+                            terminal_status ? magic_enum::enum_name(terminal_status->state) : "<无>");
+            }
         }
         const auto first = history.end() - static_cast<std::ptrdiff_t>(required_history_size);
         std::vector<plane::common::GcsTarget> init_history(first, history.end());
@@ -527,9 +545,11 @@ struct MidcourseController::Impl {
     plane::state::StateStoreApi& state_store;
     plane::target::TargetStoreApi& target_store;
     plane::camera::CameraControlApi& camera_control;
+    E2eHandoverHooks e2e_hooks;
     mutable std::mutex mutex;
     bool subscribed = false;
     bool initialized = false;
+    bool e2e_prewarm_started = false;
     bool target_update_logged = false;
     bool task_auto_lock_requested = false;
     bool task_gimbal_control_started = false;
@@ -551,8 +571,9 @@ MidcourseController::MidcourseController(plane::core::EventBus& event_bus, const
                                          plane::flight_control::FlightControlApi& flight_control,
                                          plane::state::StateStoreApi& state_store,
                                          plane::target::TargetStoreApi& target_store,
-                                         plane::camera::CameraControlApi& camera_control)
-    : impl_(std::make_unique<Impl>(event_bus, config, flight_control, state_store, target_store, camera_control)) {}
+                                         plane::camera::CameraControlApi& camera_control, E2eHandoverHooks e2e_hooks)
+    : impl_(std::make_unique<Impl>(event_bus, config, flight_control, state_store, target_store, camera_control,
+                                   std::move(e2e_hooks))) {}
 
 MidcourseController::~MidcourseController() { stop(); }
 
@@ -585,6 +606,7 @@ bool MidcourseController::begin(const std::string& requested_track_id,
     }
     impl_->end_task_gimbal_control_locked();
     impl_->initialized = false;
+    impl_->e2e_prewarm_started = false;
     impl_->target_update_logged = false;
     impl_->task_auto_lock_requested = false;
     impl_->task_gimbal_manual_override = false;
@@ -613,6 +635,14 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     if (!impl_->session) {
         error = "中制导会话未启动";
         return TickResult::Failure;
+    }
+    if (impl_->uses_e2e_terminal() && impl_->e2e_prewarm_started && impl_->e2e_hooks.poll_healthy) {
+        std::string prewarm_error;
+        if (!impl_->e2e_hooks.poll_healthy(prewarm_error)) {
+            impl_->latest_state.reset();
+            error = prewarm_error.empty() ? "E2E 后台预热会话异常失败" : prewarm_error;
+            return TickResult::Failure;
+        }
     }
     {
         std::string init_error;
@@ -746,40 +776,75 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     }
     impl_->refresh_telemetry_locked(now);
     if (midcourse_ready) {
-        const auto status = impl_->flight_control.terminal_guidance_status();
-        const auto received_now = std::chrono::steady_clock::now();
-        const bool status_in_effect = status &&
-                                      status->received_at != std::chrono::steady_clock::time_point{} &&
-                                      status->received_at <= received_now &&
-                                      received_now - status->received_at <=
-                                          std::chrono::milliseconds(impl_->config.terminal_guidance_status_validity_ms);
-        const bool terminal_ready = status_in_effect && status->ready &&
-                                    status->state == plane::flight_control::TerminalGuidanceState::NotStarted;
-        if (terminal_ready && impl_->config.terminal_guidance_enter_on_handover) {
-            SPDLOG_INFO("中末制导交班条件满足: {}=true ready=true state=NotStarted", handover_signal_name);
-            impl_->end_task_gimbal_control_locked();
-            impl_->latest_state.reset();
-            impl_->flight_control.release_offboard_setpoints();
-            if (!impl_->flight_control.start_terminal_guidance(status->link_generation, error)) {
-                error = "末制导 Start 下发失败: " + error;
-                return TickResult::Failure;
+        if (impl_->uses_e2e_terminal()) {
+            const bool tracking_ok = impl_->camera_control.tracking_valid();
+            std::int64_t prewarm_elapsed_ms = 0;
+            const bool prewarm_ok =
+                impl_->e2e_hooks.prewarm_ready && impl_->e2e_hooks.prewarm_ready(&prewarm_elapsed_ms);
+            const bool terminal_ready = tracking_ok && prewarm_ok;
+            if (terminal_ready && impl_->config.terminal_guidance_enter_on_handover) {
+                SPDLOG_INFO(
+                    "中末制导交班条件满足（E2E 末端）: {}=true tracking_valid=true e2e_prewarm_ready=true "
+                    "prewarm_elapsed_ms={}",
+                    handover_signal_name, prewarm_elapsed_ms);
+                impl_->end_task_gimbal_control_locked();
+                impl_->latest_state.reset();
+                if (impl_->e2e_hooks.handoff_auto_lock) {
+                    impl_->e2e_hooks.handoff_auto_lock(impl_->task_auto_lock_requested);
+                }
+                return TickResult::Handover;
             }
-            SPDLOG_INFO("末制导 Start 已首次下发");
-            return TickResult::Handover;
-        }
-        if (!terminal_ready) {
-            impl_->session->handover_disabled_logged = false;
-            auto& last_log_ms = impl_->session->last_handover_wait_log_ms;
-            if (!last_log_ms || now - *last_log_ms >= kUpdateLogIntervalMs) {
-                SPDLOG_INFO("中制导已允许交班，等待飞控末制导条件: 状态在有效期内={} ready={} state={}",
-                            status_in_effect, status ? status->ready : false,
-                            status ? std::string(magic_enum::enum_name(status->state)) : "<无状态>");
-                last_log_ms = now;
+            if (!terminal_ready) {
+                impl_->session->handover_disabled_logged = false;
+                auto& last_log_ms = impl_->session->last_handover_wait_log_ms;
+                if (!last_log_ms || now - *last_log_ms >= kUpdateLogIntervalMs) {
+                    SPDLOG_INFO(
+                        "中制导已允许交班，等待机载 E2E 末制导条件: tracking_valid={} e2e_prewarm_ready={} "
+                        "prewarm_elapsed_ms={}/{}",
+                        tracking_ok, prewarm_ok, prewarm_elapsed_ms, impl_->config.e2e_warmup_duration_ms);
+                    last_log_ms = now;
+                }
+            } else if (!impl_->session->handover_disabled_logged) {
+                SPDLOG_INFO(
+                    "中末制导交班条件已满足（E2E 末端），但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
+                impl_->session->handover_disabled_logged = true;
             }
-        } else if (!impl_->session->handover_disabled_logged) {
-            SPDLOG_INFO(
-                "中末制导交班条件已满足，但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
-            impl_->session->handover_disabled_logged = true;
+        } else {
+            const auto status = impl_->flight_control.terminal_guidance_status();
+            const auto received_now = std::chrono::steady_clock::now();
+            const bool status_in_effect = status &&
+                                          status->received_at != std::chrono::steady_clock::time_point{} &&
+                                          status->received_at <= received_now &&
+                                          received_now - status->received_at <=
+                                              std::chrono::milliseconds(impl_->config.terminal_guidance_status_validity_ms);
+            const bool terminal_ready = status_in_effect && status->ready &&
+                                        status->state == plane::flight_control::TerminalGuidanceState::NotStarted;
+            if (terminal_ready && impl_->config.terminal_guidance_enter_on_handover) {
+                SPDLOG_INFO("中末制导交班条件满足: {}=true ready=true state=NotStarted", handover_signal_name);
+                impl_->end_task_gimbal_control_locked();
+                impl_->latest_state.reset();
+                impl_->flight_control.release_offboard_setpoints();
+                if (!impl_->flight_control.start_terminal_guidance(status->link_generation, error)) {
+                    error = "末制导 Start 下发失败: " + error;
+                    return TickResult::Failure;
+                }
+                SPDLOG_INFO("末制导 Start 已首次下发");
+                return TickResult::Handover;
+            }
+            if (!terminal_ready) {
+                impl_->session->handover_disabled_logged = false;
+                auto& last_log_ms = impl_->session->last_handover_wait_log_ms;
+                if (!last_log_ms || now - *last_log_ms >= kUpdateLogIntervalMs) {
+                    SPDLOG_INFO("中制导已允许交班，等待飞控末制导条件: 状态在有效期内={} ready={} state={}",
+                                status_in_effect, status ? status->ready : false,
+                                status ? std::string(magic_enum::enum_name(status->state)) : "<无状态>");
+                    last_log_ms = now;
+                }
+            } else if (!impl_->session->handover_disabled_logged) {
+                SPDLOG_INFO(
+                    "中末制导交班条件已满足，但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
+                impl_->session->handover_disabled_logged = true;
+            }
         }
     } else {
         impl_->session->handover_disabled_logged = false;
@@ -799,6 +864,7 @@ void MidcourseController::stop() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->end_task_gimbal_control_locked();
     impl_->initialized = false;
+    impl_->e2e_prewarm_started = false;
     impl_->target_update_logged = false;
     impl_->requested_track_id.clear();
     impl_->locked_track_id.clear();

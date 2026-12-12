@@ -75,15 +75,16 @@ class TaskExecutionEngine final : public plane::core::IModule,
     plane::core::SystemParamApi& system_param_;
     plane::target::TargetStoreApi& target_store_;
     plane::camera::CameraControlApi& camera_control_;
-    MidcourseController midcourse_controller_;
     E2eController e2e_controller_;
+    MidcourseController midcourse_controller_;
 
     std::mutex mutex_;
     BT::Tree tree_;
     std::uint64_t execution_id_ = 0;
     bool tree_ready_ = false;
     bool is_task_tree_ = false;  ///< 当前树是否为任务树
-    bool is_e2e_task_tree_ = false;  ///< 当前任务树是否为 E2E 端到端分支
+    plane::core::AntiUavGuidanceMode active_guidance_mode_ =
+        plane::core::AntiUavGuidanceMode::Midcourse;  ///< 当前反无任务树生效的制导分支
     std::string current_node_;
     std::string current_tree_name_;
     CommandContext command_context_;

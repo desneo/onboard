@@ -92,9 +92,10 @@ target_link_libraries(plane PRIVATE
   plane::e2e_alg
   plane::deps
 )
-# 可执行文件直接输出到 build/plane/，该目录作为可整体拷贝的独立运行目录。
+# 可执行文件直接输出到独立运行目录。
+set(PLANE_PACKAGE_DIR "${CMAKE_SOURCE_DIR}/output/plane")
 set_target_properties(plane PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plane"
+  RUNTIME_OUTPUT_DIRECTORY "${PLANE_PACKAGE_DIR}"
   BUILD_WITH_INSTALL_RPATH TRUE
   INSTALL_RPATH "\$ORIGIN/lib"
 )
@@ -339,16 +340,16 @@ if(BUILD_TESTING)
     spdlog::spdlog
   )
   add_test(NAME e2e_controller COMMAND e2e_controller_test "${PLANE_E2E_ALG_CONFIG_DIR}/e2e.json")
-  set_tests_properties(e2e_controller PROPERTIES TIMEOUT 30)
+  set_tests_properties(e2e_controller PROPERTIES TIMEOUT 30 WORKING_DIRECTORY "${PLANE_PACKAGE_DIR}")
 endif()
 
-# 默认构建即组装 build/plane 独立运行目录：复制三方库、改写 rpath；不分发图像插件。
+# 默认构建即组装 output/plane 独立运行目录：复制三方库、改写 rpath；不分发图像插件。
 add_custom_target(package_plane ALL
   COMMAND bash "${CMAKE_SOURCE_DIR}/tools/bundle_plane.sh" "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}"
     "${PLANE_MIDCOURSE_ALG_LIBRARY}" "${PLANE_BUNDLE_LIB_DIRS}" "${PLANE_MIDCOURSE_ALG_CONFIG}"
     "${PLANE_COMMON_SEEKERS_DIR}" "${PLANE_E2E_ALG_LIBRARY}" "${PLANE_E2E_ALG_CONFIG_DIR}"
-    "${PLANE_E2E_ALG_MODELS_DIR}"
+    "${PLANE_E2E_ALG_MODELS_DIR}" "${PLANE_PACKAGE_DIR}"
   DEPENDS plane
-  COMMENT "组装 build/plane 独立运行目录（三方库 + rpath）"
+  COMMENT "组装 output/plane 独立运行目录（三方库 + rpath）"
   VERBATIM
 )
