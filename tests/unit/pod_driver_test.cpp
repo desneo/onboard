@@ -1387,6 +1387,19 @@ void test_tcp() {
                 forwarder->frames == std::vector<PodFrame>({frame1, frame2}),
             "TCP 实链路流式接收或原始帧转发失败");
 
+    // 建连首批遥测最新帧处于长焦，驱动应立即自动发送单帧 0x53 切至短焦（广角）
+    {
+        pollfd auto_wide_readable{client_fd, POLLIN, 0};
+        require(::poll(&auto_wide_readable, 1, 500) == 1, "TCP 建连长焦后未自动发送 0x53");
+        std::array<std::uint8_t, 64> rx_auto_wide{};
+        const ssize_t auto_wide_len = ::recv(client_fd, rx_auto_wide.data(), rx_auto_wide.size(), 0);
+        require(auto_wide_len == 45 && rx_auto_wide[0] == 0xAA && rx_auto_wide[1] == 0x55 &&
+                    rx_auto_wide[2] == 0x2D && rx_auto_wide[3] == 0x53,
+                "TCP 建连长焦后自动下发的 45 字节 0x53 控制帧错误");
+    }
+
+    // 等待 >=50ms 离散帧间隔后测试显式下发 0x3F
+    std::this_thread::sleep_for(60ms);
     require(driver->apply(PodCommand{PodCommandType::EnableDetection}, Clock::now(), error),
             "TCP 实链路发送 0x3F 失败");
     pollfd readable{client_fd, POLLIN, 0};
@@ -1576,6 +1589,13 @@ void test_serial() {
                     forwarder->frames == std::vector<PodFrame>({frame1, frame2}),
                 "艾晟串口流式拆帧或转发失败");
 
+        // 建连首批遥测最新帧处于长焦，串口链路同样自动发送单帧 0x53 切至短焦（广角）
+        const auto tx_auto_wide = read_from_fd(master, 45, 500);
+        require(tx_auto_wide.size() == 45 && tx_auto_wide[0] == 0xAA && tx_auto_wide[1] == 0x55 &&
+                    tx_auto_wide[2] == 0x2D && tx_auto_wide[3] == 0x53,
+                "艾晟串口建连长焦后自动发送的 45 字节 0x53 控制帧错误");
+
+        std::this_thread::sleep_for(60ms);
         require(driver->apply(PodCommand{PodCommandType::EnableDetection}, Clock::now(), error),
                 "艾晟串口发送 0x3F 失败");
         const auto tx_cmd = read_from_fd(master, 45, 500);
@@ -1992,6 +2012,134 @@ void test_driver_hardening_and_transport_concurrency() {
     }
 }
 
+void test_lens_switching_and_auto_wide() {
+    // 1. 艾晟 D75 与 D65 建连默认处于长焦且电锁态：自动发单帧 0x53（不发 0x9E），确认窗口内不重复翻转，
+    // 超时未变按 1000ms 重试，切至广角后确认停止；断线重连后再次长焦可重新自动切回短焦。
+    for (const char* model : {"aisheng-d75", "aisheng-d65"}) {
+        DriverFixture fixture(model);
+        auto& driver = *fixture.driver;
+        auto& transport = *fixture.transport;
+        auto now = fixture.now;
+
+        transport.incoming.push_back(aisheng_telemetry(/*locked=*/true, /*mode=*/0, /*target_count=*/0, /*lens=*/2));
+        const auto first = driver.tick(now);
+        require(first && std::get<std::string>(first->fields.at("活动镜头")) == "长焦",
+                "艾晟建连长焦遥测解码失败");
+        require_aisheng_command(transport, 0, 0x53, 0, 0, "艾晟建连长焦电锁态应直接发单帧 0x53 且不发 0x9E");
+
+        // 确认窗口内（<1000ms）持续收到长焦遥测，不得再次发送 0x53 导致来回翻转
+        for (int step = 1; step <= 4; ++step) {
+            transport.incoming.push_back(aisheng_telemetry(true, 0, 0, 2));
+            driver.tick(now + std::chrono::milliseconds(step * 200));
+        }
+        require(transport.outgoing.size() == 1, "艾晟自动切短焦确认窗口内重复发送了 0x53");
+
+        // 超过 1000ms 仍为长焦，应发起第 2 次重试
+        transport.incoming.push_back(aisheng_telemetry(true, 0, 0, 2));
+        driver.tick(now + 1050ms);
+        require_aisheng_command(transport, 1, 0x53, 0, 0, "艾晟自动切短焦超时 1000ms 后未重试 0x53");
+
+        // 收到广角遥测确认完成，后续长焦（如手动或异常切换）前不再自动发 0x53
+        transport.incoming.push_back(aisheng_telemetry(true, 0, 0, 1));
+        driver.tick(now + 1120ms);
+        require(transport.outgoing.size() == 2, "艾晟确认广角后不应再发 0x53");
+
+        // 手动切短焦（已在广角）：幂等不发 0x53
+        require(driver.apply(PodCommand{PodCommandType::SwitchToWideLens}, now + 1200ms, fixture.error),
+                "艾晟广角态幂等 SwitchToWideLens 失败");
+        require(transport.outgoing.size() == 2, "艾晟广角态重复 SwitchToWideLens 不应发送 0x53");
+
+        // 手动切长焦：发 1 帧 0x53；确认窗口内再次下发 SwitchToTeleLens 幂等不重复发 0x53
+        require(driver.apply(PodCommand{PodCommandType::SwitchToTeleLens}, now + 1260ms, fixture.error),
+                "艾晟手动 SwitchToTeleLens 失败");
+        require_aisheng_command(transport, 2, 0x53, 0, 0, "艾晟手动 SwitchToTeleLens 未发送 0x53");
+        transport.incoming.push_back(aisheng_telemetry(true, 0, 0, 1));
+        driver.tick(now + 1320ms);
+        require(driver.apply(PodCommand{PodCommandType::SwitchToTeleLens}, now + 1330ms, fixture.error),
+                "艾晟在途切换长焦期间重复 SwitchToTeleLens 失败");
+        require(transport.outgoing.size() == 3, "艾晟在途切换长焦期间重复下发不应二次翻转");
+
+        // 遥测确认长焦后，即便硬件自动切回广角（例如大目标触发），机载不得反向发 0x53 抢回长焦
+        transport.incoming.push_back(aisheng_telemetry(false, 0, 0, 2));
+        driver.tick(now + 1400ms);
+        transport.incoming.push_back(aisheng_telemetry(false, 0, 0, 1));
+        driver.tick(now + 1500ms);
+        require(transport.outgoing.size() == 3, "艾晟硬件自动切广角后机载不应反向发 0x53");
+
+        // 自动锁定激活期间手动切长焦：应先发 0xF5 退出自动锁定，再间隔 >=50ms 发 0x53
+        transport.incoming.push_back(aisheng_telemetry(false, 3, 1, 1));
+        driver.tick(now + 1600ms);
+        const auto auto_begin = transport.outgoing.size();
+        require(driver.apply(PodCommand{PodCommandType::SwitchToTeleLens}, now + 1650ms, fixture.error),
+                "艾晟自动锁定态 SwitchToTeleLens 失败");
+        require_aisheng_command(transport, auto_begin, 0xF5, 0, 0, "艾晟自动锁定态切镜头未前置 0xF5");
+        driver.tick(now + 1705ms);
+        require_aisheng_command(transport, auto_begin + 1, 0x53, 0, 0, "艾晟前置 0xF5 后未按 >=50ms 间隔发送 0x53");
+
+        // 确认长焦后模拟 TCP 流重置（重连）再收到长焦遥测：应重新自动切回短焦
+        transport.incoming.push_back(aisheng_telemetry(true, 0, 0, 2));
+        driver.tick(now + 1760ms);
+        const auto before_reconnect = transport.outgoing.size();
+        transport.stream_reset = true;
+        transport.incoming.push_back(aisheng_telemetry(true, 0, 0, 2));
+        driver.tick(now + 1850ms);
+        require_aisheng_command(transport, before_reconnect, 0x53, 0, 0, "艾晟重连后处于长焦未重新自动切回短焦");
+
+        // 活动镜头未知（lens=0）时手动切镜头必须拒绝
+        transport.incoming.push_back(aisheng_telemetry(true, 0, 0, 0));
+        driver.tick(now + 1950ms);
+        require(!driver.apply(PodCommand{PodCommandType::SwitchToTeleLens}, now + 1960ms, fixture.error) &&
+                    fixture.error.find("未知") != std::string::npos,
+                "艾晟活动镜头未知时未拒绝手动镜头切换");
+    }
+
+    // 2. 艾晟建连自动切短焦达到最大重试上限后停止重试（保持遥测新鲜不触发断流重连）
+    {
+        DriverFixture fixture("aisheng-d75");
+        auto& driver = *fixture.driver;
+        auto& transport = *fixture.transport;
+        auto now = fixture.now;
+        for (int step = 0; step < 30; ++step) {
+            transport.incoming.push_back(aisheng_telemetry(true, 0, 0, 2));
+            driver.tick(now + std::chrono::milliseconds(step * 250));
+        }
+        require(transport.outgoing.size() == 5, "艾晟建连自动切短焦未在达到 5 次上限后停止重试");
+    }
+
+    // 3. 捷联 A2416A 与中科 D80 不支持长短焦镜头切换
+    {
+        DriverFixture jielian("jielian_a2416a");
+        jielian.transport->incoming.push_back(aisheng_telemetry(true, 0, 0, 1));
+        jielian.driver->tick(jielian.now);
+        const auto sent_before = jielian.transport->outgoing.size();
+        require(!jielian.driver->apply(PodCommand{PodCommandType::SwitchToTeleLens}, jielian.now + 10ms,
+                                       jielian.error) &&
+                    jielian.error.find("不支持") != std::string::npos &&
+                    jielian.transport->outgoing.size() == sent_before,
+                "捷联 A2416A 不应支持 SwitchToTeleLens");
+        require(!jielian.driver->apply(PodCommand{PodCommandType::SwitchToWideLens}, jielian.now + 20ms,
+                                       jielian.error) &&
+                    jielian.error.find("不支持") != std::string::npos &&
+                    jielian.transport->outgoing.size() == sent_before,
+                "捷联 A2416A 不应支持 SwitchToWideLens");
+
+        DriverFixture zhongke("zhongke_d80");
+        zhongke.transport->incoming.push_back(zhongke_telemetry());
+        zhongke.driver->tick(zhongke.now);
+        const auto zk_sent_before = zhongke.transport->outgoing.size();
+        require(!zhongke.driver->apply(PodCommand{PodCommandType::SwitchToTeleLens}, zhongke.now + 10ms,
+                                       zhongke.error) &&
+                    zhongke.error.find("不支持") != std::string::npos &&
+                    zhongke.transport->outgoing.size() == zk_sent_before,
+                "中科 D80 不应支持 SwitchToTeleLens");
+        require(!zhongke.driver->apply(PodCommand{PodCommandType::SwitchToWideLens}, zhongke.now + 20ms,
+                                       zhongke.error) &&
+                    zhongke.error.find("不支持") != std::string::npos &&
+                    zhongke.transport->outgoing.size() == zk_sent_before,
+                "中科 D80 不应支持 SwitchToWideLens");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2000,6 +2148,7 @@ int main() {
     test_aisheng();
     test_aisheng_discrete_commands();
     test_aisheng_auto_lock();
+    test_lens_switching_and_auto_wide();
     test_aisheng_stream_framing();
     test_zhongke();
     test_jielian();

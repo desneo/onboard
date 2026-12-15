@@ -210,6 +210,8 @@ bool to_payload(const plane::common::PodCommand& value, std::string& out, std::s
             case PodCommandType::DisableDetection:
             case PodCommandType::EnableElectricLock:
             case PodCommandType::DisableElectricLock:
+            case PodCommandType::SwitchToWideLens:
+            case PodCommandType::SwitchToTeleLens:
                 break;
             default:
                 error = "未知 PodCommandType";
@@ -272,6 +274,8 @@ bool from_payload(const std::string& payload, plane::common::PodCommand& out, st
             case PodCommandType::DisableDetection:
             case PodCommandType::EnableElectricLock:
             case PodCommandType::DisableElectricLock:
+            case PodCommandType::SwitchToWideLens:
+            case PodCommandType::SwitchToTeleLens:
                 break;
         }
         out = value;

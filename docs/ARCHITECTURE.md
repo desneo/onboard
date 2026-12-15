@@ -226,7 +226,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 4. **Camera Control & PodDriver**：每条吊舱传输链路由 `1` 条专用 Standalone Asio（`plane::asio`）I/O
    线程串行处理异步接收、超时发送与重连，收到字节经 `set_rx_notify` 立即唤醒 `CameraControlModule`
    工作线程解码，状态快照由独立 `std::shared_mutex` 保护。`CameraControlModule` 仅对 `SetRate`／`ZeroPitch`／`ZeroYaw`／`SetAngles`
-   四类机械指令前置检查 `PodDriver::can_move()`，点选、自动锁定、取消锁定、目标检测与电锁开关一律下沉至各型号 `PodDriver::apply()` 判定能力。
+   四类机械指令前置检查 `PodDriver::can_move()`，点选、自动锁定、取消锁定、目标检测、电锁开关与长短焦镜头切换一律下沉至各型号 `PodDriver::apply()` 判定能力。
    单一 `commands_` 队列容量为 `32`：相邻人工连续 `SetRate` 在队尾原地合并；人工离散指令在满 `32` 时淘汰最旧；
    `set_task_gimbal_angles()` 先清除队列内旧 `task_gimbal` 项以保证队列中最多 `1` 条任务角度，且队列满
    `32` 时直接丢弃任务角度而不挤占人工指令；工作线程实际下发前二次校验 `tracking_valid()` 拦截在途角度且

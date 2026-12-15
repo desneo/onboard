@@ -48,14 +48,18 @@ bool stops_active_rate_before_apply(const common::PodCommand& command) {
            command.type == common::PodCommandType::AutoLockTarget ||
            command.type == common::PodCommandType::UnlockTarget ||
            command.type == common::PodCommandType::EnableElectricLock ||
-           command.type == common::PodCommandType::DisableElectricLock;
+           command.type == common::PodCommandType::DisableElectricLock ||
+           command.type == common::PodCommandType::SwitchToWideLens ||
+           command.type == common::PodCommandType::SwitchToTeleLens;
 }
 
 bool cancels_task_auto_lock(const common::PodCommand& command) {
     return is_motion_command(command) || command.type == common::PodCommandType::LockClickTarget ||
            command.type == common::PodCommandType::UnlockTarget ||
            command.type == common::PodCommandType::DisableDetection ||
-           command.type == common::PodCommandType::EnableElectricLock;
+           command.type == common::PodCommandType::EnableElectricLock ||
+           command.type == common::PodCommandType::SwitchToWideLens ||
+           command.type == common::PodCommandType::SwitchToTeleLens;
 }
 
 struct AutoLockFeedback {
@@ -107,6 +111,12 @@ void log_discrete_command(const std::string& pod_model, const common::PodCommand
             break;
         case common::PodCommandType::DisableElectricLock:
             SPDLOG_INFO("吊舱关闭电锁: pod_model={}", pod_model);
+            break;
+        case common::PodCommandType::SwitchToWideLens:
+            SPDLOG_INFO("吊舱切换短焦（广角）镜头: pod_model={}", pod_model);
+            break;
+        case common::PodCommandType::SwitchToTeleLens:
+            SPDLOG_INFO("吊舱切换长焦镜头: pod_model={}", pod_model);
             break;
         default:
             break;

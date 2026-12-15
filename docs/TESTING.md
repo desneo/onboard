@@ -336,13 +336,17 @@ TCP 另须验证流式拆包/粘包/坏帧重同步、对端断开后的自动�
   --control-settle-ms 700 --listen-seconds 4 --pod-enable-electric-lock
 /tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
   --control-settle-ms 700 --listen-seconds 4 --pod-disable-electric-lock
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+  --control-settle-ms 700 --listen-seconds 4 --pod-switch-to-tele-lens
+/tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --plane-id uav1 --no-radar-udp \
+  --control-settle-ms 700 --listen-seconds 4 --pod-switch-to-wide-lens
 ```
 
 四款型号分别以 `sitl_aisheng-d75.ini`（TCP `8001`）、`sitl_aisheng-d65.ini`（TCP `8001`）、`sitl_jielian_a2416a.ini`（TCP `8001`）和 `sitl_zhongke_d80.ini`（UDP `8880`）
 全量部署，过滤源地址 `192.168.1.120` 保存单指令时间窗 pcap 与十六进制证据（排除中科 UDP 的 `0x00` 心跳，艾晟与捷联 TCP 模式均无 `0x00` 心跳；
 逐帧校验帧长、命令字、参数、时间戳、校验和及离散帧节拍间隔，每轮确认飞控连接、有效位置遥测、`.120` 源地址及 `PodState.connected=true`）：
 
-- **艾晟**：离散控制帧后相邻间隔 `≥50 ms`、`0xB1` 速度帧后相邻间隔 `≥65 ms`（转动后松手双零按 `≥65 ms` 间隔连发 3 帧 `0xB1(0,0)` 使伺服可靠切回 `自稳` 停车，`0xB1` 按 `0.1 °/s` 步进编码并限幅于 `[-100, +100]`）；电锁态点选或指定角度先收到单帧 `0x9E`，遥测进入 `自稳`/`随动`、退出 `正在自检` 且距 `0x9E` 满 `≥250 ms` 稳定期后收到单帧 `0xB7(960,540)` 或 `0x90`；
+- **艾晟**：SITL 默认以长焦模式启动，机载建连后收到首份长焦遥测即自动发送单帧 `0x53` 切至短焦（广角，不触发 `0x9E` 解锁），`PodState.fields["活动镜头"]` 变为 `"广角"`；下发 `--pod-switch-to-tele-lens` 与 `--pod-switch-to-wide-lens` 分别收到单帧 `0x53` 并确认 `活动镜头` 切换至 `"长焦"` / `"广角"`，重复下发同焦段指令不发 `0x53`。离散控制帧后相邻间隔 `≥50 ms`、`0xB1` 速度帧后相邻间隔 `≥65 ms`（转动后松手双零按 `≥65 ms` 间隔连发 3 帧 `0xB1(0,0)` 使伺服可靠切回 `自稳` 停车，`0xB1` 按 `0.1 °/s` 步进编码并限幅于 `[-100, +100]`）；电锁态点选或指定角度先收到单帧 `0x9E`，遥测进入 `自稳`/`随动`、退出 `正在自检` 且距 `0x9E` 满 `≥250 ms` 稳定期后收到单帧 `0xB7(960,540)` 或 `0x90`；
   自动锁定依次收到单帧 `0x3F` 和单帧 `0x5F`（间隔 `≥50 ms`，电锁态中间插发 `0x9E` 并等待解锁稳定期）；取消锁定依次收到单帧 `0xF5` 和单帧 `0x8E`
   （间隔 `≥50 ms`）；检测开关（`0x3F`/`0xF3`）和电锁开关（`0xE9`/`0x9E`）各收到单帧，仅开启检测时 `自主识别已启用=true` 且 `自动锁定已启用=false`。
 - **捷联**：点选和检测开关各收到单帧（`0xB7`/`0x3F`/`0xF3`）；自动锁定依次收到单帧 `0x3F` 和单帧 `0x5F`（间隔 `≥250 ms`）；

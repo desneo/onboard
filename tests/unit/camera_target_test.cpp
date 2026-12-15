@@ -373,6 +373,8 @@ int main() {
     if (!stops_rate(plane::common::PodCommand{plane::common::PodCommandType::UnlockTarget})) return 29;
     if (!stops_rate(plane::common::PodCommand{plane::common::PodCommandType::EnableElectricLock})) return 30;
     if (!stops_rate(plane::common::PodCommand{plane::common::PodCommandType::DisableElectricLock})) return 31;
+    if (!stops_rate(plane::common::PodCommand{plane::common::PodCommandType::SwitchToWideLens})) return 93;
+    if (!stops_rate(plane::common::PodCommand{plane::common::PodCommandType::SwitchToTeleLens})) return 94;
 
     set_auto_lock_feedback(*pod, false, true);
     auto auto_lock_count = count_applied(*pod, plane::common::PodCommandType::AutoLockTarget);
@@ -846,6 +848,56 @@ int main() {
             std::get<std::string>(hint->second).find("缺少两轴导引头参数文件路径") == std::string::npos) {
             return 92;
         }
+    }
+    // D75 回归 4：建连默认长焦自动切短焦与手动长短焦切换。
+    {
+        auto make_aisheng_lens_frame = [&](unsigned servo, unsigned mode, bool tracking, unsigned lens) {
+            auto frame = make_aisheng_frame(servo, mode, tracking);
+            frame[4] = static_cast<std::uint8_t>((frame[4] & ~0x18U) | ((lens & 0x03U) << 3));
+            unsigned sum = 0;
+            for (std::size_t idx = 3; idx + 1 < frame.size(); ++idx) {
+                sum += frame[idx];
+            }
+            frame.back() = static_cast<std::uint8_t>(sum);
+            return frame;
+        };
+
+        auto transport_owned = std::make_unique<RawFrameTransport>();
+        auto* transport = transport_owned.get();
+        auto driver = plane::camera::make_pod_driver("aisheng-d75", std::move(transport_owned), real_driver_error,
+                                                     nullptr, d75_limits);
+        if (!driver) return 97;
+        plane::camera::CameraControlModule lens_cam(lazy_config, std::move(driver));
+        if (!lens_cam.init() || !lens_cam.start()) return 98;
+
+        // 建连首帧电锁 + 长焦 -> 自动发 0x53（不发 0x9E）
+        transport->push(make_aisheng_lens_frame(/*servo=*/1, /*mode=*/0, /*tracking=*/false, /*lens=*/2));
+        if (!wait_for([&] {
+                const auto cmds = transport->sent_commands_snapshot();
+                return cmds.size() == 1 && cmds.front() == 0x53;
+            })) {
+            return 99;
+        }
+        // 遥测确认广角后，手动提交 SwitchToTeleLens 发出 0x53
+        std::this_thread::sleep_for(60ms);
+        transport->push(make_aisheng_lens_frame(/*servo=*/1, /*mode=*/0, /*tracking=*/false, /*lens=*/1));
+        if (!wait_for([&] {
+                const auto state = lens_cam.pod_state();
+                if (!state || !state->connected) return false;
+                const auto it = state->fields.find("活动镜头");
+                return it != state->fields.end() && std::get<std::string>(it->second) == "广角";
+            })) {
+            return 100;
+        }
+        lens_cam.submit_command(plane::common::PodCommand{plane::common::PodCommandType::SwitchToTeleLens},
+                                Clock::now());
+        if (!wait_for([&] {
+                const auto cmds = transport->sent_commands_snapshot();
+                return cmds.size() == 2 && cmds.back() == 0x53;
+            })) {
+            return 101;
+        }
+        lens_cam.stop();
     }
     return 0;
 }

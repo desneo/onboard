@@ -237,5 +237,15 @@ int main() {
     invalid_env.type = static_cast<plane::common::MessageType>(999);
     assert(!plane::communication::encode_envelope(invalid_env, wire, error));
 
+    // PodCommand 长短焦切换指令无附加字段编解码往返。
+    for (const auto pod_type :
+         {plane::common::PodCommandType::SwitchToWideLens, plane::common::PodCommandType::SwitchToTeleLens}) {
+        std::string pod_payload;
+        assert(plane::communication::to_payload(plane::common::PodCommand{pod_type}, pod_payload, error));
+        plane::common::PodCommand decoded_pod;
+        assert(plane::communication::from_payload(pod_payload, decoded_pod, error));
+        assert(decoded_pod.type == pod_type);
+    }
+
     return 0;
 }

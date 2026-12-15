@@ -156,6 +156,8 @@ void print_usage() {
         "  --pod-disable-detection            关闭目标检测\n"
         "  --pod-enable-electric-lock         打开电锁\n"
         "  --pod-disable-electric-lock        关闭电锁\n"
+        "  --pod-switch-to-wide-lens          切换至短焦（广角）镜头\n"
+        "  --pod-switch-to-tele-lens          切换至长焦镜头\n"
         "\n"
         "任务 (按出现顺序发往 sendToPlane/<plane-id>):\n"
         "  --anti-uav               下发反无人机中制导任务 (TaskAction=Start)\n"
@@ -389,9 +391,9 @@ Options parse_options(int argc, char** argv) {
             if (i + 1 >= argc) throw std::invalid_argument(arg + " 缺少参数");
             options.actions.push_back(parse_pod_lock_click_target(argv[++i]));
         } else if (arg == "--pod-auto-lock-target" || arg == "--pod-unlock-target" ||
-                   arg == "--pod-enable-detection" ||
-                   arg == "--pod-disable-detection" || arg == "--pod-enable-electric-lock" ||
-                   arg == "--pod-disable-electric-lock") {
+                   arg == "--pod-enable-detection" || arg == "--pod-disable-detection" ||
+                   arg == "--pod-enable-electric-lock" || arg == "--pod-disable-electric-lock" ||
+                   arg == "--pod-switch-to-wide-lens" || arg == "--pod-switch-to-tele-lens") {
             Action action{ActionKind::PodCommand, {}, {}};
             if (arg == "--pod-auto-lock-target") {
                 action.pod.type = plane::common::PodCommandType::AutoLockTarget;
@@ -403,8 +405,12 @@ Options parse_options(int argc, char** argv) {
                 action.pod.type = plane::common::PodCommandType::DisableDetection;
             } else if (arg == "--pod-enable-electric-lock") {
                 action.pod.type = plane::common::PodCommandType::EnableElectricLock;
-            } else {
+            } else if (arg == "--pod-disable-electric-lock") {
                 action.pod.type = plane::common::PodCommandType::DisableElectricLock;
+            } else if (arg == "--pod-switch-to-wide-lens") {
+                action.pod.type = plane::common::PodCommandType::SwitchToWideLens;
+            } else {
+                action.pod.type = plane::common::PodCommandType::SwitchToTeleLens;
             }
             options.actions.push_back(action);
         } else if (arg == "--anti-uav") {

@@ -239,9 +239,9 @@
   `500` ms 无新输入自动停车）、单轴归零（`ZeroPitch`/`ZeroYaw`，保持另一轴最新实测角）、双轴指定角度（`SetAngles`）及框架电锁开关；捷联 A2416A
   （`jielian_a2416a`，TCP 客户端，支持流式切帧与断线重连）为固定光轴，不支持机械转向与电锁（拒绝时通过 `PodState.fields["控制提示"]` 反馈原因）。四款型号均支持左上原点 `[0, 1]`
   归一化图像坐标点选锁定（`LockClickTarget`）、自动锁定（`AutoLockTarget`，先开启检测再自动锁定）、取消锁定（`UnlockTarget`，退出自动模式并取消锁定）与
-  目标检测开关。`PodState.seekerType` 上报公共 `plane::common::SeekerType` 枚举名（`TwoAxisGimbal` / `Strapdown` / `Unknown`），供地面站判断可执行的操作能力。
-- **自动锁定退出规则**：自动锁定模式下，人工点选锁定、人工机械控制（含地面站 `SetAngles`，连续速度控制仅首帧执行一次退出动作）、关闭目标检测和打开电锁
-  均先退出自动模式再执行；单独开启目标检测、关闭电锁及中制导未有效跟踪期间下发的任务 `SetAngles` 不退出自动模式。
+  目标检测开关。其中艾晟 D75 与艾晟 D65 为双可见光镜头型号，支持地面站幂等下发短焦/广角与长焦切换指令（`SwitchToWideLens` / `SwitchToTeleLens`；中科 D80 与捷联 A2416A 不支持，拒绝时通过 `PodState.fields["控制提示"]` 反馈原因）；真实 D75/D65 上电默认处于长焦模式，机载程序在建连或断线/遥测超时重连收到首份有效遥测时自动将其切换至短焦（广角）作为默认工作镜头，若运行期地面站手动切至长焦则保持人工选择（后续启动 `AntiUav` 任务亦不强行切回）。`PodState.seekerType` 上报公共 `plane::common::SeekerType` 枚举名（`TwoAxisGimbal` / `Strapdown` / `Unknown`），供地面站判断可执行的操作能力。
+- **自动锁定退出规则**：自动锁定模式下，人工点选锁定、人工机械控制（含地面站 `SetAngles`，连续速度控制仅首帧执行一次退出动作）、关闭目标检测、打开电锁和实际触发镜头翻转的长短焦切换
+  均先退出自动模式再执行（人工长短焦切换指令同时取消任务自动锁定维持）；单独开启目标检测、关闭电锁、已在目标焦段的幂等镜头切换及中制导未有效跟踪期间下发的任务 `SetAngles` 不退出自动模式。
 - **状态上报与断线重连**：地面站 `PodCommand` 使用单播主题独立于飞行指令处理；`PodState` 按 `[camera].pod_state_report_hz`（必填正整数，单位 Hz，
   随包 `5` Hz）向地面站上报（型号特有状态使用中文键值对象 `fields`，视频流地址通过 `AgentInfo.videoUrl` 上报）。连续 `1` 秒无有效遥测时置
   `PodState.connected = false` 并清除过期控制测量；对端断开或遥测超时后自动重连并清空残余流缓冲。

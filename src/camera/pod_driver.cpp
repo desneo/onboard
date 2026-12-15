@@ -39,7 +39,8 @@ bool is_non_motion_command(PodCommandType type) {
     return type == PodCommandType::LockClickTarget || type == PodCommandType::AutoLockTarget ||
            type == PodCommandType::UnlockTarget ||
            type == PodCommandType::EnableDetection || type == PodCommandType::DisableDetection ||
-           type == PodCommandType::EnableElectricLock || type == PodCommandType::DisableElectricLock;
+           type == PodCommandType::EnableElectricLock || type == PodCommandType::DisableElectricLock ||
+           type == PodCommandType::SwitchToWideLens || type == PodCommandType::SwitchToTeleLens;
 }
 
 bool valid_normalized_point(double x, double y) {
@@ -101,6 +102,7 @@ constexpr std::uint8_t kAutoLockOff = 0xF5;
 constexpr std::uint8_t kCancelLock = 0x8E;
 constexpr std::uint8_t kDetectionOn = 0x3F;
 constexpr std::uint8_t kDetectionOff = 0xF3;
+constexpr std::uint8_t kDetectorSwitch = 0x53;
 constexpr std::uint8_t kSetRate = 0xB1;
 constexpr std::uint8_t kSetAngles = 0x90;
 constexpr std::size_t kTelemetrySize = 104;
@@ -112,6 +114,8 @@ constexpr auto kAishengUnlockSettle = 250ms;
 constexpr auto kAishengUnlockRetry = 350ms;
 constexpr auto kAishengMotionQueueTimeout = 2s;
 constexpr auto kAishengAutoLockConfirmGrace = 500ms;
+constexpr auto kAishengLensSwitchConfirmTimeout = 1000ms;
+constexpr int kAishengAutoWideMaxAttempts = 5;
 constexpr auto kDriverWarnLogPeriod = 5s;
 constexpr double kAishengRateUnitDegPerSec = 0.1;
 constexpr long kAishengMaxRawRate = 100;
@@ -450,6 +454,10 @@ class FramePodDriver : public PodDriver {
                 return set_electric_lock(true, now, error);
             case PodCommandType::DisableElectricLock:
                 return set_electric_lock(false, now, error);
+            case PodCommandType::SwitchToWideLens:
+                return set_lens_mode(false, now, error);
+            case PodCommandType::SwitchToTeleLens:
+                return set_lens_mode(true, now, error);
             default:
                 error = "不支持的吊舱控制指令";
                 return false;
@@ -476,6 +484,10 @@ class FramePodDriver : public PodDriver {
     }
     virtual bool set_electric_lock(bool, Clock::time_point, std::string& error) {
         error = "该型号不支持电锁控制";
+        return false;
+    }
+    virtual bool set_lens_mode(bool, Clock::time_point, std::string& error) {
+        error = "该型号不支持长短焦镜头切换";
         return false;
     }
     virtual void extract_frames(PodFrame& chunk, std::vector<PodFrame>& out) { out.push_back(std::move(chunk)); }
@@ -634,6 +646,7 @@ class AishengGimbalDriver final : public MovingPodDriver {
 
    private:
     enum class ServoState { Unknown, Locked, Ready };
+    enum class LensState { Unknown, Wide, Tele };
 
     struct QueuedFrame {
         PodFrame frame;
@@ -646,7 +659,10 @@ class AishengGimbalDriver final : public MovingPodDriver {
 
     void extract_frames(PodFrame& chunk, std::vector<PodFrame>& out) override { stream_parser_.feed(chunk, out); }
 
-    void on_stream_reset() override { stream_parser_.clear(); }
+    void on_stream_reset() override {
+        stream_parser_.clear();
+        reset_lens_state_for_reconnect();
+    }
 
     static void decode_fields(const PodFrame& frame, std::map<std::string, plane::common::PodStateField>& fields) {
         if (!aisheng_frame::valid(frame)) {
@@ -685,6 +701,18 @@ class AishengGimbalDriver final : public MovingPodDriver {
         auto telemetry = aisheng_frame::decode_shared_fast(frame, aisheng_frame::Variant::AishengGimbal);
         set_measurement(telemetry, read_i16(frame, 7) / 100.0, read_i16(frame, 5) / 100.0,
                         read_i16(frame, 15) / 100.0, read_i16(frame, 13) / 100.0);
+        const unsigned lens = (frame[4] >> 3) & 0x03;
+        if (lens == 1) {
+            active_lens_ = LensState::Wide;
+        } else if (lens == 2) {
+            active_lens_ = LensState::Tele;
+        } else {
+            active_lens_ = LensState::Unknown;
+        }
+        if (in_flight_lens_ && active_lens_ == *in_flight_lens_) {
+            in_flight_lens_.reset();
+            lens_switch_sent_at_ = Clock::time_point::min();
+        }
         const unsigned servo = (frame[26] >> 5) & 0x07;
         servo_raw_ = servo;
         self_check_busy_ = (frame[3] == 3);
@@ -840,6 +868,67 @@ class AishengGimbalDriver final : public MovingPodDriver {
         return pump_tx(now, error, /*from_apply=*/true);
     }
 
+    bool set_lens_mode(bool tele, Clock::time_point now, std::string& error) override {
+        initial_wide_pending_ = false;
+        auto_wide_attempts_ = 0;
+        expire_in_flight_lens(now);
+        if (active_lens_ == LensState::Unknown) {
+            error = "艾晟当前活动镜头状态未知";
+            return false;
+        }
+        const LensState target = tele ? LensState::Tele : LensState::Wide;
+        const LensState effective = in_flight_lens_.value_or(active_lens_);
+        if (effective == target) {
+            return true;
+        }
+        if (active_lens_ == target && lens_switch_sent_at_ == Clock::time_point::min() && has_queued_lens_switch()) {
+            tx_queue_.erase(std::remove_if(tx_queue_.begin(), tx_queue_.end(),
+                                           [](const QueuedFrame& item) {
+                                               return item.frame.size() > 3 &&
+                                                      item.frame[3] == aisheng_frame::kDetectorSwitch;
+                                           }),
+                            tx_queue_.end());
+            in_flight_lens_.reset();
+            return true;
+        }
+        prepare_manual_queue(now, /*preserve_stop_rate=*/true);
+        tx_queue_.push_back(QueuedFrame{aisheng_frame::encode_at(aisheng_frame::kDetectorSwitch, 0, 0, now),
+                                        /*requires_ready=*/false,
+                                        /*enters_auto_lock=*/false, /*exits_auto_lock=*/false,
+                                        /*stop_rate=*/false, now + aisheng_frame::kAishengMotionQueueTimeout});
+        in_flight_lens_ = target;
+        lens_switch_sent_at_ = Clock::time_point::min();
+        return pump_tx(now, error, /*from_apply=*/true);
+    }
+
+    bool has_queued_lens_switch() const {
+        return std::any_of(tx_queue_.begin(), tx_queue_.end(), [](const QueuedFrame& item) {
+            return item.frame.size() > 3 && item.frame[3] == aisheng_frame::kDetectorSwitch;
+        });
+    }
+
+    void sync_in_flight_lens_after_queue_drop() {
+        if (in_flight_lens_ && lens_switch_sent_at_ == Clock::time_point::min() && !has_queued_lens_switch()) {
+            in_flight_lens_.reset();
+        }
+    }
+
+    void expire_in_flight_lens(Clock::time_point now) {
+        if (in_flight_lens_ && !has_queued_lens_switch() && lens_switch_sent_at_ != Clock::time_point::min() &&
+            now - lens_switch_sent_at_ >= aisheng_frame::kAishengLensSwitchConfirmTimeout) {
+            in_flight_lens_.reset();
+            lens_switch_sent_at_ = Clock::time_point::min();
+        }
+    }
+
+    void reset_lens_state_for_reconnect() {
+        active_lens_ = LensState::Unknown;
+        in_flight_lens_.reset();
+        lens_switch_sent_at_ = Clock::time_point::min();
+        initial_wide_pending_ = true;
+        auto_wide_attempts_ = 0;
+    }
+
     void prepare_manual_queue(Clock::time_point now, bool preserve_stop_rate = false) {
         clear_pending(preserve_stop_rate);
         if (auto_lock_active_) {
@@ -854,6 +943,7 @@ class AishengGimbalDriver final : public MovingPodDriver {
         tx_queue_.erase(std::remove_if(tx_queue_.begin(), tx_queue_.end(),
                                        [](const QueuedFrame& item) { return !item.stop_rate; }),
                         tx_queue_.end());
+        sync_in_flight_lens_after_queue_drop();
     }
 
     void clear_pending(bool preserve_stop_rate = false) {
@@ -861,6 +951,7 @@ class AishengGimbalDriver final : public MovingPodDriver {
             retain_only_stop_rate();
         } else {
             tx_queue_.clear();
+            sync_in_flight_lens_after_queue_drop();
         }
         pending_task_angles_.reset();
         pending_tx_completed_ = false;
@@ -895,6 +986,8 @@ class AishengGimbalDriver final : public MovingPodDriver {
                 next_unlock_ = now + aisheng_frame::kAishengUnlockRetry;
             } else if (frame[3] == aisheng_frame::kElectricLockOn) {
                 next_unlock_ = Clock::time_point::min();
+            } else if (frame[3] == aisheng_frame::kDetectorSwitch) {
+                lens_switch_sent_at_ = now;
             }
         }
     }
@@ -928,6 +1021,7 @@ class AishengGimbalDriver final : public MovingPodDriver {
                     next_drop_warn_ = now + aisheng_frame::kDriverWarnLogPeriod;
                 }
                 tx_queue_.pop_front();
+                sync_in_flight_lens_after_queue_drop();
                 continue;
             }
             break;
@@ -942,6 +1036,7 @@ class AishengGimbalDriver final : public MovingPodDriver {
                 if (servo_state_ == ServoState::Locked) {
                     if (!send_unlock_if_due(now, error, from_apply)) {
                         tx_queue_.clear();
+                        sync_in_flight_lens_after_queue_drop();
                         pending_tx_completed_ = false;
                         return false;
                     }
@@ -957,6 +1052,7 @@ class AishengGimbalDriver final : public MovingPodDriver {
                     record_deferred_error(error);
                 }
                 tx_queue_.clear();
+                sync_in_flight_lens_after_queue_drop();
                 pending_tx_completed_ = false;
                 return false;
             }
@@ -1024,9 +1120,11 @@ class AishengGimbalDriver final : public MovingPodDriver {
         last_decoded_auto_lock_.reset();
         next_unlock_ = Clock::time_point::min();
         unlock_ready_after_ = Clock::time_point::min();
+        reset_lens_state_for_reconnect();
     }
 
     void after_receive(Clock::time_point now) override {
+        expire_in_flight_lens(now);
         if (last_decoded_auto_lock_.has_value()) {
             const bool reported_enabled = *last_decoded_auto_lock_;
             last_decoded_auto_lock_.reset();
@@ -1054,6 +1152,32 @@ class AishengGimbalDriver final : public MovingPodDriver {
                 }
             }
         }
+        if (initial_wide_pending_ && fresh(now)) {
+            if (active_lens_ == LensState::Wide) {
+                if (auto_wide_attempts_ > 0) {
+                    SPDLOG_INFO("艾晟导引头已确认切换至短焦（广角）模式: attempts={}", auto_wide_attempts_);
+                }
+                initial_wide_pending_ = false;
+                auto_wide_attempts_ = 0;
+            } else if (active_lens_ == LensState::Tele && !in_flight_lens_ && !has_queued_lens_switch()) {
+                if (auto_wide_attempts_ < aisheng_frame::kAishengAutoWideMaxAttempts) {
+                    ++auto_wide_attempts_;
+                    tx_queue_.push_back(QueuedFrame{aisheng_frame::encode_at(aisheng_frame::kDetectorSwitch, 0, 0, now),
+                                                    /*requires_ready=*/false,
+                                                    /*enters_auto_lock=*/false, /*exits_auto_lock=*/false,
+                                                    /*stop_rate=*/false,
+                                                    now + aisheng_frame::kAishengMotionQueueTimeout});
+                    in_flight_lens_ = LensState::Wide;
+                    lens_switch_sent_at_ = Clock::time_point::min();
+                    SPDLOG_INFO("艾晟导引头建连处于长焦模式，自动下发 0x53 切换至短焦（广角）模式: attempt={}",
+                                auto_wide_attempts_);
+                } else {
+                    initial_wide_pending_ = false;
+                    SPDLOG_WARN("艾晟导引头建连自动切换短焦（广角）模式未获遥测确认，已停止重试: attempts={}",
+                                auto_wide_attempts_);
+                }
+            }
+        }
         std::string error;
         pump_tx(now, error, /*from_apply=*/false);
     }
@@ -1062,6 +1186,11 @@ class AishengGimbalDriver final : public MovingPodDriver {
         std::vector<std::uint8_t>(aisheng_frame::kTelemetryPrefix.begin(), aisheng_frame::kTelemetryPrefix.end()),
         aisheng_frame::kTelemetrySize, &aisheng_frame::valid};
     ServoState servo_state_ = ServoState::Unknown;
+    LensState active_lens_ = LensState::Unknown;
+    std::optional<LensState> in_flight_lens_;
+    Clock::time_point lens_switch_sent_at_ = Clock::time_point::min();
+    bool initial_wide_pending_ = true;
+    int auto_wide_attempts_ = 0;
     unsigned servo_raw_ = 7;
     bool self_check_busy_ = false;
     bool rate_motion_sent_ = false;
