@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${1:-/tmp/onboard_build}"
 
-cmake --build "${BUILD_DIR}" -j
+cmake --build "${BUILD_DIR}" -j8
 
 echo "运行: cd ${ROOT}/output/plane && ./plane"
 echo "注意: 系统运行库 需按部署环境提供"

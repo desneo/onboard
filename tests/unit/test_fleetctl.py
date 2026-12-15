@@ -538,7 +538,7 @@ class FleetCtlTest(unittest.TestCase):
                 "cmake", "-S", str(root), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release",
                 "-DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++",
             ])
-            self.assertEqual(run.call_args_list[1].args[0], ["cmake", "--build", str(build_dir), "-j"])
+            self.assertEqual(run.call_args_list[1].args[0], ["cmake", "--build", str(build_dir), "-j8"])
 
     def test_remote_dependency_check_runs_program_self_check(self):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]

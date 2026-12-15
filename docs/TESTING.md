@@ -128,13 +128,13 @@ cmake -S ../algorithm/midcourse_alg -B ../algorithm/midcourse_alg/build \
   -DCMAKE_TOOLCHAIN_FILE=../algorithm/midcourse_alg/cmake/toolchains/aarch64-linux-gnu.cmake \
   -DMIDCOURSE_BUILD_PYTHON=OFF \
   -DBUILD_TESTING=ON
-cmake --build ../algorithm/midcourse_alg/build -j
+cmake --build ../algorithm/midcourse_alg/build -j8
 
 cmake -S ../algorithm/e2e_alg -B ../algorithm/e2e_alg/build \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE=../algorithm/e2e_alg/cmake/toolchains/aarch64-linux-gnu.cmake \
   -DE2E_ALG_BUILD_PYTHON=OFF
-cmake --build ../algorithm/e2e_alg/build --target e2e_alg -j
+cmake --build ../algorithm/e2e_alg/build --target e2e_alg -j8
 ```
 
 再使用同一 ARM64 算法库构建完整机载运行包及测试程序：
@@ -145,7 +145,7 @@ cmake -S . -B /tmp/onboard_build -DCMAKE_BUILD_TYPE=Release \
   -DPLANE_MIDCOURSE_ALG_LIBRARY=../algorithm/midcourse_alg/build/libmidcourse_alg.so \
   -DPLANE_E2E_ALG_LIBRARY=../algorithm/e2e_alg/build/libe2e_alg.so \
   -DBUILD_TESTING=ON
-cmake --build /tmp/onboard_build -j
+cmake --build /tmp/onboard_build -j8
 ```
 
 通过标准：
@@ -256,7 +256,7 @@ LD_LIBRARY_PATH=/home/firefly/plane/lib ./logging_flush_test --benchmark \
 复用 3.1 节已配置的 ARM64 `/tmp/onboard_build` 目录编译测试目标：
 
 ```bash
-cmake --build /tmp/onboard_build --target mission_node_timeout_test -j
+cmake --build /tmp/onboard_build --target mission_node_timeout_test -j8
 ctest --test-dir /tmp/onboard_build -R '^mission_node_timeout$' --output-on-failure
 ```
 
@@ -277,7 +277,7 @@ ctest --test-dir /tmp/onboard_build -R '^mission_node_timeout$' --output-on-fail
 ### 4.3 航线起飞与高度调整
 
 ```bash
-cmake --build /tmp/onboard_build --target route_preflight_test -j
+cmake --build /tmp/onboard_build --target route_preflight_test -j8
 ctest --test-dir /tmp/onboard_build -R '^route_preflight$' --output-on-failure
 ```
 

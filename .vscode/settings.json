@@ -1,0 +1,16 @@
+{
+  "files.watcherExclude": {
+    "**/build*/**": true,
+    "**/output/**": true,
+    "**/.cache/**": true,
+    "**/.git/objects/**": true,
+    "**/logs/**": true
+  },
+  "search.exclude": {
+    "**/build*/**": true,
+    "**/output/**": true,
+    "**/.cache/**": true,
+    "**/logs/**": true
+  },
+  "cmake.configureOnOpen": false
+}

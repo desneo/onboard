@@ -466,7 +466,7 @@ def ensure_bundle() -> Path:
     commands = [
         ["cmake", "-S", str(ROOT), "-B", str(BUILD_DIR), "-DCMAKE_BUILD_TYPE=Release",
          "-DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++"],
-        ["cmake", "--build", str(BUILD_DIR), "-j"],
+        ["cmake", "--build", str(BUILD_DIR), "-j8"],
     ]
     for command in commands:
         result = subprocess.run(command, cwd=ROOT, check=False)

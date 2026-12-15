@@ -53,21 +53,21 @@ cmake -S ../algorithm/midcourse_alg -B ../algorithm/midcourse_alg/build \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE=../algorithm/midcourse_alg/cmake/toolchains/aarch64-linux-gnu.cmake \
   -DMIDCOURSE_BUILD_PYTHON=OFF
-cmake --build ../algorithm/midcourse_alg/build -j
+cmake --build ../algorithm/midcourse_alg/build -j8
 
 # 2. 前置交叉构建端到端反无算法动态库（ARM64；若已提供匹配的预编译 .so 可跳过）
 cmake -S ../algorithm/e2e_alg -B ../algorithm/e2e_alg/build \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE=../algorithm/e2e_alg/cmake/toolchains/aarch64-linux-gnu.cmake \
   -DE2E_ALG_BUILD_PYTHON=OFF
-cmake --build ../algorithm/e2e_alg/build --target e2e_alg -j
+cmake --build ../algorithm/e2e_alg/build --target e2e_alg -j8
 
 # 3. 交叉构建机载程序并自动组装 output/plane/ 独立运行包（ARM64）
 cmake -S . -B /tmp/onboard_build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=/usr/bin/aarch64-linux-gnu-g++ \
   -DPLANE_MIDCOURSE_ALG_LIBRARY=../algorithm/midcourse_alg/build/libmidcourse_alg.so \
   -DPLANE_E2E_ALG_LIBRARY=../algorithm/e2e_alg/build/libe2e_alg.so
-cmake --build /tmp/onboard_build -j
+cmake --build /tmp/onboard_build -j8
 
 # 对已有构建目录手动重新组装独立运行包
 ./tools/package.sh

@@ -52,25 +52,48 @@ target_include_directories(plane_camera PUBLIC src)
 target_compile_options(plane_camera PRIVATE ${PLANE_WARNING_FLAGS})
 target_link_libraries(plane_camera PUBLIC plane::common_include PRIVATE plane::asio spdlog::spdlog)
 
-add_executable(plane
-  src/main.cpp
-  src/communication/communication_module.cpp
-  src/core/build_info.cpp
+add_library(plane_core STATIC
   src/core/config.cpp
-  src/core/deps_check.cpp
   src/core/log.cpp
   src/core/log_level_watcher.cpp
   src/core/runtime.cpp
-  src/core/system_param_store.cpp
   src/core/time_utils.cpp
-  src/plugin/plugin_management.cpp
   src/state/state_store.cpp
   src/state/state_monitor.cpp
+  src/target/target_store.cpp
   src/flight_control/attitude_conversion.cpp
-  src/flight_control/flight_control_module.cpp
+)
+target_include_directories(plane_core PUBLIC src)
+target_compile_options(plane_core PRIVATE ${PLANE_WARNING_FLAGS})
+target_link_libraries(plane_core
+  PUBLIC plane::common_include
+  PRIVATE plane::eventpp plane::nlohmann_json spdlog::spdlog
+)
+
+add_library(plane_geo STATIC
   src/geo/geo_tool.cpp
+)
+target_include_directories(plane_geo PUBLIC src)
+target_compile_options(plane_geo PRIVATE ${PLANE_WARNING_FLAGS})
+target_link_libraries(plane_geo
+  PUBLIC plane::common_include
+  PRIVATE GeographicLib::GeographicLib
+)
+
+add_library(plane_comm STATIC
+  src/communication/communication_module.cpp
+)
+target_include_directories(plane_comm PUBLIC src)
+target_compile_options(plane_comm PRIVATE ${PLANE_WARNING_FLAGS})
+target_link_libraries(plane_comm
+  PUBLIC plane_core plane_protocol
+  PRIVATE plane::deps
+)
+
+add_library(plane_task STATIC
   src/task/task_scheduler.cpp
   src/task/command_tree_plan.cpp
+  src/task/task_execution_engine.cpp
   src/task/nodes/arm_node.cpp
   src/task/nodes/adjust_height_node.cpp
   src/task/nodes/disarm_node.cpp
@@ -87,8 +110,21 @@ add_executable(plane
   src/task/nodes/terminal_guidance_node.cpp
   src/task/nodes/e2e_controller.cpp
   src/task/nodes/e2e_node.cpp
-  src/task/task_execution_engine.cpp
-  src/target/target_store.cpp
+)
+target_include_directories(plane_task PUBLIC src)
+target_compile_options(plane_task PRIVATE ${PLANE_WARNING_FLAGS})
+target_link_libraries(plane_task
+  PUBLIC plane_core plane_geo
+  PRIVATE plane::eventpp plane::magic_enum plane::behaviortree spdlog::spdlog
+)
+
+add_executable(plane
+  src/main.cpp
+  src/core/build_info.cpp
+  src/core/deps_check.cpp
+  src/core/system_param_store.cpp
+  src/plugin/plugin_management.cpp
+  src/flight_control/flight_control_module.cpp
 )
 target_include_directories(plane PRIVATE src)
 target_compile_options(plane PRIVATE ${PLANE_WARNING_FLAGS})
@@ -99,7 +135,11 @@ target_compile_definitions(plane PRIVATE
 )
 target_link_libraries(plane PRIVATE
   plane_camera
+  plane_comm
+  plane_core
+  plane_geo
   plane_protocol
+  plane_task
   plane::midcourse_alg
   plane::e2e_alg
   plane::deps
@@ -118,22 +158,15 @@ add_subdirectory(tools/gcs_sim)
 if(BUILD_TESTING)
   add_test(NAME start_scripts COMMAND bash "${CMAKE_SOURCE_DIR}/tests/unit/start_scripts_test.sh")
 
-  add_executable(logging_flush_test tests/unit/logging_flush_test.cpp src/core/log.cpp)
-  target_include_directories(logging_flush_test PRIVATE src)
+  add_executable(logging_flush_test tests/unit/logging_flush_test.cpp)
   target_compile_options(logging_flush_test PRIVATE -Wall -Wextra)
-  target_link_libraries(logging_flush_test PRIVATE plane::nlohmann_json spdlog::spdlog)
+  target_link_libraries(logging_flush_test PRIVATE plane_core plane::nlohmann_json spdlog::spdlog)
   add_test(NAME logging_flush COMMAND logging_flush_test)
   set_tests_properties(logging_flush PROPERTIES TIMEOUT 15)
 
-  add_executable(logging_level_test
-    tests/unit/logging_level_test.cpp
-    src/core/config.cpp
-    src/core/log.cpp
-    src/core/log_level_watcher.cpp
-  )
-  target_include_directories(logging_level_test PRIVATE src)
+  add_executable(logging_level_test tests/unit/logging_level_test.cpp)
   target_compile_options(logging_level_test PRIVATE -Wall -Wextra)
-  target_link_libraries(logging_level_test PRIVATE plane::common_include spdlog::spdlog)
+  target_link_libraries(logging_level_test PRIVATE plane_core spdlog::spdlog)
   add_test(NAME logging_level COMMAND logging_level_test)
   set_tests_properties(logging_level PROPERTIES TIMEOUT 20)
 
@@ -143,11 +176,9 @@ if(BUILD_TESTING)
   target_link_libraries(flight_control_diagnostics_test PRIVATE plane::common_include)
   add_test(NAME flight_control_diagnostics COMMAND flight_control_diagnostics_test)
 
-  add_executable(alert_queue_test tests/unit/alert_queue_test.cpp
-    src/communication/communication_module.cpp src/core/time_utils.cpp src/state/state_store.cpp)
-  target_include_directories(alert_queue_test PRIVATE src)
+  add_executable(alert_queue_test tests/unit/alert_queue_test.cpp)
   target_compile_options(alert_queue_test PRIVATE -Wall -Wextra)
-  target_link_libraries(alert_queue_test PRIVATE plane_protocol plane::deps)
+  target_link_libraries(alert_queue_test PRIVATE plane_comm plane_protocol plane::deps)
   add_test(NAME alert_queue COMMAND alert_queue_test)
   set_tests_properties(alert_queue PROPERTIES TIMEOUT 20)
 
@@ -157,19 +188,15 @@ if(BUILD_TESTING)
   target_link_libraries(manual_takeover_test PRIVATE MAVSDK::mavsdk)
   add_test(NAME manual_takeover COMMAND manual_takeover_test)
 
-  add_executable(task_scheduler_takeover_test tests/unit/task_scheduler_takeover_test.cpp src/task/task_scheduler.cpp)
-  target_include_directories(task_scheduler_takeover_test PRIVATE src)
+  add_executable(task_scheduler_takeover_test tests/unit/task_scheduler_takeover_test.cpp)
   target_compile_options(task_scheduler_takeover_test PRIVATE -Wall -Wextra)
   target_link_libraries(task_scheduler_takeover_test PRIVATE
-    plane::common_include plane::eventpp plane::magic_enum spdlog::spdlog)
+    plane_task plane::eventpp plane::magic_enum spdlog::spdlog)
   add_test(NAME task_scheduler_takeover COMMAND task_scheduler_takeover_test)
 
-  add_executable(agent_info_test tests/unit/agent_info_test.cpp
-    src/communication/communication_module.cpp
-    src/core/config.cpp src/core/time_utils.cpp src/state/state_store.cpp)
-  target_include_directories(agent_info_test PRIVATE src)
+  add_executable(agent_info_test tests/unit/agent_info_test.cpp)
   target_compile_options(agent_info_test PRIVATE -Wall -Wextra)
-  target_link_libraries(agent_info_test PRIVATE plane_protocol plane::deps)
+  target_link_libraries(agent_info_test PRIVATE plane_comm plane_protocol plane::deps)
   add_test(NAME agent_info COMMAND agent_info_test)
   set_tests_properties(agent_info PROPERTIES TIMEOUT 45)
 
@@ -179,51 +206,37 @@ if(BUILD_TESTING)
   add_test(NAME zenoh_liveliness COMMAND zenoh_liveliness_test)
   set_tests_properties(zenoh_liveliness PROPERTIES TIMEOUT 45)
 
-  add_executable(state_store_quiet_test
-    tests/unit/state_store_quiet_test.cpp src/state/state_store.cpp src/core/time_utils.cpp)
-  target_include_directories(state_store_quiet_test PRIVATE src)
+  add_executable(state_store_quiet_test tests/unit/state_store_quiet_test.cpp)
   target_compile_options(state_store_quiet_test PRIVATE -Wall -Wextra)
-  target_link_libraries(state_store_quiet_test PRIVATE plane::common_include plane::eventpp spdlog::spdlog)
+  target_link_libraries(state_store_quiet_test PRIVATE plane_core plane::eventpp spdlog::spdlog)
   add_test(NAME state_store_quiet COMMAND state_store_quiet_test)
 
-  add_executable(state_monitor_log_test tests/unit/state_monitor_log_test.cpp src/state/state_monitor.cpp)
-  target_include_directories(state_monitor_log_test PRIVATE src)
+  add_executable(state_monitor_log_test tests/unit/state_monitor_log_test.cpp)
   target_compile_options(state_monitor_log_test PRIVATE -Wall -Wextra)
-  target_link_libraries(state_monitor_log_test PRIVATE plane::common_include plane::eventpp spdlog::spdlog)
+  target_link_libraries(state_monitor_log_test PRIVATE plane_core plane::eventpp spdlog::spdlog)
   add_test(NAME state_monitor_log COMMAND state_monitor_log_test)
 
-  add_executable(config_simulation_test tests/unit/config_simulation_test.cpp src/core/config.cpp)
-  target_include_directories(config_simulation_test PRIVATE src)
+  add_executable(config_simulation_test tests/unit/config_simulation_test.cpp)
   target_compile_options(config_simulation_test PRIVATE -Wall -Wextra)
-  target_link_libraries(config_simulation_test PRIVATE plane::common_include spdlog::spdlog)
+  target_link_libraries(config_simulation_test PRIVATE plane_core spdlog::spdlog)
   add_test(NAME config_simulation COMMAND config_simulation_test)
 
-  add_executable(camera_target_test
-    tests/unit/camera_target_test.cpp
-    src/core/time_utils.cpp
-    src/target/target_store.cpp
-  )
-  target_include_directories(camera_target_test PRIVATE src)
+  add_executable(camera_target_test tests/unit/camera_target_test.cpp)
   target_compile_options(camera_target_test PRIVATE -Wall -Wextra)
-  target_link_libraries(camera_target_test PRIVATE plane_camera plane::eventpp spdlog::spdlog)
+  target_link_libraries(camera_target_test PRIVATE plane_camera plane_core plane::eventpp spdlog::spdlog)
   add_test(NAME camera_target COMMAND camera_target_test)
 
-  add_executable(target_store_log_test tests/unit/target_store_log_test.cpp src/target/target_store.cpp)
-  target_include_directories(target_store_log_test PRIVATE src)
+  add_executable(target_store_log_test tests/unit/target_store_log_test.cpp)
   target_compile_options(target_store_log_test PRIVATE -Wall -Wextra)
-  target_link_libraries(target_store_log_test PRIVATE plane::common_include plane::eventpp spdlog::spdlog)
+  target_link_libraries(target_store_log_test PRIVATE plane_core plane::eventpp spdlog::spdlog)
   add_test(NAME target_store_log COMMAND target_store_log_test)
   set_tests_properties(target_store_log PROPERTIES TIMEOUT 10)
 
-  # 复用主程序登记的任务实现，确保测试覆盖实际的任务树和指令树接线。
-  get_target_property(task_monitor_sources plane SOURCES)
-  list(FILTER task_monitor_sources INCLUDE REGEX "^src/task/")
-  add_executable(task_target_monitor_test tests/unit/task_target_monitor_test.cpp
-    src/core/time_utils.cpp src/geo/geo_tool.cpp src/target/target_store.cpp ${task_monitor_sources})
-  target_include_directories(task_target_monitor_test PRIVATE src)
+  # 复用静态库中的任务树与指令树实现，确保测试覆盖真实接线且不重复编译业务源码。
+  add_executable(task_target_monitor_test tests/unit/task_target_monitor_test.cpp)
   target_compile_options(task_target_monitor_test PRIVATE -Wall -Wextra)
   target_link_libraries(task_target_monitor_test PRIVATE
-    plane::common_include plane::eventpp plane::magic_enum plane::behaviortree plane::midcourse_alg plane::e2e_alg
+    plane_task plane::eventpp plane::magic_enum plane::behaviortree plane::midcourse_alg plane::e2e_alg
     GeographicLib::GeographicLib spdlog::spdlog)
   add_test(NAME task_target_monitor COMMAND task_target_monitor_test)
   set_tests_properties(task_target_monitor PROPERTIES TIMEOUT 45)
@@ -243,24 +256,15 @@ if(BUILD_TESTING)
   target_link_libraries(serialization_vehicle_state_test PRIVATE plane_protocol)
   add_test(NAME serialization_vehicle_state COMMAND serialization_vehicle_state_test)
 
-  add_executable(attitude_conversion_test
-    tests/unit/attitude_conversion_test.cpp
-    src/flight_control/attitude_conversion.cpp
-  )
-  target_include_directories(attitude_conversion_test PRIVATE src)
+  add_executable(attitude_conversion_test tests/unit/attitude_conversion_test.cpp)
   target_compile_options(attitude_conversion_test PRIVATE -Wall -Wextra)
-  target_link_libraries(attitude_conversion_test PRIVATE plane::common_include)
+  target_link_libraries(attitude_conversion_test PRIVATE plane_core)
   add_test(NAME attitude_conversion COMMAND attitude_conversion_test)
 
-  add_executable(midcourse_controller_test
-    tests/unit/midcourse_controller_test.cpp
-    src/task/nodes/midcourse_controller.cpp
-    src/target/target_store.cpp
-  )
-  target_include_directories(midcourse_controller_test PRIVATE src)
+  add_executable(midcourse_controller_test tests/unit/midcourse_controller_test.cpp)
   target_compile_options(midcourse_controller_test PRIVATE -Wall -Wextra)
   target_link_libraries(midcourse_controller_test PRIVATE
-    plane::common_include
+    plane_task
     plane::eventpp
     plane::magic_enum
     plane::midcourse_alg
@@ -269,46 +273,31 @@ if(BUILD_TESTING)
   add_test(NAME midcourse_controller COMMAND midcourse_controller_test)
 
   # 日志时序和失败路径由独立算法门面测试替身控制，真实算法集成由上面的目标验证。
-  add_executable(midcourse_controller_log_test
-    tests/unit/midcourse_controller_log_test.cpp
-    src/task/nodes/midcourse_controller.cpp
-    src/target/target_store.cpp
-  )
-  target_include_directories(midcourse_controller_log_test PRIVATE src)
+  add_executable(midcourse_controller_log_test tests/unit/midcourse_controller_log_test.cpp)
   target_compile_options(midcourse_controller_log_test PRIVATE -Wall -Wextra)
   target_link_libraries(midcourse_controller_log_test PRIVATE
-    plane::common_include plane::eventpp plane::magic_enum spdlog::spdlog
+    plane_task plane::eventpp plane::magic_enum spdlog::spdlog
   )
   add_test(NAME midcourse_controller_log COMMAND midcourse_controller_log_test)
 
-  add_executable(mission_node_timeout_test
-    tests/unit/mission_node_timeout_test.cpp
-    src/task/nodes/mission_node.cpp
-  )
-  target_include_directories(mission_node_timeout_test PRIVATE src)
+  add_executable(mission_node_timeout_test tests/unit/mission_node_timeout_test.cpp)
   target_compile_options(mission_node_timeout_test PRIVATE -Wall -Wextra)
   target_link_libraries(mission_node_timeout_test PRIVATE
-    plane::common_include
+    plane_task
     plane::behaviortree
     spdlog::spdlog
   )
   add_test(NAME mission_node_timeout COMMAND mission_node_timeout_test)
 
-  add_executable(self_check_node_test tests/unit/self_check_node_test.cpp src/task/nodes/self_check_node.cpp)
-  target_include_directories(self_check_node_test PRIVATE src)
+  add_executable(self_check_node_test tests/unit/self_check_node_test.cpp)
   target_compile_options(self_check_node_test PRIVATE -Wall -Wextra)
-  target_link_libraries(self_check_node_test PRIVATE plane::common_include plane::behaviortree spdlog::spdlog)
+  target_link_libraries(self_check_node_test PRIVATE plane_task plane::behaviortree spdlog::spdlog)
   add_test(NAME self_check_node COMMAND self_check_node_test)
 
-  add_executable(terminal_guidance_node_test
-    tests/unit/terminal_guidance_node_test.cpp
-    src/core/time_utils.cpp
-    src/task/nodes/terminal_guidance_node.cpp
-  )
-  target_include_directories(terminal_guidance_node_test PRIVATE src)
+  add_executable(terminal_guidance_node_test tests/unit/terminal_guidance_node_test.cpp)
   target_compile_options(terminal_guidance_node_test PRIVATE -Wall -Wextra)
   target_link_libraries(terminal_guidance_node_test PRIVATE
-    plane::common_include plane::behaviortree plane::magic_enum spdlog::spdlog)
+    plane_task plane::behaviortree plane::magic_enum spdlog::spdlog)
   add_test(NAME terminal_guidance_node COMMAND terminal_guidance_node_test)
 
   add_executable(terminal_guidance_protocol_test tests/unit/terminal_guidance_protocol_test.cpp)
@@ -317,28 +306,18 @@ if(BUILD_TESTING)
   target_link_libraries(terminal_guidance_protocol_test PRIVATE plane::common_include MAVSDK::mavsdk fmt::fmt)
   add_test(NAME terminal_guidance_protocol COMMAND terminal_guidance_protocol_test)
 
-  add_executable(route_preflight_test
-    tests/unit/route_preflight_test.cpp
-    src/task/command_tree_plan.cpp
-    src/task/nodes/adjust_height_node.cpp
-    src/task/nodes/takeoff_node.cpp
-  )
-  target_include_directories(route_preflight_test PRIVATE src)
+  add_executable(route_preflight_test tests/unit/route_preflight_test.cpp)
   target_compile_options(route_preflight_test PRIVATE -Wall -Wextra)
   target_link_libraries(route_preflight_test PRIVATE
-    plane::common_include
+    plane_task
     plane::behaviortree
     spdlog::spdlog
   )
   add_test(NAME route_preflight COMMAND route_preflight_test)
 
-  add_executable(runtime_event_bus_lifecycle_test
-    tests/unit/runtime_event_bus_lifecycle_test.cpp
-    src/core/runtime.cpp
-  )
-  target_include_directories(runtime_event_bus_lifecycle_test PRIVATE src)
+  add_executable(runtime_event_bus_lifecycle_test tests/unit/runtime_event_bus_lifecycle_test.cpp)
   target_compile_options(runtime_event_bus_lifecycle_test PRIVATE ${PLANE_WARNING_FLAGS})
-  target_link_libraries(runtime_event_bus_lifecycle_test PRIVATE plane::eventpp spdlog::spdlog)
+  target_link_libraries(runtime_event_bus_lifecycle_test PRIVATE plane_core plane::eventpp spdlog::spdlog)
   add_test(NAME runtime_event_bus_lifecycle COMMAND runtime_event_bus_lifecycle_test)
   set_tests_properties(runtime_event_bus_lifecycle PROPERTIES TIMEOUT 20)
 
@@ -350,32 +329,16 @@ if(BUILD_TESTING)
   add_test(NAME flight_control_async_wait COMMAND flight_control_async_wait_test)
   set_tests_properties(flight_control_async_wait PROPERTIES TIMEOUT 15)
 
-  add_executable(flight_action_nodes_test
-    tests/unit/flight_action_nodes_test.cpp
-    src/task/nodes/arm_node.cpp
-    src/task/nodes/disarm_node.cpp
-    src/task/nodes/land_node.cpp
-    src/task/nodes/rtl_node.cpp
-    src/task/nodes/takeoff_node.cpp
-    src/task/nodes/mission_node.cpp
-  )
-  target_include_directories(flight_action_nodes_test PRIVATE src)
+  add_executable(flight_action_nodes_test tests/unit/flight_action_nodes_test.cpp)
   target_compile_options(flight_action_nodes_test PRIVATE ${PLANE_WARNING_FLAGS})
-  target_link_libraries(flight_action_nodes_test PRIVATE plane::common_include plane::behaviortree spdlog::spdlog)
+  target_link_libraries(flight_action_nodes_test PRIVATE plane_task plane::behaviortree spdlog::spdlog)
   add_test(NAME flight_action_nodes COMMAND flight_action_nodes_test)
   set_tests_properties(flight_action_nodes PROPERTIES TIMEOUT 15)
 
-  add_executable(e2e_controller_test
-    tests/unit/e2e_controller_test.cpp
-    src/core/time_utils.cpp
-    src/geo/geo_tool.cpp
-    src/target/target_store.cpp
-    ${task_monitor_sources}
-  )
-  target_include_directories(e2e_controller_test PRIVATE src)
+  add_executable(e2e_controller_test tests/unit/e2e_controller_test.cpp)
   target_compile_options(e2e_controller_test PRIVATE -Wall -Wextra)
   target_link_libraries(e2e_controller_test PRIVATE
-    plane::common_include
+    plane_task
     plane::eventpp
     plane::magic_enum
     plane::behaviortree
