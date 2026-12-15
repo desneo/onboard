@@ -112,5 +112,35 @@ int main() {
         nlohmann::json{{"type", "radar_status"}, {"timestamp_ms", kTime}, {"tracks", nlohmann::json::array()}}
             .dump(),
         kTime, output, error));
+    // 布尔字段不得被当作数字解析，越界配置应被拒绝。
+    assert(!malformed.process_scan(
+        nlohmann::json{{"type", "radar_tracks"}, {"timestamp_ms", true}, {"tracks", nlohmann::json::array()}}.dump(),
+        kTime, output, error));
+
+    RadarTargetFilter invalid_cfg(RadarFilterConfig{-1.0, 3000});
+    assert(invalid_cfg.update_friendly("uav1", friendly("uav1", 0.0), kTime, error));
+    assert(!invalid_cfg.process_scan(scan(kTime, {track("t1", 100.0)}), kTime, output, error));
+
+    // 单调时钟新鲜度校验：即使系统墙钟跳变 +1 小时，只要单调时钟未超限，友机状态仍应保持有效。
+    RadarTargetFilter mono_filter(RadarFilterConfig{5.0, 3000});
+    assert(mono_filter.update_friendly("uav1", friendly("uav1", 0.0), kTime, error, /*received_mono_ms=*/10000));
+    assert(mono_filter.process_scan(scan(kTime, {track("self", 0.0), track("enemy", 100.0)}), kTime + 3'600'000,
+                                    output, error, /*now_mono_ms=*/11000));
+    assert(output.size() == 1 && output.front().trackId == "enemy");
+    // 当单调时钟超过 timeout 时应判定友机过期。
+    assert(!mono_filter.process_scan(scan(kTime, {track("enemy", 100.0)}), kTime, output, error,
+                                     /*now_mono_ms=*/14000));
+
+    // 友机下线移除后不再因过期锁死剩余在线友机的雷达转发。
+    RadarTargetFilter offline_cleanup(RadarFilterConfig{5.0, 3000});
+    assert(offline_cleanup.update_friendly("uav1", friendly("uav1", 0.0), kTime, error, /*received_mono_ms=*/1000));
+    assert(offline_cleanup.update_friendly("uav2", friendly("uav2", 50.0), kTime, error, /*received_mono_ms=*/1000));
+    assert(offline_cleanup.update_friendly("uav1", friendly("uav1", 0.0), kTime + 4000, error, /*received_mono_ms=*/5000));
+    assert(!offline_cleanup.process_scan(scan(kTime + 4000, {track("enemy", 100.0)}), kTime + 4000, output, error,
+                                         /*now_mono_ms=*/5000));
+    offline_cleanup.remove_friendly("uav2");
+    assert(offline_cleanup.process_scan(scan(kTime + 4000, {track("enemy", 100.0)}), kTime + 4000, output, error,
+                                        /*now_mono_ms=*/5000));
+    assert(output.size() == 1 && output.front().trackId == "enemy");
     return 0;
 }

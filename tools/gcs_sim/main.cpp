@@ -41,8 +41,23 @@ std::mutex g_send_mutex;
 
 void handle_stop_signal(int) { g_stop_requested = 1; }
 
+void install_signal_handlers() {
+    std::signal(SIGPIPE, SIG_IGN);
+    struct sigaction action {};
+    action.sa_handler = handle_stop_signal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    sigaction(SIGINT, &action, nullptr);
+    sigaction(SIGTERM, &action, nullptr);
+}
+
 std::int64_t unix_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::int64_t mono_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
 
@@ -439,9 +454,10 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--send-param" && i + 1 < argc) {
             const std::string pair = argv[++i];
             const auto pos = pair.find('=');
-            if (pos != std::string::npos) {
-                options.send_params.emplace_back(pair.substr(0, pos), pair.substr(pos + 1));
+            if (pos == std::string::npos || pos == 0 || pos + 1 >= pair.size()) {
+                throw std::invalid_argument("--send-param 格式必须为 key=value: " + pair);
             }
+            options.send_params.emplace_back(pair.substr(0, pos), pair.substr(pos + 1));
         } else {
             SPDLOG_WARN("忽略未知参数: {}", arg);
         }
@@ -449,38 +465,49 @@ Options parse_options(int argc, char** argv) {
     return options;
 }
 
-std::string build_wire(const std::string& sender_id, const std::string& message_id, const std::string& type,
-                       const std::string& payload) {
-    const nlohmann::json envelope{
-        {"senderId", sender_id}, {"messageId", message_id}, {"type", type}, {"payload", payload}};
-    return envelope.dump();
-}
-
-std::string encode_target_payload(const plane::common::GcsTarget& target) {
-    std::string payload;
-    std::string error;
-    if (!plane::communication::to_payload(target, payload, error)) {
-        throw std::runtime_error("编码 GcsTarget 失败: " + error);
+bool build_wire(const std::string& sender_id, const std::string& message_id, const std::string& type,
+                const std::string& payload, std::string& out, std::string& error) {
+    try {
+        const nlohmann::json envelope{
+            {"senderId", sender_id}, {"messageId", message_id}, {"type", type}, {"payload", payload}};
+        out = envelope.dump();
+        return true;
+    } catch (const nlohmann::json::exception& e) {
+        error = e.what();
+        return false;
     }
-    return payload;
 }
 
-void send_wire(plane::communication::ZenohTransport& session, const std::string& topic, const std::string& wire) {
-    std::string error;
+bool encode_target_payload(const plane::common::GcsTarget& target, std::string& payload, std::string& error) {
+    if (!plane::communication::to_payload(target, payload, error)) {
+        error = "编码 GcsTarget 失败: " + error;
+        return false;
+    }
+    return true;
+}
+
+bool send_wire(plane::communication::ZenohTransport& session, const std::string& topic, const std::string& wire,
+               std::string& error) {
     std::lock_guard<std::mutex> lock(g_send_mutex);
-    if (!session.put(topic, wire, error)) throw std::runtime_error(error);
+    return session.put(topic, wire, error);
 }
 
-void send_typed(plane::communication::ZenohTransport& session, const Options& options, const std::string& type,
-                const std::string& payload, const std::string& message_id) {
+bool send_typed(plane::communication::ZenohTransport& session, const Options& options, const std::string& type,
+                const std::string& payload, const std::string& message_id, std::string& error) {
     const std::string topic = "sendToPlane/" + options.plane_id;
-    send_wire(session, topic, build_wire(options.sender_id, message_id, type, payload));
+    std::string wire;
+    if (!build_wire(options.sender_id, message_id, type, payload, wire, error) ||
+        !send_wire(session, topic, wire, error)) {
+        return false;
+    }
     SPDLOG_INFO("已发送 {}: messageId={}", type, message_id);
+    return true;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    install_signal_handlers();
     plane::core::set_project_log_pattern();
     Options options;
     try {
@@ -561,7 +588,8 @@ int main(int argc, char** argv) {
             std::string decode_error;
             if (plane::communication::from_payload(envelope.payload, state, decode_error)) {
                 std::string filter_error;
-                if (!radar_filter.update_friendly(envelope.sender_id, state, unix_now_ms(), filter_error)) {
+                if (!radar_filter.update_friendly(envelope.sender_id, state, unix_now_ms(), filter_error,
+                                                  mono_now_ms())) {
                     SPDLOG_WARN("忽略非法友机状态: senderId={} error={}", envelope.sender_id, filter_error);
                 }
                 SPDLOG_INFO(
@@ -577,9 +605,13 @@ int main(int argc, char** argv) {
         }
         if (envelope.type == "TaskState") {
             const nlohmann::json payload = nlohmann::json::parse(envelope.payload, nullptr, false);
-            if (!payload.is_discarded()) {
-                SPDLOG_INFO("收到任务状态: taskId={} status={} currentNode={}", payload.value("taskId", std::string{}),
-                            payload.value("status", std::string{}), payload.value("currentNode", std::string{}));
+            if (!payload.is_discarded() && payload.is_object()) {
+                auto str_field = [&](const char* key) -> std::string {
+                    const auto it = payload.find(key);
+                    return (it != payload.end() && it->is_string()) ? it->get<std::string>() : std::string{};
+                };
+                SPDLOG_INFO("收到任务状态: taskId={} status={} currentNode={}", str_field("taskId"),
+                            str_field("status"), str_field("currentNode"));
             }
             task_state_count.fetch_add(1);
             return;
@@ -641,20 +673,33 @@ int main(int argc, char** argv) {
                         payload.at("type").get<std::string>(), payload.at("detail").get<std::string>());
         } else if (envelope.type == "Ack") {
             const nlohmann::json payload = nlohmann::json::parse(envelope.payload, nullptr, false);
-            if (!payload.is_discarded() && payload.contains("ackId")) {
-                std::lock_guard<std::mutex> lock(mutex);
-                acked_ids.insert(payload.at("ackId").get<std::string>());
-                cv.notify_all();
+            if (!payload.is_discarded() && payload.is_object()) {
+                const auto ack_it = payload.find("ackId");
+                if (ack_it != payload.end() && ack_it->is_string()) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (acked_ids.size() >= 1024) {
+                        acked_ids.erase(acked_ids.begin());
+                    }
+                    acked_ids.insert(ack_it->get<std::string>());
+                    cv.notify_all();
+                }
             }
         }
         if (envelope.type != "Alert") {
             SPDLOG_INFO("收到 {}: senderId={} messageId={}", envelope.type, envelope.sender_id, envelope.message_id);
         }
-        if (!options.no_ack && (envelope.type == "Alert" || envelope.type == "Ack")) {
+        // 仅对 Alert 确认，不对 Ack 再次回发 Ack（消除 Ack 回路），并校验 senderId 防 FFI 抛异常。
+        if (!options.no_ack && envelope.type == "Alert" && !envelope.message_id.empty() &&
+            plane::communication::is_valid_agent_id(envelope.sender_id)) {
             const nlohmann::json payload{{"ackId", envelope.message_id}};
             const std::string message_id = options.sender_id + "-ack-" + std::to_string(++sequence);
             const std::string topic = "sendToPlane/" + envelope.sender_id;
-            send_wire(session, topic, build_wire(options.sender_id, message_id, "Ack", payload.dump()));
+            std::string ack_wire;
+            std::string send_error;
+            if (!build_wire(options.sender_id, message_id, "Ack", payload.dump(), ack_wire, send_error) ||
+                !send_wire(session, topic, ack_wire, send_error)) {
+                SPDLOG_WARN("回复 Alert Ack 失败: senderId={} error={}", envelope.sender_id, send_error);
+            }
         }
     };
 
@@ -666,8 +711,15 @@ int main(int argc, char** argv) {
     std::mutex presence_mutex;
     std::set<std::string> online_agent_keys;
     std::atomic<bool> agent_info_pending{false};
+    const std::string plane_liveliness_prefix = plane::communication::plane_liveliness_key("");
     const auto on_liveliness = [&](const std::string& key, bool online) {
         if (key == station_token) return;
+        if (!online && key.compare(0, plane_liveliness_prefix.size(), plane_liveliness_prefix) == 0) {
+            const std::string offline_plane_id = key.substr(plane_liveliness_prefix.size());
+            if (!offline_plane_id.empty()) {
+                radar_filter.remove_friendly(offline_plane_id);
+            }
+        }
         std::lock_guard<std::mutex> lock(presence_mutex);
         if (!online) {
             online_agent_keys.erase(key);
@@ -675,16 +727,22 @@ int main(int argc, char** argv) {
             agent_info_pending = true;
         }
     };
-    const auto agent_info_wire = [&]() {
+    const auto agent_info_wire = [&](std::string& out_wire, std::string& encode_error) {
         return plane::communication::encode_envelope(
-            {options.sender_id, options.sender_id + "-info-" + std::to_string(unix_now_ms()) + "-" +
-                                    std::to_string(++sequence),
-             plane::common::MessageType::AgentInfo, agent_info_payload});
+            {options.sender_id,
+             options.sender_id + "-info-" + std::to_string(unix_now_ms()) + "-" + std::to_string(++sequence),
+             plane::common::MessageType::AgentInfo, agent_info_payload},
+            out_wire, encode_error);
     };
     const auto publish_agent_info = [&]() {
+        std::string wire;
         std::string publish_error;
+        if (!agent_info_wire(wire, publish_error)) {
+            SPDLOG_ERROR("编码 AgentInfo 失败: {}", publish_error);
+            return false;
+        }
         std::lock_guard<std::mutex> lock(g_send_mutex);
-        if (!session.put(std::string(plane::common::topic_sendToAll), agent_info_wire(), publish_error)) {
+        if (!session.put(std::string(plane::common::topic_sendToAll), wire, publish_error)) {
             SPDLOG_ERROR("发布 AgentInfo 失败: {}", publish_error);
             return false;
         }
@@ -716,8 +774,7 @@ int main(int argc, char** argv) {
                         query_error = "AgentInfo 查询地址不匹配";
                         return false;
                     }
-                    reply = agent_info_wire();
-                    return true;
+                    return agent_info_wire(reply, query_error);
                 },
                 error) ||
             !session.subscribe_liveliness(plane::communication::plane_liveliness_key("*"), on_liveliness, error) ||
@@ -740,6 +797,12 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(options.control_settle_ms));
     }
 
+    // 缓存状态必须先于 radar_cleanup 声明，确保早退栈展开时先 join radar_thread 再析构缓存与互斥锁。
+    std::mutex radar_cache_mutex;
+    std::condition_variable radar_cache_cv;
+    bool radar_forward_enabled = (options.radar_cache_frames == 0);
+    std::unordered_map<std::string, std::deque<plane::common::GcsTarget>> radar_cache;
+    std::unordered_map<std::string, std::int64_t> radar_last_ts;
     std::atomic<bool> radar_running{false};
     int radar_socket = -1;
     std::thread radar_thread;
@@ -758,13 +821,9 @@ int main(int argc, char** argv) {
         }
         ~RadarCleanup() { stop(); }
     } radar_cleanup{radar_running, radar_socket, radar_thread};
-    std::mutex radar_cache_mutex;
-    std::condition_variable radar_cache_cv;
-    bool radar_forward_enabled = (options.radar_cache_frames == 0);
-    std::unordered_map<std::string, std::deque<plane::common::GcsTarget>> radar_cache;
-    std::unordered_map<std::string, std::int64_t> radar_last_ts;
     if (options.radar_udp_enabled) {
-        if (options.radar_port <= 0 || options.radar_port > 65535 || options.friendly_match_max_distance_m <= 0.0 ||
+        if (options.radar_port <= 0 || options.radar_port > 65535 ||
+            !std::isfinite(options.friendly_match_max_distance_m) || options.friendly_match_max_distance_m <= 0.0 ||
             options.friendly_state_timeout_ms <= 0) {
             SPDLOG_ERROR("雷达 UDP 或友机过滤参数非法");
             return 2;
@@ -776,20 +835,26 @@ int main(int argc, char** argv) {
         }
         timeval timeout{};
         timeout.tv_usec = 200000;
-        ::setsockopt(radar_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        if (::setsockopt(radar_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+            SPDLOG_ERROR("设置雷达 UDP SO_RCVTIMEO 失败: {}", std::strerror(errno));
+            return 2;
+        }
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_port = htons(static_cast<std::uint16_t>(options.radar_port));
-        if (::inet_pton(AF_INET, options.radar_bind.c_str(), &address.sin_addr) != 1 ||
-            ::bind(radar_socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+        if (::inet_pton(AF_INET, options.radar_bind.c_str(), &address.sin_addr) != 1) {
+            SPDLOG_ERROR("雷达 UDP 绑定地址非法: {}", options.radar_bind);
+            return 2;
+        }
+        if (::bind(radar_socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
             SPDLOG_ERROR("绑定雷达 UDP {}:{} 失败: {}", options.radar_bind, options.radar_port, std::strerror(errno));
-            ::close(radar_socket);
             return 2;
         }
         radar_running = true;
         radar_thread = std::thread([&]() {
             std::vector<char> buffer(65536);
             std::int64_t last_warning_ms = 0;
+            std::int64_t last_send_error_ms = 0;
             std::int64_t last_statistics_ms = 0;
             const auto log_statistics_if_needed = [&](std::int64_t now_ms) {
                 if (now_ms - last_statistics_ms < 5000) return;
@@ -810,7 +875,7 @@ int main(int argc, char** argv) {
                 std::vector<plane::common::GcsTarget> targets;
                 std::string filter_error;
                 const std::string payload(buffer.data(), static_cast<std::size_t>(received));
-                if (!radar_filter.process_scan(payload, unix_now_ms(), targets, filter_error)) {
+                if (!radar_filter.process_scan(payload, unix_now_ms(), targets, filter_error, mono_now_ms())) {
                     if (filter_error.rfind("忽略非 radar_tracks 报文", 0) == 0) {
                         SPDLOG_DEBUG("{}", filter_error);
                         log_statistics_if_needed(unix_now_ms());
@@ -831,31 +896,40 @@ int main(int argc, char** argv) {
                 bool forward_now = true;
                 {
                     std::lock_guard<std::mutex> cache_lock(radar_cache_mutex);
-                    for (const auto& target : targets) {
-                        const auto last_it = radar_last_ts.find(target.trackId);
-                        if (last_it != radar_last_ts.end() && target.timestamp_ms <= last_it->second) {
-                            continue;
-                        }
-                        radar_last_ts[target.trackId] = target.timestamp_ms;
-                        auto& queue = radar_cache[target.trackId];
-                        queue.push_back(target);
-                        if (queue.size() > plane::common::kTaskTargetHistoryMaxFrames) {
-                            queue.pop_front();
+                    forward_now = radar_forward_enabled;
+                    if (!forward_now && options.radar_cache_frames > 0) {
+                        for (const auto& target : targets) {
+                            const auto last_it = radar_last_ts.find(target.trackId);
+                            if (last_it != radar_last_ts.end() && target.timestamp_ms <= last_it->second) {
+                                continue;
+                            }
+                            radar_last_ts[target.trackId] = target.timestamp_ms;
+                            auto& queue = radar_cache[target.trackId];
+                            queue.push_back(target);
+                            if (queue.size() > plane::common::kTaskTargetHistoryMaxFrames) {
+                                queue.pop_front();
+                            }
                         }
                     }
-                    forward_now = radar_forward_enabled;
                 }
-                radar_cache_cv.notify_all();
-                if (forward_now) {
+                if (!forward_now) {
+                    radar_cache_cv.notify_all();
+                } else {
                     for (const auto& target : targets) {
-                        try {
-                            const std::string message_id = options.sender_id + "-radar-" + std::to_string(++sequence);
-                            send_wire(session, "sendToPlane/" + options.plane_id,
-                                      build_wire(options.sender_id, message_id, "GcsTarget",
-                                                 encode_target_payload(target)));
+                        std::string target_payload;
+                        std::string wire;
+                        std::string send_error;
+                        const std::string message_id = options.sender_id + "-radar-" + std::to_string(++sequence);
+                        if (encode_target_payload(target, target_payload, send_error) &&
+                            build_wire(options.sender_id, message_id, "GcsTarget", target_payload, wire, send_error) &&
+                            send_wire(session, "sendToPlane/" + options.plane_id, wire, send_error)) {
                             radar_target_count.fetch_add(1);
-                        } catch (const std::exception& exception) {
-                            SPDLOG_ERROR("雷达靶机数据发送失败: {}", exception.what());
+                        } else {
+                            const std::int64_t now = mono_now_ms();
+                            if (now - last_send_error_ms >= 1000) {
+                                last_send_error_ms = now;
+                                SPDLOG_ERROR("雷达靶机数据发送失败: {}", send_error);
+                            }
                         }
                     }
                 }
@@ -880,21 +954,23 @@ int main(int argc, char** argv) {
         SPDLOG_INFO("AgentInfo 查询成功: {}", reply.payload);
     }
 
-    std::signal(SIGINT, handle_stop_signal);
-    std::signal(SIGTERM, handle_stop_signal);
     const std::string pod_id_prefix = options.sender_id + "-pod-" + std::to_string(unix_now_ms()) + "-" +
                                       std::to_string(::getpid()) + "-";
-    const auto send_pod = [&](const plane::common::PodCommand& command) {
+    const auto send_pod = [&](const plane::common::PodCommand& command, std::string& out_id, std::string& pod_error) {
         std::string payload;
-        std::string error;
-        if (!plane::communication::to_payload(command, payload, error)) {
-            throw std::runtime_error(error);
+        if (!plane::communication::to_payload(command, payload, pod_error)) {
+            return false;
         }
         const std::string id = pod_id_prefix + std::to_string(++sequence);
-        send_wire(session, "sendToPlane/" + options.plane_id,
-                  plane::communication::encode_envelope(
-                      {options.sender_id, id, plane::common::MessageType::PodCommand, std::move(payload)}));
-        return id;
+        std::string wire;
+        if (!plane::communication::encode_envelope(
+                {options.sender_id, id, plane::common::MessageType::PodCommand, std::move(payload)}, wire,
+                pod_error) ||
+            !send_wire(session, "sendToPlane/" + options.plane_id, wire, pod_error)) {
+            return false;
+        }
+        out_id = id;
+        return true;
     };
 
     bool all_acked = true;
@@ -905,40 +981,54 @@ int main(int argc, char** argv) {
     int synthetic_next_index = 0;
     for (const auto& action : options.actions) {
         if (g_stop_requested != 0) return 1;
-        if (g_stop_requested != 0) break;
         if (action.kind == ActionKind::PodCommand) {
-            try {
-                if (action.pod.type == plane::common::PodCommandType::SetRate) {
-                    SPDLOG_INFO("开始发送吊舱速度: pitchRate_deg_s={:.2f} yawRate_deg_s={:.2f}",
-                                plane::core::normalize_log_zero(action.pod.pitchRate_deg_s, 2),
-                                plane::core::normalize_log_zero(action.pod.yawRate_deg_s, 2));
-                    auto next = std::chrono::steady_clock::now();
-                    const auto end = next + action.pod_rate_duration;
-                    do {
-                        send_pod(action.pod);
-                        next += std::chrono::milliseconds(100);
-                        if (next <= std::chrono::steady_clock::now()) {
-                            next = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-                        }
-                        std::this_thread::sleep_until(std::min(end, next));
-                    } while (g_stop_requested == 0 && std::chrono::steady_clock::now() < end);
+            std::string pod_error;
+            std::string message_id;
+            if (action.pod.type == plane::common::PodCommandType::SetRate) {
+                SPDLOG_INFO("开始发送吊舱速度: pitchRate_deg_s={:.2f} yawRate_deg_s={:.2f}",
+                            plane::core::normalize_log_zero(action.pod.pitchRate_deg_s, 2),
+                            plane::core::normalize_log_zero(action.pod.yawRate_deg_s, 2));
+                auto next = std::chrono::steady_clock::now();
+                const auto end = next + action.pod_rate_duration;
+                bool rate_ok = true;
+                do {
+                    if (!send_pod(action.pod, message_id, pod_error)) {
+                        SPDLOG_ERROR("吊舱指令发送失败: {}", pod_error);
+                        all_acked = false;
+                        rate_ok = false;
+                        break;
+                    }
+                    next += std::chrono::milliseconds(100);
+                    if (next <= std::chrono::steady_clock::now()) {
+                        next = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                    }
+                    std::this_thread::sleep_until(std::min(end, next));
+                } while (g_stop_requested == 0 && std::chrono::steady_clock::now() < end);
+                if (rate_ok) {
                     if (action.pod_release) {
-                        send_pod(plane::common::PodCommand{plane::common::PodCommandType::SetRate});
-                        SPDLOG_INFO("已发送吊舱松手双零速度");
+                        if (!send_pod(plane::common::PodCommand{plane::common::PodCommandType::SetRate}, message_id,
+                                      pod_error)) {
+                            SPDLOG_ERROR("吊舱松手双零速度发送失败: {}", pod_error);
+                            all_acked = false;
+                        } else {
+                            SPDLOG_INFO("已发送吊舱松手双零速度");
+                        }
                     } else {
                         SPDLOG_INFO("吊舱速度已停发，等待机载超时停车");
                     }
+                }
+            } else {
+                if (!send_pod(action.pod, message_id, pod_error)) {
+                    SPDLOG_ERROR("吊舱指令发送失败: {}", pod_error);
+                    all_acked = false;
                 } else {
-                    const std::string message_id = send_pod(action.pod);
                     std::unique_lock<std::mutex> lock(mutex);
                     const bool acked = cv.wait_for(lock, std::chrono::milliseconds(options.ack_timeout_ms),
                                                    [&]() { return acked_ids.count(message_id) > 0; });
+                    acked_ids.erase(message_id);
                     SPDLOG_INFO("PodCommand 接收确认: messageId={} {}", message_id, acked ? "成功" : "超时");
                     all_acked = all_acked && acked;
                 }
-            } catch (const std::exception& exception) {
-                SPDLOG_ERROR("吊舱指令发送失败: {}", exception.what());
-                all_acked = false;
             }
             continue;
         }
@@ -988,6 +1078,12 @@ int main(int argc, char** argv) {
                     const auto deadline = std::chrono::steady_clock::now() +
                                           std::chrono::milliseconds(options.radar_cache_timeout_ms);
                     std::unique_lock<std::mutex> cache_lock(radar_cache_mutex);
+                    if (radar_forward_enabled) {
+                        // 多次下发 Start 时重新进入缓存收集态，避免因 radar_forward_enabled=true 永久死等。
+                        radar_forward_enabled = false;
+                        radar_cache.clear();
+                        radar_last_ts.clear();
+                    }
                     const auto ready = [&]() -> bool {
                         if (!task_target_track_id.empty()) {
                             const auto it = radar_cache.find(task_target_track_id);
@@ -1062,39 +1158,70 @@ int main(int argc, char** argv) {
                                          {"taskAction", action.task_action}}
                               .dump();
             }
-            send_typed(session, options, type, payload, message_id);
+            std::string send_error;
+            if (!send_typed(session, options, type, payload, message_id, send_error)) {
+                SPDLOG_ERROR("{} {} 发送失败: {}", type, action.type, send_error);
+                return 2;
+            }
             std::unique_lock<std::mutex> lock(mutex);
             const bool acked = cv.wait_for(lock, std::chrono::milliseconds(options.ack_timeout_ms),
                                            [&]() { return acked_ids.count(message_id) > 0; });
+            acked_ids.erase(message_id);
             SPDLOG_INFO("{} {} 确认结果: {}", type, action.type, acked ? "成功" : "失败");
             all_acked = all_acked && acked;
             if (enable_radar_forward_after_ack && acked) {
-                std::vector<plane::common::GcsTarget> backlog;
-                {
-                    std::lock_guard<std::mutex> cache_lock(radar_cache_mutex);
-                    radar_forward_enabled = true;
-                    const auto it = radar_cache.find(cached_radar_track_id);
-                    if (it != radar_cache.end()) {
-                        for (const auto& cached_target : it->second) {
-                            if (cached_target.timestamp_ms > cached_radar_last_ts) {
-                                backlog.push_back(cached_target);
+                // 先在关闭实时转发的状态下排空积压帧，再打开 radar_forward_enabled 避免乱序。
+                std::int64_t flushed_ts = cached_radar_last_ts;
+                while (g_stop_requested == 0) {
+                    std::vector<plane::common::GcsTarget> backlog;
+                    {
+                        std::lock_guard<std::mutex> cache_lock(radar_cache_mutex);
+                        const auto it = radar_cache.find(cached_radar_track_id);
+                        if (it != radar_cache.end()) {
+                            for (const auto& cached_target : it->second) {
+                                if (cached_target.timestamp_ms > flushed_ts) {
+                                    backlog.push_back(cached_target);
+                                }
                             }
                         }
+                        if (backlog.empty()) {
+                            radar_forward_enabled = true;
+                            radar_cache.clear();
+                            radar_last_ts.clear();
+                            break;
+                        }
                     }
-                }
-                for (const auto& target : backlog) {
-                    const std::string target_msg_id = options.sender_id + "-radar-" + std::to_string(++sequence);
-                    send_wire(session, "sendToPlane/" + options.plane_id,
-                              build_wire(options.sender_id, target_msg_id, "GcsTarget", encode_target_payload(target)));
-                    radar_target_count.fetch_add(1);
+                    for (const auto& target : backlog) {
+                        if (g_stop_requested != 0) {
+                            break;
+                        }
+                        std::string target_payload;
+                        std::string wire;
+                        std::string target_error;
+                        const std::string target_msg_id = options.sender_id + "-radar-" + std::to_string(++sequence);
+                        if (encode_target_payload(target, target_payload, target_error) &&
+                            build_wire(options.sender_id, target_msg_id, "GcsTarget", target_payload, wire,
+                                       target_error) &&
+                            send_wire(session, "sendToPlane/" + options.plane_id, wire, target_error)) {
+                            radar_target_count.fetch_add(1);
+                        } else {
+                            SPDLOG_ERROR("雷达积压靶机发送失败: {}", target_error);
+                        }
+                        flushed_ts = target.timestamp_ms;
+                    }
                 }
             }
             continue;
         }
-        send_typed(session, options, type, payload, message_id);
+        std::string send_error;
+        if (!send_typed(session, options, type, payload, message_id, send_error)) {
+            SPDLOG_ERROR("{} {} 发送失败: {}", type, action.type, send_error);
+            return 2;
+        }
         std::unique_lock<std::mutex> lock(mutex);
         const bool acked = cv.wait_for(lock, std::chrono::milliseconds(options.ack_timeout_ms),
                                        [&]() { return acked_ids.count(message_id) > 0; });
+        acked_ids.erase(message_id);
         SPDLOG_INFO("{} {} 确认结果: {}", type, action.type, acked ? "成功" : "失败");
         if (!self_check) {
             all_acked = all_acked && acked;
@@ -1130,8 +1257,15 @@ int main(int argc, char** argv) {
                 {30.0 + 0.0001 * sample_index, 120.0, 50.0F, 60.0F},
                 first_timestamp_ms + static_cast<std::int64_t>(i) * step_ms};
             const std::string message_id = options.gcs_target_id + "-" + std::to_string(++sequence);
-            send_wire(session, "sendToPlane/" + options.plane_id,
-                      build_wire(options.sender_id, message_id, "GcsTarget", encode_target_payload(target)));
+            std::string target_payload;
+            std::string wire;
+            std::string target_error;
+            if (!encode_target_payload(target, target_payload, target_error) ||
+                !build_wire(options.sender_id, message_id, "GcsTarget", target_payload, wire, target_error) ||
+                !send_wire(session, "sendToPlane/" + options.plane_id, wire, target_error)) {
+                SPDLOG_ERROR("发送 GCS 目标失败: {}", target_error);
+                return 2;
+            }
         }
         SPDLOG_INFO("已发送 GCS 目标: trackId={} gcs_target_repeat={}", options.gcs_target_id,
                     options.gcs_target_repeat);
@@ -1139,18 +1273,31 @@ int main(int argc, char** argv) {
 
     for (const auto& [key, value] : options.send_params) {
         double numeric = 0.0;
+        std::size_t consumed = 0;
         try {
-            numeric = std::stod(value);
-        } catch (const std::exception&) {
-            SPDLOG_WARN("忽略非法系统参数: {}={}", key, value);
-            continue;
+            numeric = std::stod(value, &consumed);
+        } catch (const std::invalid_argument&) {
+            SPDLOG_ERROR("非法系统参数: {}={}", key, value);
+            return 2;
+        } catch (const std::out_of_range&) {
+            SPDLOG_ERROR("非法系统参数: {}={}", key, value);
+            return 2;
+        }
+        if (consumed != value.size() || !std::isfinite(numeric)) {
+            SPDLOG_ERROR("非法系统参数: {}={}", key, value);
+            return 2;
         }
         nlohmann::json payload = nlohmann::json::object();
         const std::string wire_key = (key == "safe_height_m") ? "safeHeight_m" : key;
         payload[wire_key] = numeric;
         const std::string message_id = options.sender_id + "-param-" + std::to_string(++sequence);
-        send_wire(session, "sendToPlane/" + options.plane_id,
-                  build_wire(options.sender_id, message_id, "SystemParam", payload.dump()));
+        std::string wire;
+        std::string param_error;
+        if (!build_wire(options.sender_id, message_id, "SystemParam", payload.dump(), wire, param_error) ||
+            !send_wire(session, "sendToPlane/" + options.plane_id, wire, param_error)) {
+            SPDLOG_ERROR("发送系统参数失败: {}", param_error);
+            return 2;
+        }
     }
     if (!options.send_params.empty()) {
         SPDLOG_INFO("已发送系统参数: {} 条", options.send_params.size());
@@ -1165,8 +1312,13 @@ int main(int argc, char** argv) {
             {"flightMode", "AUTO.MISSION"},
             {"fcLinkState", "connected"}};
         const std::string message_id = options.peer_plane_id + "-" + std::to_string(++sequence);
-        send_wire(session, std::string(plane::common::topic_sendToAll),
-                  build_wire(options.peer_plane_id, message_id, "VehicleState", payload.dump()));
+        std::string wire;
+        std::string peer_error;
+        if (!build_wire(options.peer_plane_id, message_id, "VehicleState", payload.dump(), wire, peer_error) ||
+            !send_wire(session, std::string(plane::common::topic_sendToAll), wire, peer_error)) {
+            SPDLOG_ERROR("发送友机状态失败: {}", peer_error);
+            return 2;
+        }
         SPDLOG_INFO("已发送友机状态: planeId={}", options.peer_plane_id);
     }
 
