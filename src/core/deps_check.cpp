@@ -15,6 +15,7 @@
 #include <zenoh/api.hxx>
 
 #include "algorithm/e2e_alg.h"
+#include "algorithm/terminal_alg.h"
 
 namespace plane::core {
 namespace {
@@ -45,10 +46,13 @@ int run_deps_check() {
     static_cast<void>(zenoh_config);
 
     const char* e2e_ok_name = plane::algorithm::e2e_error_name(plane::algorithm::E2eError::Ok);
+    plane::algorithm::TerminalAlgorithm terminal_algorithm;
+    static_cast<void>(terminal_algorithm);
 
     SPDLOG_INFO(
         "依赖检查通过: magic_enum_status={} nlohmann_version={} fmt_version={} spdlog_version={} "
-        "BehaviorTree_version={} asio_version={} geographic_distance_test_m={:.1f} e2e_alg_status={}",
+        "BehaviorTree_version={} asio_version={} geographic_distance_test_m={:.1f} e2e_alg_status={} "
+        "terminal_alg_status=Ok",
         state, NLOHMANN_JSON_VERSION_MAJOR, FMT_VERSION, SPDLOG_VERSION, BT::LibraryVersionString(), ASIO_VERSION,
         distance_m, e2e_ok_name ? e2e_ok_name : "Unknown");
     return 0;

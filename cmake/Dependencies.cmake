@@ -21,6 +21,12 @@ set(PLANE_E2E_ALG_CONFIG_DIR
 set(PLANE_E2E_ALG_MODELS_DIR
     "${CMAKE_SOURCE_DIR}/../algorithm/e2e_alg/models"
     CACHE PATH "端到端反无算法权重模型目录")
+set(PLANE_TERMINAL_ALG_LIBRARY
+    "${CMAKE_SOURCE_DIR}/../algorithm/terminal_alg/build/libterminal_alg.so"
+    CACHE FILEPATH "机载末制导算法 aarch64 动态库")
+set(PLANE_TERMINAL_ALG_CONFIG_DIR
+    "${CMAKE_SOURCE_DIR}/../algorithm/terminal_alg/config"
+    CACHE PATH "机载末制导算法分档 INI 配置目录（含 terminal_strapdown.ini 与 terminal_two_axis_gimbal.ini）")
 set(_plane_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
 if(NOT _plane_target_arch MATCHES "^(aarch64|arm64|ARM64)$")
   if(CMAKE_CXX_COMPILER_TARGET MATCHES "^(aarch64|arm64|ARM64)")
@@ -144,6 +150,21 @@ set_target_properties(plane_e2e_alg PROPERTIES
 # 端到端算法公共接口同样仅由 common_include 提供，禁止引用算法源码私有头。
 target_link_libraries(plane_e2e_alg INTERFACE plane_common_include)
 
+if(NOT EXISTS "${PLANE_TERMINAL_ALG_LIBRARY}")
+  message(FATAL_ERROR "缺少机载末制导算法库: ${PLANE_TERMINAL_ALG_LIBRARY}")
+endif()
+if(NOT EXISTS "${PLANE_TERMINAL_ALG_CONFIG_DIR}/terminal_strapdown.ini")
+  message(FATAL_ERROR "缺少机载末制导捷联配置文件: ${PLANE_TERMINAL_ALG_CONFIG_DIR}/terminal_strapdown.ini")
+endif()
+if(NOT EXISTS "${PLANE_TERMINAL_ALG_CONFIG_DIR}/terminal_two_axis_gimbal.ini")
+  message(FATAL_ERROR "缺少机载末制导两轴平台配置文件: ${PLANE_TERMINAL_ALG_CONFIG_DIR}/terminal_two_axis_gimbal.ini")
+endif()
+add_library(plane_terminal_alg SHARED IMPORTED GLOBAL)
+set_target_properties(plane_terminal_alg PROPERTIES
+  IMPORTED_LOCATION "${PLANE_TERMINAL_ALG_LIBRARY}")
+# 机载末制导算法公共接口仅由 common_include 提供，禁止引用算法源码私有头。
+target_link_libraries(plane_terminal_alg INTERFACE plane_common_include)
+
 add_library(plane_deps INTERFACE)
 target_link_libraries(plane_deps INTERFACE
   fmt::fmt
@@ -168,6 +189,7 @@ add_library(plane::magic_enum ALIAS plane_magic_enum)
 add_library(plane::nlohmann_json ALIAS plane_nlohmann_json)
 add_library(plane::midcourse_alg ALIAS plane_midcourse_alg)
 add_library(plane::e2e_alg ALIAS plane_e2e_alg)
+add_library(plane::terminal_alg ALIAS plane_terminal_alg)
 
 foreach(_target fmt::fmt spdlog::spdlog GeographicLib::GeographicLib MAVSDK::mavsdk
                 zenohc::lib zenohcxx::zenohc)
@@ -199,6 +221,7 @@ endif()
 
 get_filename_component(_plane_midcourse_alg_dir "${PLANE_MIDCOURSE_ALG_LIBRARY}" DIRECTORY)
 get_filename_component(_plane_e2e_alg_dir "${PLANE_E2E_ALG_LIBRARY}" DIRECTORY)
+get_filename_component(_plane_terminal_alg_dir "${PLANE_TERMINAL_ALG_LIBRARY}" DIRECTORY)
 set(_plane_bundle_lib_dir_list
   "${PLANE_3RDPARTY_DIR}/fmt/12.2.0/${PLANE_PLATFORM_DIR}/lib"
   "${PLANE_3RDPARTY_DIR}/spdlog/v1.17.0/${PLANE_PLATFORM_DIR}/lib"
@@ -208,5 +231,6 @@ set(_plane_bundle_lib_dir_list
   "${PLANE_3RDPARTY_DIR}/behaviortree/4.10.0/${PLANE_PLATFORM_DIR}/lib"
   "${_plane_midcourse_alg_dir}"
   "${_plane_e2e_alg_dir}"
+  "${_plane_terminal_alg_dir}"
 )
 list(JOIN _plane_bundle_lib_dir_list ":" PLANE_BUNDLE_LIB_DIRS)

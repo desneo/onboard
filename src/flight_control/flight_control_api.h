@@ -160,6 +160,11 @@ class FlightControlApi {
         error = "飞控不支持机体角速率推力控制";
         return false;
     }
+    /// 直接向飞控下发 NED 惯性加速度（不含重力补偿，由调用方高频独占直发，后台 offboard_loop 不重复重发）。
+    virtual bool set_acceleration_ned(const plane::common::AccelerationCommand&, std::string& error) {
+        error = "飞控不支持 NED 加速度控制";
+        return false;
+    }
     /// 返回飞控连接建立后预先读取的 PX4 飞控系统参数；本调用不访问 PX4。
     virtual bool get_cached_flight_control_params(FlightControlParams& params, std::string& error) const = 0;
     virtual std::optional<TerminalGuidanceStatus> terminal_guidance_status() const { return std::nullopt; }

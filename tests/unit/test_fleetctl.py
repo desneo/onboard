@@ -231,6 +231,12 @@ class FleetCtlTest(unittest.TestCase):
         (bundle / fleetctl.DEFAULT_MIDCOURSE_CONFIG).write_text(
             "[midcourse_algorithm]\ncontrol_output_mode = Velocity\n", encoding="utf-8"
         )
+        (bundle / fleetctl.DEFAULT_TERMINAL_CONFIG_DIR / fleetctl.TERMINAL_STRAPDOWN_INI).write_text(
+            "[terminal_algorithm]\nseeker_type = strapdown\n", encoding="utf-8"
+        )
+        (bundle / fleetctl.DEFAULT_TERMINAL_CONFIG_DIR / fleetctl.TERMINAL_GIMBAL_INI).write_text(
+            "[terminal_algorithm]\nseeker_type = two_axis_gimbal\n", encoding="utf-8"
+        )
         return bundle
 
     def local_remote(self, addresses):
@@ -432,6 +438,12 @@ class FleetCtlTest(unittest.TestCase):
             self.assertIn("config/zenoh.json5", fleetctl.bundle_problems(bundle))
             (bundle / fleetctl.DEFAULT_MIDCOURSE_CONFIG).unlink()
             self.assertIn(fleetctl.DEFAULT_MIDCOURSE_CONFIG, fleetctl.bundle_problems(bundle))
+            strapdown_rel = f"{fleetctl.DEFAULT_TERMINAL_CONFIG_DIR}/{fleetctl.TERMINAL_STRAPDOWN_INI}"
+            gimbal_rel = f"{fleetctl.DEFAULT_TERMINAL_CONFIG_DIR}/{fleetctl.TERMINAL_GIMBAL_INI}"
+            (bundle / strapdown_rel).unlink()
+            self.assertIn(strapdown_rel, fleetctl.bundle_problems(bundle))
+            (bundle / gimbal_rel).unlink()
+            self.assertIn(gimbal_rel, fleetctl.bundle_problems(bundle))
             (bundle / "lib/test.so").unlink()
             self.assertIn("lib/（为空）", fleetctl.bundle_problems(bundle))
 
@@ -999,6 +1011,11 @@ class FleetCtlTest(unittest.TestCase):
             (bundle / fleetctl.DEFAULT_MIDCOURSE_CONFIG).write_text(
                 midcourse_ini.read_text(encoding="utf-8"), encoding="utf-8"
             )
+            terminal_cfg_dir = ROOT.parent / "algorithm" / "terminal_alg" / "config"
+            for ini_name in (fleetctl.TERMINAL_STRAPDOWN_INI, fleetctl.TERMINAL_GIMBAL_INI):
+                (bundle / fleetctl.DEFAULT_TERMINAL_CONFIG_DIR / ini_name).write_text(
+                    (terminal_cfg_dir / ini_name).read_text(encoding="utf-8"), encoding="utf-8"
+                )
             e2e_config = ROOT.parent / "algorithm" / "e2e_alg" / "config" / "e2e.json"
             (bundle / fleetctl.DEFAULT_E2E_CONFIG).parent.mkdir(parents=True)
             (bundle / fleetctl.DEFAULT_E2E_CONFIG).write_text(e2e_config.read_text(encoding="utf-8"), encoding="utf-8")
@@ -1736,6 +1753,59 @@ class FleetCtlTest(unittest.TestCase):
                 self.assertEqual(fleetctl.command_verify(verify_args, config, remote), 0)
             report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
             self.assertEqual(report["endpoints"]["flight_urls"], ["udpout://192.168.1.56:14580"])
+
+    def test_midcourse_terminal_bundle_validation(self):
+        plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
+        remote = self.local_remote({plane.host})
+        main = (
+            "[system]\nsafe_height_m = 20\nlog_dir = logs\n"
+            "[camera]\npod_state_report_hz = 7\n"
+            "[anti-uav]\nguidance_mode = midcourse_terminal\n"
+            "[terminal_alg]\nconfig_dir = lib\n"
+        )
+        strapdown_rel = f"{fleetctl.DEFAULT_TERMINAL_CONFIG_DIR}/{fleetctl.TERMINAL_STRAPDOWN_INI}"
+        gimbal_rel = f"{fleetctl.DEFAULT_TERMINAL_CONFIG_DIR}/{fleetctl.TERMINAL_GIMBAL_INI}"
+        d75_profile = (
+            f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = udpout://192.168.1.56:14580\n"
+            "pod_model = aisheng-d75\npod_video_url = rtsp://pod/live\n"
+            "pod_control_url = tcp://192.168.1.56:8001\npod_status_forward_enabled = false\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="fleet terminal bundle ") as directory:
+            # 1. 捷联机型路由校验 terminal_strapdown.ini
+            bundle = self.write_bundle(directory, plane, main=main)
+            self.assertEqual(fleetctl.bundle_problems(bundle), [])
+            config = fleetctl.read_bundle_config(plane, remote, bundle)
+            self.assertEqual(config.get("anti-uav", "guidance_mode"), "midcourse_terminal")
+
+            (bundle / strapdown_rel).write_text("[other]\nx = 1\n", encoding="utf-8")
+            with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[terminal_algorithm\\] 章节"):
+                fleetctl.read_bundle_config(plane, remote, bundle)
+
+            # 2. D75 平台机型路由校验 terminal_two_axis_gimbal.ini
+            (bundle / strapdown_rel).write_text("[terminal_algorithm]\nseeker_type = strapdown\n", encoding="utf-8")
+            (bundle / "config/profiles/site.ini").write_text(d75_profile, encoding="utf-8")
+            config = fleetctl.read_bundle_config(plane, remote, bundle)
+            self.assertEqual(config.get("camera", "pod_model"), "aisheng-d75")
+
+            (bundle / gimbal_rel).write_text("[other]\nx = 1\n", encoding="utf-8")
+            with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[terminal_algorithm\\] 章节"):
+                fleetctl.read_bundle_config(plane, remote, bundle)
+
+            # 3. 禁止旧键 terminal_alg.algorithm_config_file
+            plane_cfg_text = (bundle / fleetctl.PLANE_CONFIG).read_text(encoding="utf-8")
+            (bundle / fleetctl.PLANE_CONFIG).write_text(
+                plane_cfg_text.replace("config_dir = lib", "algorithm_config_file = lib/terminal_two_axis_gimbal.ini"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(fleetctl.FleetError, "不支持 terminal_alg.algorithm_config_file"):
+                fleetctl.read_bundle_config(plane, remote, bundle)
+
+            # 4. bundle_problems 检查两份分档 INI 缺失
+            (bundle / strapdown_rel).unlink()
+            (bundle / gimbal_rel).unlink()
+            problems = fleetctl.bundle_problems(bundle)
+            self.assertIn(strapdown_rel, problems)
+            self.assertIn(gimbal_rel, problems)
 
 
 if __name__ == "__main__":

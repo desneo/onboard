@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 组装 output/plane 独立运行目录（供 CMake 构建时自动调用）。
-# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs] [midcourse_alg_config] [seeker_config_dir] [e2e_alg_library] [e2e_alg_config_dir] [e2e_alg_models_dir] [package_dir]
+# 用法: bundle_plane.sh <build_dir> <project_root> <midcourse_alg_library> [extra_lib_dirs] [midcourse_alg_config] [seeker_config_dir] [e2e_alg_library] [e2e_alg_config_dir] [e2e_alg_models_dir] [package_dir] [terminal_alg_library] [terminal_alg_config_dir]
 set -euo pipefail
 
 BUILD_DIR="${1:?需要 build 目录}"
@@ -13,9 +13,24 @@ E2E_ALG_LIB="${7:-${ROOT}/../algorithm/e2e_alg/build/libe2e_alg.so}"
 E2E_ALG_CONFIG_DIR="${8:-${ROOT}/../algorithm/e2e_alg/config}"
 E2E_ALG_MODELS_DIR="${9:-${ROOT}/../algorithm/e2e_alg/models}"
 PLANE_DIR="${10:-${ROOT}/output/plane}"
+TERMINAL_ALG_LIB="${11:-${ROOT}/../algorithm/terminal_alg/build/libterminal_alg.so}"
+TERMINAL_ALG_CONFIG_DIR="${12:-$(dirname "${TERMINAL_ALG_LIB}")/../config}"
 
 if [ ! -f "${MIDCOURSE_ALG_CONFIG}" ]; then
   echo "未找到中制导算法配置文件: ${MIDCOURSE_ALG_CONFIG}" >&2
+  exit 1
+fi
+
+if [ ! -f "${TERMINAL_ALG_LIB}" ]; then
+  echo "未找到机载末制导算法库: ${TERMINAL_ALG_LIB}" >&2
+  exit 1
+fi
+if [ ! -f "${TERMINAL_ALG_CONFIG_DIR}/terminal_strapdown.ini" ]; then
+  echo "未找到机载末制导捷联配置文件: ${TERMINAL_ALG_CONFIG_DIR}/terminal_strapdown.ini" >&2
+  exit 1
+fi
+if [ ! -f "${TERMINAL_ALG_CONFIG_DIR}/terminal_two_axis_gimbal.ini" ]; then
+  echo "未找到机载末制导两轴平台配置文件: ${TERMINAL_ALG_CONFIG_DIR}/terminal_two_axis_gimbal.ini" >&2
   exit 1
 fi
 
@@ -123,6 +138,7 @@ if [ -n "${EXTRA_LIB_DIRS}" ]; then
 fi
 append_search_dir "$(dirname "${MIDCOURSE_ALG_LIB}")"
 append_search_dir "$(dirname "${E2E_ALG_LIB}")"
+append_search_dir "$(dirname "${TERMINAL_ALG_LIB}")"
 
 if [ -n "${READELF_BIN}" ]; then
   while IFS= read -r rpath_entry; do
@@ -172,7 +188,7 @@ done
 
 # 交叉编译场景下宿主机 ldd 无法解析目标架构 ELF，补充按 readelf DT_NEEDED 收集私有库。
 if [ -n "${READELF_BIN}" ] && [ "${#SEARCH_DIRS[@]}" -gt 0 ]; then
-  declare -a ELF_QUEUE=("${PLANE_DIR}/plane" "${MIDCOURSE_ALG_LIB}" "${E2E_ALG_LIB}")
+  declare -a ELF_QUEUE=("${PLANE_DIR}/plane" "${MIDCOURSE_ALG_LIB}" "${E2E_ALG_LIB}" "${TERMINAL_ALG_LIB}")
   declare -A SCANNED_ELFS=()
   idx=0
   while [ "${idx}" -lt "${#ELF_QUEUE[@]}" ]; do
@@ -209,6 +225,9 @@ cp -a "${LIB_STAGE}/private/." "${PLANE_DIR}/lib/"
 # 按 SONAME 分发构建时链接的算法库及配套算法参数 INI，保证与公共接口匹配。
 install -m 0644 "${MIDCOURSE_ALG_LIB}" "${PLANE_DIR}/lib/libmidcourse_alg.so"
 install -m 0644 "${MIDCOURSE_ALG_CONFIG}" "${PLANE_DIR}/lib/midcourse_algorithm.ini"
+install -m 0644 "${TERMINAL_ALG_LIB}" "${PLANE_DIR}/lib/libterminal_alg.so"
+install -m 0644 "${TERMINAL_ALG_CONFIG_DIR}/terminal_strapdown.ini" "${PLANE_DIR}/lib/terminal_strapdown.ini"
+install -m 0644 "${TERMINAL_ALG_CONFIG_DIR}/terminal_two_axis_gimbal.ini" "${PLANE_DIR}/lib/terminal_two_axis_gimbal.ini"
 E2E_SONAME=""
 if [ -n "${READELF_BIN}" ]; then
   E2E_SONAME="$(LC_ALL=C "${READELF_BIN}" -d "${E2E_ALG_LIB}" 2>/dev/null \

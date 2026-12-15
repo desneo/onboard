@@ -580,3 +580,11 @@ python3 tools/fleetctl.py test-agent-info --count 1
 7. 板端二进制校验和依赖自检成功，机载保持运行，SITL 环境中验证飞控连接和遥测。
 
 不重启 SITL，除链路状态隔离验证所需的业务报文外不下发任务或飞控动作，不连接或处理视频流。证据保存到 `/tmp/onboard_logs/fleet/<run_id>/agent-info-report.json` 及对应原始日志。
+
+## 14. 机载末制导（`midcourse_terminal`）验证
+
+- **自动化单测**：在 ARM64 板端运行 `onboard_terminal_controller_test`、`config_simulation_test`、`midcourse_controller_test`、`e2e_controller_test` 与宿主机 `python3 -m unittest tests/unit/test_fleetctl.py`，核对：
+  1. 捷联（`jielian_a2416a`）与两轴平台（`aisheng-d75`）后台 `Standby` → `ready` → 交班激活 → `50 Hz` `set_acceleration_ned` 闭环；
+  2. `TargetLost`、`SeekerTimeout`、`terminal_alg.timeout_ms` 超时、`body_rate_valid = false`、未 `ready` 激活及 `seeker_type` 不匹配等异常路径均正确切 `Hold` 并判失败；
+  3. `midcourse_terminal` 模式 `WaitTarget → Midcourse → OnboardTerminal` 全流程交班不断开 Offboard、不发送飞控 `TUNNEL Start/Stop`，且既有 `midcourse`、`midcourse_e2e`、`e2e` 三条打击路径零回归。
+- **板端部署与依赖检查**：全量部署至 `uav1`（`/home/firefly/plane`）后核对 `lib/libterminal_alg.so`、`lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini` 随包到位、`ldd ./plane` 直连 `libterminal_alg.so` 且无 `not found`、`./plane --deps-check` 输出 `terminal_alg_status=Ok`，切换 `guidance_mode = midcourse_terminal`（D75 预置自动命中 `lib/terminal_two_axis_gimbal.ini`）时核对飞控建连后 `ATTITUDE` 遥测请求频率提升至 `attitude_rate_hz=100` 及 D75 SITL 闭环表现。

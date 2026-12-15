@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include "algorithm/terminal_alg.h"
 #include "camera/camera_control_api.h"
 #include "core/config.h"
 #include "core/event_bus.h"
@@ -31,10 +32,19 @@ class MidcourseController {
         std::function<void()> stop_prewarm;
     };
 
+    /// 中制导转机载 terminal_alg 末制导时的后台就绪监测与交班回调（仅 MidcourseTerminal 模式使用）。
+    struct OnboardTerminalHooks {
+        std::function<bool(std::string& error)> begin_standby;
+        std::function<bool(std::string& error)> poll_healthy;
+        std::function<plane::algorithm::TerminalStatus()> latest_status;
+        std::function<void()> stop_standby;
+    };
+
     MidcourseController(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
                         plane::flight_control::FlightControlApi& flight_control,
                         plane::state::StateStoreApi& state_store, plane::target::TargetStoreApi& target_store,
-                        plane::camera::CameraControlApi& camera_control, E2eHandoverHooks e2e_hooks = {});
+                        plane::camera::CameraControlApi& camera_control, E2eHandoverHooks e2e_hooks = {},
+                        OnboardTerminalHooks terminal_hooks = {});
     ~MidcourseController();
 
     void start();

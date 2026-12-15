@@ -570,6 +570,39 @@ int main() {
         config.e2e_config_file != fake_e2e_json) {
         return 78;
     }
+    const std::string fake_terminal_dir = cleanup.seeker_dir + "/terminal_cfg";
+    std::filesystem::create_directories(fake_terminal_dir);
+    {
+        std::ofstream out(fake_terminal_dir + "/terminal_strapdown.ini");
+        out << "[terminal_algorithm]\nseeker_type = strapdown\n";
+    }
+    {
+        std::ofstream out(fake_terminal_dir + "/terminal_two_axis_gimbal.ini");
+        out << "[terminal_algorithm]\nseeker_type = two_axis_gimbal\n";
+    }
+    const std::string valid_midcourse_terminal_extra =
+        "[anti-uav]\nguidance_mode = midcourse_terminal\n[terminal_alg]\nconfig_dir = " +
+        fake_terminal_dir + "\ncontrol_rate_hz = 50\ntimeout_ms = 45000\n";
+    if (!write_main(valid_midcourse_terminal_extra, tree_options) ||
+        !plane::core::load_config(path, config, &first) ||
+        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcourseTerminal ||
+        config.terminal_alg_config_dir != fake_terminal_dir ||
+        config.terminal_alg_config_file != (fake_terminal_dir + "/terminal_strapdown.ini") ||
+        config.terminal_alg_control_rate_hz != 50 || config.terminal_alg_timeout_ms != 45000) {
+        return 83;
+    }
+    if (!write_profile(tcp_aisheng_profile) || !plane::core::load_config(path, config, &first) ||
+        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcourseTerminal ||
+        config.terminal_alg_config_file != (fake_terminal_dir + "/terminal_two_axis_gimbal.ini")) {
+        return 84;
+    }
+    const std::string unsupported_pod_profile =
+        "[uav1]\nboard_ip = 192.168.1.100\nfc_url = udpout://192.168.1.56:14580\n"
+        "pod_model = two_axis\n";
+    if (!write_profile(unsupported_pod_profile) || plane::core::load_config(path, config, &first)) {
+        return 85;
+    }
+    if (!write_profile(uav1)) return 86;
     const std::string valid_e2e_extra = "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = " + fake_e2e_json +
                                         "\nauto_track_distance_m = 180.5\ntimeout_ms = 240000\n"
                                         "terminal_timeout_ms = 45000\noptical_loss_timeout_ms = 1500\n"
@@ -600,6 +633,13 @@ int main() {
              "[e2e]\ncaged_pitch_deg = -100.0\n",
              "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = /nonexistent/path/e2e.json\n",
              "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = /tmp\n",
+             "[terminal_algorithm]\nseeker_type = strapdown\n",
+             "[terminal_alg]\nalgorithm_config_file = lib/terminal_strapdown.ini\n",
+             "[terminal_alg]\nconfig_dir = \n",
+             "[terminal_alg]\nconfig_dir = /nonexistent/terminal_dir\n",
+             "[terminal_alg]\ncontrol_rate_hz = 0\n",
+             "[terminal_alg]\ncontrol_rate_hz = 501\n",
+             "[terminal_alg]\ntimeout_ms = 0\n",
              "[system]\nsafe_height_m = 0\n",
              "[system]\nsafe_height_m = -1\n",
              "[system]\nsafe_height_m = nan\n",

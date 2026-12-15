@@ -22,6 +22,7 @@
 #include "task/nodes/land_node.h"
 #include "task/nodes/midcourse_node.h"
 #include "task/nodes/mission_node.h"
+#include "task/nodes/onboard_terminal_node.h"
 #include "task/nodes/rtl_node.h"
 #include "task/nodes/self_check_node.h"
 #include "task/nodes/stop_motor_node.h"
@@ -61,6 +62,7 @@ TaskExecutionEngine::TaskExecutionEngine(plane::core::EventBus& event_bus, const
       target_store_(target_store),
       camera_control_(camera_control),
       e2e_controller_(config, flight_control, state_store, target_store, camera_control),
+      onboard_terminal_controller_(config, flight_control, camera_control),
       midcourse_controller_(
           event_bus, config, flight_control, state_store, target_store, camera_control,
           MidcourseController::E2eHandoverHooks{
@@ -78,6 +80,16 @@ TaskExecutionEngine::TaskExecutionEngine(plane::core::EventBus& event_bus, const
                   e2e_controller_.handoff_auto_lock(auto_lock_requested);
               },
               /*stop_prewarm=*/[this]() { e2e_controller_.stop(); },
+          },
+          MidcourseController::OnboardTerminalHooks{
+              /*begin_standby=*/[this](std::string& error) {
+                  return onboard_terminal_controller_.begin_standby(error);
+              },
+              /*poll_healthy=*/[this](std::string& error) {
+                  return onboard_terminal_controller_.poll(error) != OnboardTerminalController::Status::Failure;
+              },
+              /*latest_status=*/[this]() { return onboard_terminal_controller_.latest_status(); },
+              /*stop_standby=*/[this]() { onboard_terminal_controller_.stop(); },
           }) {}
 
 TaskExecutionEngine::~TaskExecutionEngine() {
@@ -86,6 +98,7 @@ TaskExecutionEngine::~TaskExecutionEngine() {
         halt_tree_locked();
     }
     midcourse_controller_.shutdown();
+    onboard_terminal_controller_.stop();
     e2e_controller_.stop();
 }
 
@@ -108,6 +121,7 @@ void TaskExecutionEngine::stop() {
         stop_control_locked(true, true);
     }
     midcourse_controller_.shutdown();
+    onboard_terminal_controller_.stop();
     e2e_controller_.stop();
 }
 
@@ -293,6 +307,8 @@ BT::Tree TaskExecutionEngine::build_task_tree(const std::vector<std::string>& no
     factory.registerNodeType<MidcourseNode>("Midcourse", &flight_control_, &state_store_, &config_, &task_context_,
                                             &midcourse_controller_);
     factory.registerNodeType<TerminalGuidanceNode>("TerminalGuidance", &flight_control_, &state_store_, &config_);
+    factory.registerNodeType<OnboardTerminalNode>("OnboardTerminal", &flight_control_, &state_store_, &config_,
+                                                  &onboard_terminal_controller_);
     factory.registerNodeType<E2eNode>("E2e", &flight_control_, &state_store_, &config_, &task_context_,
                                       &e2e_controller_);
 
@@ -487,8 +503,10 @@ void TaskExecutionEngine::tick_loop() {
 }
 
 void TaskExecutionEngine::publish_progress(const ExecutionSnapshot& snapshot, const std::string& node) {
-    if (snapshot.is_task_tree && plane::core::anti_uav_uses_e2e(snapshot.guidance_mode) && node == "E2e") {
-        // 进入 E2e 阶段后允许雷达断更由光学与内部世界模型接续，不再输出 2 秒缺目标刷屏提示。
+    if (snapshot.is_task_tree &&
+        ((plane::core::anti_uav_uses_e2e(snapshot.guidance_mode) && node == "E2e") ||
+         (plane::core::anti_uav_uses_onboard_terminal(snapshot.guidance_mode) && node == "OnboardTerminal"))) {
+        // 进入视觉/端到端末制导阶段后允许雷达断更，不再输出 2 秒缺目标刷屏提示。
         cancel_target_requirement();
     }
     TaskProgress progress;
@@ -548,6 +566,13 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
         flight_control_.clear_offboard();
         return;
     }
+    if (is_task_tree && plane::core::anti_uav_uses_onboard_terminal(guidance_mode)) {
+        midcourse_controller_.stop();
+        onboard_terminal_controller_.stop();
+        camera_control_.set_task_auto_lock_enabled(false);
+        flight_control_.clear_offboard();
+        return;
+    }
     if (is_task_tree) {
         std::string error;
         const auto status_before_stop = flight_control_.terminal_guidance_status();
@@ -600,6 +625,7 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
         return;
     }
     midcourse_controller_.stop();
+    onboard_terminal_controller_.stop();
     e2e_controller_.stop();
     flight_control_.clear_offboard();
 }

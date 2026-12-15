@@ -63,6 +63,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
                                        double current_yaw_deg, std::string& error) override;
     bool set_attitude(const AttitudeSetpoint& setpoint, std::string& error) override;
     bool set_body_rate_thrust(const BodyRateThrustSetpoint& setpoint, std::string& error) override;
+    bool set_acceleration_ned(const plane::common::AccelerationCommand& command, std::string& error) override;
     bool get_cached_flight_control_params(FlightControlParams& params, std::string& error) const override;
     std::optional<TerminalGuidanceStatus> terminal_guidance_status() const override;
     bool start_terminal_guidance(std::uint64_t expected_link_generation, std::string& error) override;
@@ -238,7 +239,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::int64_t last_flight_control_params_attempt_ms_ = 0;
 
     std::mutex offboard_mutex_;
-    enum class OffboardSetpointKind { None, VelocityNed, Attitude, AttitudeRate };
+    enum class OffboardSetpointKind { None, VelocityNed, Attitude, AttitudeRate, AccelerationNed };
     mavsdk::Offboard::VelocityNedYaw velocity_setpoint_;
     std::optional<mavsdk::Offboard::AccelerationNed> acceleration_setpoint_;
     mavsdk::Offboard::Attitude attitude_setpoint_;

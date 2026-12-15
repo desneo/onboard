@@ -37,6 +37,9 @@ PROFILE_DIR = "config/profiles"
 SEEKER_DIR = "config/seekers"
 COMMON_SEEKER_SOURCE_DIR = ROOT.parent / "common" / "config" / "seekers"
 DEFAULT_MIDCOURSE_CONFIG = "lib/midcourse_algorithm.ini"
+DEFAULT_TERMINAL_CONFIG_DIR = "lib"
+TERMINAL_STRAPDOWN_INI = "terminal_strapdown.ini"
+TERMINAL_GIMBAL_INI = "terminal_two_axis_gimbal.ini"
 DEFAULT_E2E_CONFIG = "config/e2e/config/e2e.json"
 SITL_REMOTE_PORT_RANGES = ((14580, 14589), (14280, 14289))
 SERIAL_BAUD_RATES = frozenset(
@@ -421,7 +424,10 @@ def require_local_commands(commands: Iterable[str]) -> None:
 def bundle_problems(bundle: Path) -> list[str]:
     required_files = [
         "plane", "runplane.sh", "stopplane.sh", "install-plane-service.sh", PLANE_CONFIG,
-        "config/zenoh.json5", DEFAULT_MIDCOURSE_CONFIG, DEFAULT_E2E_CONFIG,
+        "config/zenoh.json5", DEFAULT_MIDCOURSE_CONFIG,
+        f"{DEFAULT_TERMINAL_CONFIG_DIR}/{TERMINAL_STRAPDOWN_INI}",
+        f"{DEFAULT_TERMINAL_CONFIG_DIR}/{TERMINAL_GIMBAL_INI}",
+        DEFAULT_E2E_CONFIG,
     ]
     required_files.extend(f"{PROFILE_DIR}/{path.name}" for path in sorted((ROOT / PROFILE_DIR).glob("*.ini")))
     common_seekers = sorted(COMMON_SEEKER_SOURCE_DIR.glob("*.ini"))
@@ -1081,6 +1087,8 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
     validate_deployment_identity(plane, configuration)
     if parser.has_section("midcourse_algorithm"):
         raise FleetError(f"运行包 {PLANE_CONFIG} 不支持 [midcourse_algorithm] 章节，请使用独立算法配置文件")
+    if parser.has_section("terminal_algorithm"):
+        raise FleetError(f"运行包 {PLANE_CONFIG} 不支持 [terminal_algorithm] 章节，请使用独立算法配置文件")
     if parser.has_option("deployment", "gimbal_config_file"):
         raise FleetError(f"运行包 {PLANE_CONFIG} 不支持 deployment.gimbal_config_file，请使用 deployment.seeker_config_dir")
     algorithm_reference = configuration.get("midcourse", "algorithm_config_file", DEFAULT_MIDCOURSE_CONFIG).strip()
@@ -1097,15 +1105,49 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
     if not algorithm_parser.has_section("midcourse_algorithm"):
         raise FleetError("中制导算法参数文件缺少 [midcourse_algorithm] 章节")
     guidance_mode = parser.get("anti-uav", "guidance_mode", fallback="midcourse").strip()
-    if guidance_mode not in {"midcourse", "midcourse_e2e", "e2e"}:
+    if guidance_mode not in {"midcourse", "midcourse_e2e", "midcourse_terminal", "e2e"}:
         raise FleetError(
-            f"运行包 {PLANE_CONFIG} 的 anti-uav.guidance_mode 非法: {guidance_mode}（仅允许 midcourse、midcourse_e2e 或 e2e）"
+            f"运行包 {PLANE_CONFIG} 的 anti-uav.guidance_mode 非法: {guidance_mode}"
+            "（仅允许 midcourse、midcourse_e2e、midcourse_terminal 或 e2e）"
         )
     e2e_config_reference = parser.get("e2e", "config_file", fallback=DEFAULT_E2E_CONFIG).strip()
     if guidance_mode in {"e2e", "midcourse_e2e"} or parser.has_option("e2e", "config_file"):
         if not e2e_config_reference:
             raise FleetError(f"运行包 {PLANE_CONFIG} 的 e2e.config_file 不能为空")
         bundle_config_file(bundle, e2e_config_reference, "e2e.config_file")
+    if parser.has_option("terminal_alg", "algorithm_config_file"):
+        raise FleetError(
+            f"运行包 {PLANE_CONFIG} 不支持 terminal_alg.algorithm_config_file，请使用 terminal_alg.config_dir"
+        )
+    terminal_config_dir = parser.get("terminal_alg", "config_dir", fallback=DEFAULT_TERMINAL_CONFIG_DIR).strip()
+    if guidance_mode == "midcourse_terminal" or parser.has_option("terminal_alg", "config_dir"):
+        if not terminal_config_dir:
+            raise FleetError(f"运行包 {PLANE_CONFIG} 的 terminal_alg.config_dir 不能为空")
+        pod_model = configuration.get("camera", "pod_model")
+        if pod_model == "jielian_a2416a":
+            terminal_candidates = (TERMINAL_STRAPDOWN_INI,)
+        elif pod_model in {"aisheng-d75", "aisheng-d65", "zhongke_d80"}:
+            terminal_candidates = (TERMINAL_GIMBAL_INI,)
+        elif guidance_mode == "midcourse_terminal":
+            raise FleetError(
+                f"运行包 {PLANE_CONFIG} 启用 midcourse_terminal 时不支持该 pod_model: {pod_model or '<空>'}"
+            )
+        else:
+            terminal_candidates = (TERMINAL_STRAPDOWN_INI, TERMINAL_GIMBAL_INI)
+        for ini_name in terminal_candidates:
+            terminal_reference = f"{terminal_config_dir.rstrip('/')}/{ini_name}"
+            terminal_file = bundle_config_file(bundle, terminal_reference, "terminal_alg.config_dir")
+            terminal_parser = configparser.ConfigParser(
+                interpolation=None, delimiters=("=",), inline_comment_prefixes=("#", ";")
+            )
+            try:
+                terminal_parser.read_string(
+                    terminal_file.read_text(encoding="utf-8-sig"), source=str(terminal_file)
+                )
+            except (configparser.Error, OSError, UnicodeError) as exc:
+                raise FleetError(f"读取机载末制导算法参数文件失败: {exc}") from exc
+            if not terminal_parser.has_section("terminal_algorithm"):
+                raise FleetError(f"机载末制导算法参数文件 {terminal_reference} 缺少 [terminal_algorithm] 章节")
     if configuration.get("camera", "pod_model") in {"aisheng-d75", "aisheng-d65", "zhongke_d80"}:
         seeker_dir = configuration.get("deployment", "seeker_config_dir").strip()
         if not seeker_dir:

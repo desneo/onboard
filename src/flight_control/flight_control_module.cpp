@@ -1048,7 +1048,7 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
 
     const int configured_rate_hz = config_.fc_telemetry_rate_hz > 0 ? config_.fc_telemetry_rate_hz : 30;
     const int attitude_rate_hz =
-        plane::core::anti_uav_uses_e2e(config_.anti_uav_guidance_mode)
+        plane::core::anti_uav_uses_high_rate_attitude(config_.anti_uav_guidance_mode)
             ? std::max(configured_rate_hz, 100)
             : configured_rate_hz;
     const double rate_hz = static_cast<double>(configured_rate_hz);
@@ -2190,6 +2190,92 @@ bool FlightControlModule::set_body_rate_thrust(const BodyRateThrustSetpoint& com
         restarting ? "重新启动" : "启动", normalize_log_zero(setpoint.roll_deg_s, 2),
         normalize_log_zero(setpoint.pitch_deg_s, 2), normalize_log_zero(setpoint.yaw_deg_s, 2),
         normalize_log_zero(setpoint.thrust_value, 3));
+    return true;
+}
+
+bool FlightControlModule::set_acceleration_ned(const plane::common::AccelerationCommand& command, std::string& error) {
+    if (!wait_for_control(error)) {
+        return false;
+    }
+    if (command.yaw.mode != plane::common::YawMode::None) {
+        error = "Offboard AccelerationNed 暂不支持航向附加约束模式";
+        report_offboard_error("Offboard AccelerationNed", "Offboard AccelerationNed 设定值未能下发: " + error, true);
+        return false;
+    }
+    const std::array<double, 3> values{command.an_m_s2, command.ae_m_s2, command.ad_m_s2};
+    if (!std::all_of(values.begin(), values.end(), [](double value) {
+            return std::isfinite(value) && std::abs(value) <= std::numeric_limits<float>::max();
+        })) {
+        error = "Offboard AccelerationNed 加速度分量超出有限浮点范围";
+        report_offboard_error("Offboard AccelerationNed", "Offboard AccelerationNed 设定值未能下发: " + error, true);
+        return false;
+    }
+
+    mavsdk::Offboard::AccelerationNed setpoint{};
+    setpoint.north_m_s2 = static_cast<float>(command.an_m_s2);
+    setpoint.east_m_s2 = static_cast<float>(command.ae_m_s2);
+    setpoint.down_m_s2 = static_cast<float>(command.ad_m_s2);
+
+    bool telemetry_offboard = false;
+    {
+        std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+        telemetry_offboard = cache_.flight_mode == mavsdk::Telemetry::FlightMode::Offboard;
+    }
+
+    OffboardHandle handle;
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(offboard_mutex_);
+        if (!offboard_handle_.offboard || !connected_) {
+            error = "飞控未连接";
+        } else {
+            handle = offboard_handle_;
+            gen = offboard_generation_;
+            // 先切换种类再发送首帧加速度，防止 50ms 保活线程用旧速度/姿态设定值覆写交班首帧。
+            offboard_setpoint_kind_ = OffboardSetpointKind::AccelerationNed;
+            acceleration_setpoint_.reset();
+            offboard_handover_ = false;
+        }
+    }
+    if (!handle.offboard) {
+        report_offboard_error("Offboard AccelerationNed", "Offboard AccelerationNed 设定值下发失败: " + error);
+        return false;
+    }
+    diagnostics_.offboard_input_validity(connection_generation_.load(), "Offboard AccelerationNed", true);
+
+    const mavsdk::Offboard::Result result = handle.offboard->set_acceleration_ned(setpoint);
+    report_offboard_result("Offboard AccelerationNed", result);
+    if (result != mavsdk::Offboard::Result::Success) {
+        error = "Offboard AccelerationNed 设定值下发失败: " + result_text(result);
+        return false;
+    }
+
+    const std::int64_t now = now_ms();
+    bool need_start = false;
+    bool restarting = false;
+    {
+        std::lock_guard<std::mutex> lock(offboard_mutex_);
+        if (offboard_generation_ != gen || !connected_) {
+            error = "Offboard 状态已变更";
+            return false;
+        }
+        if (offboard_active_ && telemetry_offboard) {
+            return true;
+        }
+        if (offboard_active_ && now - last_offboard_start_ms_ < kOffboardRestartIntervalMs) {
+            return true;
+        }
+        restarting = offboard_active_;
+        need_start = true;
+    }
+
+    if (need_start && !start_offboard_and_commit(handle, gen, restarting, {}, error)) {
+        return false;
+    }
+    SPDLOG_INFO(
+        "下发飞控指令成功: Offboard 加速度{}（north_m_s2={:.2f} east_m_s2={:.2f} down_m_s2={:.2f}）",
+        restarting ? "重新启动" : "启动", normalize_log_zero(setpoint.north_m_s2, 2),
+        normalize_log_zero(setpoint.east_m_s2, 2), normalize_log_zero(setpoint.down_m_s2, 2));
     return true;
 }
 

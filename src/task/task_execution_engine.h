@@ -22,6 +22,7 @@
 #include "task/midcourse_state_provider.h"
 #include "task/nodes/e2e_controller.h"
 #include "task/nodes/midcourse_controller.h"
+#include "task/nodes/onboard_terminal_controller.h"
 #include "task/suicide_task_context.h"
 #include "task/task_execution_engine_api.h"
 #include "target/target_store_api.h"
@@ -85,6 +86,7 @@ class TaskExecutionEngine final : public plane::core::IModule,
     plane::target::TargetStoreApi& target_store_;
     plane::camera::CameraControlApi& camera_control_;
     E2eController e2e_controller_;
+    OnboardTerminalController onboard_terminal_controller_;
     MidcourseController midcourse_controller_;
 
     // lifecycle_mutex_ 仅串行化 start/start_command/abort/stop，tick_loop 绝不获取该锁。

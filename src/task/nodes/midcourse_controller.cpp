@@ -185,17 +185,22 @@ struct MidcourseController::Impl {
     Impl(plane::core::EventBus& event_bus_value, const plane::core::AppConfig& config_value,
          plane::flight_control::FlightControlApi& flight_control_value, plane::state::StateStoreApi& state_store_value,
          plane::target::TargetStoreApi& target_store_value, plane::camera::CameraControlApi& camera_control_value,
-         E2eHandoverHooks e2e_hooks_value)
+         E2eHandoverHooks e2e_hooks_value, OnboardTerminalHooks terminal_hooks_value)
         : event_bus(event_bus_value),
           config(config_value),
           flight_control(flight_control_value),
           state_store(state_store_value),
           target_store(target_store_value),
           camera_control(camera_control_value),
-          e2e_hooks(std::move(e2e_hooks_value)) {}
+          e2e_hooks(std::move(e2e_hooks_value)),
+          terminal_hooks(std::move(terminal_hooks_value)) {}
 
     bool uses_e2e_terminal() const {
         return config.anti_uav_guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseE2e;
+    }
+
+    bool uses_onboard_terminal() const {
+        return config.anti_uav_guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseTerminal;
     }
 
     void sync_target_filter(bool accepting, const std::string& track_id, std::int64_t last_ts_ms,
@@ -369,6 +374,16 @@ struct MidcourseController::Impl {
             }
             e2e_prewarm_started = true;
         }
+        if (uses_onboard_terminal() && !onboard_terminal_standby_started) {
+            if (!terminal_hooks.begin_standby || !terminal_hooks.poll_healthy || !terminal_hooks.latest_status) {
+                error = "MidcourseTerminal 模式缺少机载末制导后台监测回调";
+                return false;
+            }
+            if (!terminal_hooks.begin_standby(error)) {
+                return false;
+            }
+            onboard_terminal_standby_started = true;
+        }
         if (initialized) {
             return true;
         }
@@ -378,7 +393,7 @@ struct MidcourseController::Impl {
         if (history.size() < required_history_size) {
             return false;
         }
-        if (!uses_e2e_terminal()) {
+        if (!uses_e2e_terminal() && !uses_onboard_terminal()) {
             const auto terminal_status = flight_control.terminal_guidance_status();
             const auto terminal_status_now = std::chrono::steady_clock::now();
             const bool terminal_status_valid =
@@ -585,12 +600,15 @@ struct MidcourseController::Impl {
     plane::target::TargetStoreApi& target_store;
     plane::camera::CameraControlApi& camera_control;
     E2eHandoverHooks e2e_hooks;
+    OnboardTerminalHooks terminal_hooks;
     mutable std::mutex mutex;
     mutable std::mutex target_mutex;
     mutable std::mutex telemetry_mutex;
     bool initialized = false;
     bool e2e_prewarm_started = false;
     bool handed_over_to_e2e = false;
+    bool onboard_terminal_standby_started = false;
+    bool handed_over_to_onboard_terminal = false;
     bool target_update_logged = false;
     bool task_auto_lock_requested = false;
     bool task_gimbal_control_started = false;
@@ -616,9 +634,10 @@ MidcourseController::MidcourseController(plane::core::EventBus& event_bus, const
                                          plane::flight_control::FlightControlApi& flight_control,
                                          plane::state::StateStoreApi& state_store,
                                          plane::target::TargetStoreApi& target_store,
-                                         plane::camera::CameraControlApi& camera_control, E2eHandoverHooks e2e_hooks)
+                                         plane::camera::CameraControlApi& camera_control, E2eHandoverHooks e2e_hooks,
+                                         OnboardTerminalHooks terminal_hooks)
     : impl_(std::make_unique<Impl>(event_bus, config, flight_control, state_store, target_store, camera_control,
-                                   std::move(e2e_hooks))) {}
+                                   std::move(e2e_hooks), std::move(terminal_hooks))) {}
 
 MidcourseController::~MidcourseController() { shutdown(); }
 
@@ -659,6 +678,8 @@ bool MidcourseController::begin(const std::string& requested_track_id,
     impl_->initialized = false;
     impl_->e2e_prewarm_started = false;
     impl_->handed_over_to_e2e = false;
+    impl_->onboard_terminal_standby_started = false;
+    impl_->handed_over_to_onboard_terminal = false;
     impl_->target_update_logged = false;
     impl_->task_auto_lock_requested = false;
     impl_->task_gimbal_manual_override = false;
@@ -693,6 +714,15 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         if (!impl_->e2e_hooks.poll_healthy(prewarm_error)) {
             impl_->set_latest_state(std::nullopt);
             error = prewarm_error.empty() ? "E2E 后台预热会话异常失败" : prewarm_error;
+            return TickResult::Failure;
+        }
+    }
+    if (impl_->uses_onboard_terminal() && impl_->onboard_terminal_standby_started &&
+        impl_->terminal_hooks.poll_healthy) {
+        std::string terminal_error;
+        if (!impl_->terminal_hooks.poll_healthy(terminal_error)) {
+            impl_->set_latest_state(std::nullopt);
+            error = terminal_error.empty() ? "机载末制导后台监测会话异常失败" : terminal_error;
             return TickResult::Failure;
         }
     }
@@ -752,7 +782,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     const plane::common::EgoState vehicle{
         own.geoPos, own.startPos, own.vn_m_s, own.ve_m_s, own.vd_m_s,
         static_cast<double>(own.yaw_deg) * kDegToRad,
-        uses_two_axis_gimbal ? body_to_ned_quaternion(own) : std::nullopt};
+        uses_two_axis_gimbal ? body_to_ned_quaternion(own) : std::nullopt, std::nullopt};
     if (!impl_->check_target_timeout_locked(error)) {
         impl_->set_latest_state(std::nullopt);
         return TickResult::Failure;
@@ -869,6 +899,33 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
                     "中末制导交班条件已满足（E2E 末端），但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
                 impl_->session->handover_disabled_logged = true;
             }
+        } else if (impl_->uses_onboard_terminal()) {
+            const auto status = impl_->terminal_hooks.latest_status ? impl_->terminal_hooks.latest_status()
+                                                                    : plane::algorithm::TerminalStatus{};
+            const bool terminal_ready =
+                status.state == plane::algorithm::TerminalState::NotStarted && status.ready;
+            if (terminal_ready && impl_->config.terminal_guidance_enter_on_handover) {
+                SPDLOG_INFO("中末制导交班条件满足（机载末制导）: {}=true ready=true state=NotStarted",
+                            handover_signal_name);
+                impl_->end_task_gimbal_control_locked();
+                impl_->set_latest_state(std::nullopt);
+                impl_->handed_over_to_onboard_terminal = true;
+                return TickResult::Handover;
+            }
+            if (!terminal_ready) {
+                impl_->session->handover_disabled_logged = false;
+                auto& last_log_ms = impl_->session->last_handover_wait_log_ms;
+                if (!last_log_ms || now - *last_log_ms >= kUpdateLogIntervalMs) {
+                    SPDLOG_INFO(
+                        "中制导已允许交班，等待机载末制导条件: ready={} state={} tracking_valid={}",
+                        status.ready, magic_enum::enum_name(status.state), impl_->camera_control.tracking_valid());
+                    last_log_ms = now;
+                }
+            } else if (!impl_->session->handover_disabled_logged) {
+                SPDLOG_INFO(
+                    "中末制导交班条件已满足（机载末制导），但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
+                impl_->session->handover_disabled_logged = true;
+            }
         } else {
             const auto status = impl_->flight_control.terminal_guidance_status();
             const auto received_now = std::chrono::steady_clock::now();
@@ -922,15 +979,22 @@ void MidcourseController::stop() {
         return;
     }
     std::function<void()> stop_prewarm_cb;
+    std::function<void()> stop_terminal_cb;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->end_task_gimbal_control_locked();
         if (impl_->e2e_prewarm_started && !impl_->handed_over_to_e2e && impl_->e2e_hooks.stop_prewarm) {
             stop_prewarm_cb = impl_->e2e_hooks.stop_prewarm;
         }
+        if (impl_->onboard_terminal_standby_started && !impl_->handed_over_to_onboard_terminal &&
+            impl_->terminal_hooks.stop_standby) {
+            stop_terminal_cb = impl_->terminal_hooks.stop_standby;
+        }
         impl_->initialized = false;
         impl_->e2e_prewarm_started = false;
         impl_->handed_over_to_e2e = false;
+        impl_->onboard_terminal_standby_started = false;
+        impl_->handed_over_to_onboard_terminal = false;
         impl_->target_update_logged = false;
         impl_->requested_track_id.clear();
         impl_->locked_track_id.clear();
@@ -944,6 +1008,9 @@ void MidcourseController::stop() {
     }
     if (stop_prewarm_cb) {
         stop_prewarm_cb();
+    }
+    if (stop_terminal_cb) {
+        stop_terminal_cb();
     }
 }
 

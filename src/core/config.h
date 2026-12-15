@@ -22,11 +22,15 @@ inline constexpr double kDefaultE2eVMaxMS = 40.0;
 inline constexpr double kMinE2eVMaxMS = 18.0;
 inline constexpr double kMaxE2eVMaxMS = 65.0;
 inline constexpr double kDefaultE2eCagedPitchDeg = -52.0;
+inline constexpr int kDefaultTerminalAlgControlRateHz = 50;
+inline constexpr int kMaxTerminalAlgControlRateHz = 500;
+inline constexpr int kDefaultTerminalAlgTimeoutMs = 60000;
 
-/// 反无任务制导分支：中制导+飞控末制导、中制导+机载 E2E 末制导，或全程端到端（E2E）。
+/// 反无任务制导分支：中制导+飞控末制导、中制导+机载 E2E 末制导、中制导+机载 terminal_alg 末制导，或全程端到端（E2E）。
 enum class AntiUavGuidanceMode {
     Midcourse,
     MidcourseE2e,
+    MidcourseTerminal,
     E2e,
 };
 
@@ -36,6 +40,8 @@ inline constexpr std::string_view anti_uav_guidance_mode_name(AntiUavGuidanceMod
             return "midcourse";
         case AntiUavGuidanceMode::MidcourseE2e:
             return "midcourse_e2e";
+        case AntiUavGuidanceMode::MidcourseTerminal:
+            return "midcourse_terminal";
         case AntiUavGuidanceMode::E2e:
             return "e2e";
     }
@@ -44,6 +50,14 @@ inline constexpr std::string_view anti_uav_guidance_mode_name(AntiUavGuidanceMod
 
 inline constexpr bool anti_uav_uses_e2e(AntiUavGuidanceMode mode) {
     return mode == AntiUavGuidanceMode::E2e || mode == AntiUavGuidanceMode::MidcourseE2e;
+}
+
+inline constexpr bool anti_uav_uses_onboard_terminal(AntiUavGuidanceMode mode) {
+    return mode == AntiUavGuidanceMode::MidcourseTerminal;
+}
+
+inline constexpr bool anti_uav_uses_high_rate_attitude(AntiUavGuidanceMode mode) {
+    return anti_uav_uses_e2e(mode) || anti_uav_uses_onboard_terminal(mode);
 }
 
 /// 中制导满足交班与自动锁定判断使用的算法输出信号。
@@ -127,6 +141,11 @@ struct AppConfig {
     double e2e_v_max_m_s = kDefaultE2eVMaxMS;
     bool e2e_gaze_assist_enable = true;
     double e2e_caged_pitch_deg = kDefaultE2eCagedPitchDeg;
+
+    std::string terminal_alg_config_dir = "lib";
+    std::string terminal_alg_config_file;
+    int terminal_alg_control_rate_hz = kDefaultTerminalAlgControlRateHz;
+    int terminal_alg_timeout_ms = kDefaultTerminalAlgTimeoutMs;
 };
 
 /// 根据吊舱型号（pod_model）解析公共导引头类型。

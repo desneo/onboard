@@ -108,6 +108,8 @@ add_library(plane_task STATIC
   src/task/nodes/midcourse_controller.cpp
   src/task/nodes/midcourse_node.cpp
   src/task/nodes/terminal_guidance_node.cpp
+  src/task/nodes/onboard_terminal_controller.cpp
+  src/task/nodes/onboard_terminal_node.cpp
   src/task/nodes/e2e_controller.cpp
   src/task/nodes/e2e_node.cpp
 )
@@ -142,6 +144,7 @@ target_link_libraries(plane PRIVATE
   plane_task
   plane::midcourse_alg
   plane::e2e_alg
+  plane::terminal_alg
   plane::deps
 )
 # 可执行文件直接输出到独立运行目录。
@@ -237,7 +240,7 @@ if(BUILD_TESTING)
   target_compile_options(task_target_monitor_test PRIVATE -Wall -Wextra)
   target_link_libraries(task_target_monitor_test PRIVATE
     plane_task plane::eventpp plane::magic_enum plane::behaviortree plane::midcourse_alg plane::e2e_alg
-    GeographicLib::GeographicLib spdlog::spdlog)
+    plane::terminal_alg GeographicLib::GeographicLib spdlog::spdlog)
   add_test(NAME task_target_monitor COMMAND task_target_monitor_test)
   set_tests_properties(task_target_monitor PROPERTIES TIMEOUT 45)
 
@@ -344,11 +347,28 @@ if(BUILD_TESTING)
     plane::behaviortree
     plane::midcourse_alg
     plane::e2e_alg
+    plane::terminal_alg
     GeographicLib::GeographicLib
     spdlog::spdlog
   )
   add_test(NAME e2e_controller COMMAND e2e_controller_test "${PLANE_E2E_ALG_CONFIG_DIR}/e2e.json")
   set_tests_properties(e2e_controller PROPERTIES TIMEOUT 30 WORKING_DIRECTORY "${PLANE_PACKAGE_DIR}")
+
+  add_executable(onboard_terminal_controller_test tests/unit/onboard_terminal_controller_test.cpp)
+  target_compile_options(onboard_terminal_controller_test PRIVATE -Wall -Wextra)
+  target_link_libraries(onboard_terminal_controller_test PRIVATE
+    plane_task
+    plane::eventpp
+    plane::magic_enum
+    plane::behaviortree
+    plane::midcourse_alg
+    plane::e2e_alg
+    plane::terminal_alg
+    GeographicLib::GeographicLib
+    spdlog::spdlog
+  )
+  add_test(NAME onboard_terminal_controller COMMAND onboard_terminal_controller_test)
+  set_tests_properties(onboard_terminal_controller PROPERTIES TIMEOUT 30 WORKING_DIRECTORY "${PLANE_PACKAGE_DIR}")
 endif()
 
 # 默认构建即组装 output/plane 独立运行目录：复制三方库、改写 rpath；不分发图像插件。
@@ -356,7 +376,8 @@ add_custom_target(package_plane ALL
   COMMAND bash "${CMAKE_SOURCE_DIR}/tools/bundle_plane.sh" "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}"
     "${PLANE_MIDCOURSE_ALG_LIBRARY}" "${PLANE_BUNDLE_LIB_DIRS}" "${PLANE_MIDCOURSE_ALG_CONFIG}"
     "${PLANE_COMMON_SEEKERS_DIR}" "${PLANE_E2E_ALG_LIBRARY}" "${PLANE_E2E_ALG_CONFIG_DIR}"
-    "${PLANE_E2E_ALG_MODELS_DIR}" "${PLANE_PACKAGE_DIR}"
+    "${PLANE_E2E_ALG_MODELS_DIR}" "${PLANE_PACKAGE_DIR}" "${PLANE_TERMINAL_ALG_LIBRARY}"
+    "${PLANE_TERMINAL_ALG_CONFIG_DIR}"
   DEPENDS plane
   COMMENT "组装 output/plane 独立运行目录（三方库 + rpath）"
   VERBATIM

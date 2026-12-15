@@ -414,6 +414,10 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"e2e.v_max_m_s", "e2e_v_max_m_s"},
         {"e2e.gaze_assist_enable", "e2e_gaze_assist_enable"},
         {"e2e.caged_pitch_deg", "e2e_caged_pitch_deg"},
+        {"terminal_alg.config_dir", "terminal_alg_config_dir"},
+        {"terminal_alg.algorithm_config_file", "terminal_alg_config_file"},
+        {"terminal_alg.control_rate_hz", "terminal_alg_control_rate_hz"},
+        {"terminal_alg.timeout_ms", "terminal_alg_timeout_ms"},
     };
     const std::string qualified = section + "." + key;
     const auto it = keys.find(qualified);
@@ -433,7 +437,7 @@ bool detect_is_simulation(const AppConfig& config) {
     return (port >= 14580 && port <= 14589) || (port >= 14280 && port <= 14289);
 }
 
-std::string read_main_config(const std::string& path, AppConfig& out) {
+std::string read_main_config(const std::string& path, AppConfig& out, bool& terminal_alg_dir_configured) {
     std::ifstream file(path);
     if (!file.is_open()) {
         throw std::runtime_error("无法打开文件");
@@ -444,6 +448,7 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
     bool seeker_dir_configured = false;
     bool midcourse_config_configured = false;
     bool e2e_config_configured = false;
+    terminal_alg_dir_configured = false;
     bool log_level_configured = false;
     std::string line;
     std::string section;
@@ -460,6 +465,10 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             if (section == "midcourse_algorithm") {
                 throw std::invalid_argument(
                     "不支持配置节 [midcourse_algorithm]，请通过 midcourse.algorithm_config_file 指定算法配置文件");
+            }
+            if (section == "terminal_algorithm") {
+                throw std::invalid_argument(
+                    "不支持配置节 [terminal_algorithm]，请通过 terminal_alg.config_dir 指定分档配置目录");
             }
             continue;
         }
@@ -603,10 +612,13 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
                 out.anti_uav_guidance_mode = AntiUavGuidanceMode::Midcourse;
             } else if (value == "midcourse_e2e") {
                 out.anti_uav_guidance_mode = AntiUavGuidanceMode::MidcourseE2e;
+            } else if (value == "midcourse_terminal") {
+                out.anti_uav_guidance_mode = AntiUavGuidanceMode::MidcourseTerminal;
             } else if (value == "e2e") {
                 out.anti_uav_guidance_mode = AntiUavGuidanceMode::E2e;
             } else {
-                throw std::invalid_argument("anti-uav.guidance_mode 必须为 midcourse、midcourse_e2e 或 e2e");
+                throw std::invalid_argument(
+                    "anti-uav.guidance_mode 必须为 midcourse、midcourse_e2e、midcourse_terminal 或 e2e");
             }
         } else if (key == "midcourse_init_timeout_ms") {
             const int timeout_ms = parse_positive_int(value);
@@ -731,6 +743,30 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
                 throw std::invalid_argument("e2e.caged_pitch_deg 必须为 -90.0 到 90.0 之间的有限数值");
             }
             out.e2e_caged_pitch_deg = pitch_deg;
+        } else if (key == "terminal_alg_config_dir") {
+            if (terminal_alg_dir_configured) {
+                throw std::invalid_argument("terminal_alg.config_dir 重复");
+            }
+            if (value.empty()) {
+                throw std::invalid_argument("terminal_alg.config_dir 不能为空");
+            }
+            out.terminal_alg_config_dir = value;
+            terminal_alg_dir_configured = true;
+        } else if (key == "terminal_alg_config_file") {
+            throw std::invalid_argument(
+                "不支持配置项 terminal_alg.algorithm_config_file，请使用 terminal_alg.config_dir");
+        } else if (key == "terminal_alg_control_rate_hz") {
+            const int rate_hz = parse_positive_int(value);
+            if (rate_hz == 0 || rate_hz > kMaxTerminalAlgControlRateHz) {
+                throw std::invalid_argument("terminal_alg.control_rate_hz 必须为 1 到 500 之间的正整数");
+            }
+            out.terminal_alg_control_rate_hz = rate_hz;
+        } else if (key == "terminal_alg_timeout_ms") {
+            const int timeout_ms = parse_positive_int(value);
+            if (timeout_ms == 0) {
+                throw std::invalid_argument("terminal_alg.timeout_ms 必须为正整数");
+            }
+            out.terminal_alg_timeout_ms = timeout_ms;
         } else {
             SPDLOG_WARN("未知配置项: {}.{}", section, raw_key);
         }
@@ -763,14 +799,16 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
 bool load_config(const std::string& path, AppConfig& out, const std::vector<std::string>* local_ipv4_addresses) {
     AppConfig loaded;
     std::string profile;
+    bool terminal_alg_dir_configured = false;
     try {
-        profile = read_main_config(path, loaded);
+        profile = read_main_config(path, loaded, terminal_alg_dir_configured);
         if (local_ipv4_addresses == nullptr) {
             apply_profile(profile, get_local_ipv4_addresses(), loaded);
         } else {
             apply_profile(profile, *local_ipv4_addresses, loaded);
         }
-        if (seeker_type_for_pod_model(loaded.pod_model) == plane::common::SeekerType::TwoAxisGimbal) {
+        const auto seeker_type = seeker_type_for_pod_model(loaded.pod_model);
+        if (seeker_type == plane::common::SeekerType::TwoAxisGimbal) {
             if (loaded.seeker_config_dir.empty()) {
                 throw std::runtime_error("缺少必填配置项 deployment.seeker_config_dir");
             }
@@ -779,6 +817,20 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
                     .lexically_normal()
                     .string();
             require_ini_section(loaded.seeker_config_file, "seeker", "导引头参数文件");
+        }
+        if (seeker_type == plane::common::SeekerType::Strapdown ||
+            seeker_type == plane::common::SeekerType::TwoAxisGimbal) {
+            const char* ini_name = seeker_type == plane::common::SeekerType::Strapdown
+                                       ? "terminal_strapdown.ini"
+                                       : "terminal_two_axis_gimbal.ini";
+            loaded.terminal_alg_config_file =
+                (std::filesystem::path(loaded.terminal_alg_config_dir) / ini_name).lexically_normal().string();
+            if (anti_uav_uses_onboard_terminal(loaded.anti_uav_guidance_mode) || terminal_alg_dir_configured) {
+                require_ini_section(loaded.terminal_alg_config_file, "terminal_algorithm", "机载末制导算法参数文件");
+            }
+        } else if (anti_uav_uses_onboard_terminal(loaded.anti_uav_guidance_mode)) {
+            throw std::runtime_error("启用 midcourse_terminal 模式需要受支持的 pod_model，当前 pod_model=" +
+                                     (loaded.pod_model.empty() ? std::string("<空>") : loaded.pod_model));
         }
     } catch (const std::exception& error) {
         SPDLOG_ERROR("加载配置失败: path={} {}", profile.empty() ? path : profile, error.what());

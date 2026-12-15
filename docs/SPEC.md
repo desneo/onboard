@@ -10,13 +10,13 @@
 - 连接 PX4 飞控并执行解锁、起降、航点航线及 Offboard 飞行控制；
 - 维护本机、友机、地面站链路、任务及外部目标航迹状态；
 - 接收并执行地面站下发的飞行指令、吊舱控制指令与自主任务；
-- 编排反无人机任务（支持“中制导解算 + 两轴云台引导 + 飞控末制导交班”两阶段方案，以及并行的端到端 `E2e` 制导方案）；
+- 编排反无人机任务（支持“中制导解算 + 两轴云台引导 + 飞控末制导交班”、“中制导 + 机载 E2E 末制导”、“中制导 + 机载 `terminal_alg` 末制导”两阶段方案，以及并行的端到端 `E2e` 制导方案）；
 - 接入导引头控制与遥测，并按配置转发导引头原始状态帧；
 - 与地面站及其他无人机通信，上报运行遥测、任务状态与诊断安全告警。
 
 系统职责边界约定如下：
 
-- 本系统不实现飞控固件、地面站软件、摄像头底层驱动、飞控内部末制导算法、中制导核心算法或端到端策略推理内核本身；中制导与端到端算法均以可信预编译动态库形式集成。
+- 本系统不实现飞控固件、地面站软件、摄像头底层驱动、飞控内部末制导算法、中制导核心算法、机载末端导引算法或端到端策略推理内核本身；中制导、机载末制导与端到端算法均以可信预编译动态库形式集成。
 - 吊舱视频流中的目标检测与跟踪由导引头硬件独立完成；机载系统不承担图像采集、图像预处理、目标检测跟踪、图像推理、画面叠加或视频编码推流职责，启动与部署也不依赖视觉模型或媒体运行库。
 
 ## 2. 运行环境
@@ -34,7 +34,7 @@
 - **运行包唯一来源与前置校验**：同一机群共用一份完整运行包与主配置 `config/plane.ini`，`[deployment].profile`
   必填且非空（随包默认艾晟 D75 仿真预置，单机运行同样使用预置）。停止现网板端程序前必须先校验完整运行包及包内
   相对路径引用的有效性，校验未通过时禁止继续部署。
-- **全量覆盖同步**：每次部署以本次运行包为唯一来源，全量覆盖程序、`lib/`（核心动态库、`libmidcourse_alg.so`、`libe2e_alg.so*` 与 `lib/midcourse_algorithm.ini`）、
+- **全量覆盖同步**：每次部署以本次运行包为唯一来源，全量覆盖程序、`lib/`（核心动态库、`libmidcourse_alg.so`、`libterminal_alg.so`、`libe2e_alg.so*`、`lib/midcourse_algorithm.ini`、`lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini`）、
   运维脚本、主配置、`config/seekers/*.ini`、`config/e2e/`、Zenoh 原生配置与全部预置并清理包外遗留文件，仅保留运行目录下的 `logs/`
   （含 `logs/core/` 与 `logs/e2e/`），不读取或继承板端旧配置。部署交付规范见 [`ARCHITECTURE.md#8-验证与交付`](ARCHITECTURE.md#8-验证与交付)。
 - **身份匹配与致命校验**：预置以飞机 ID 为节名，每架飞机配置唯一 `board_ip` 与 `fc_url`，可选配置 `pod_model`、
@@ -103,8 +103,8 @@
 
 支持的基础飞行指令集包括：`Arm`、`Disarm`、`Takeoff`、`Land`、`RTL`、`Waypoint`、`Route`、`Hover`、`StopMotor`、`SelfCheck`。
 
-- **内部控制边界**：NED 速度控制、姿态/推力与机体角速率/推力 Offboard 仅作为机载内部控制能力，不允许地面站直接下发；Offboard 设定值经校验缓存后
-  以 `50` ms 周期重发保活（端到端 `E2e` 激活期间另以 `60` Hz 实时刷新角速率推力设定值）。`StopMotor` 仅允许地面站人工触发，机载任务与其他模块不得自主触发。
+- **内部控制边界**：NED 速度控制、NED 加速度控制、姿态/推力与机体角速率/推力 Offboard 仅作为机载内部控制能力，不允许地面站直接下发；Offboard 设定值经校验缓存后
+  以 `50` ms 周期重发保活（端到端 `E2e` 激活期间另以 `60` Hz 实时刷新角速率推力设定值，机载 `terminal_alg` 激活期间以 `[terminal_alg].control_rate_hz`（默认 `50` Hz）实时直发 NED 加速度设定值）。`StopMotor` 仅允许地面站人工触发，机载任务与其他模块不得自主触发。
 - **实际状态判成与超时**：指令完成均依据飞控实际遥测判断。`Arm`、`Disarm`、`Takeoff`、`Land`、`RTL` 在飞控断链期间保持运行（不得凭清零状态误判成功），若飞控连接代次变化（确认断链重连）或超过超时上限则判败。`Takeoff` 未指定起飞高度时使用当前默认安全高度，须观测到飞控进入过
   `Takeoff` 模式、确认在空中（`in_air`）并自动切回 `Hold` 后才判定完成。普通动作统一受 `[behavior_tree].node_timeout_ms`
   （默认 `600000` ms 即 `600` 秒）超时约束；`Route` 航线巡航阶段与末制导阶段不受此上限限制，端到端 `E2e` 阶段受专属 `[e2e].timeout_ms` 约束。
@@ -145,10 +145,11 @@
 
 ## 5. 反无人机任务
 
-`"AntiUav"` 任务按本机状态与 `[anti-uav].guidance_mode`（支持 `midcourse`、`midcourse_e2e` 或 `e2e`，代码缺省值为 `midcourse`，随包值为 `midcourse_e2e`，非热加载，非法值拒绝启动）顺序编排：
+`"AntiUav"` 任务按本机状态与 `[anti-uav].guidance_mode`（支持 `midcourse`、`midcourse_e2e`、`midcourse_terminal` 或 `e2e`，代码缺省值为 `midcourse`，随包值为 `midcourse_e2e`，非热加载，非法值拒绝启动）顺序编排：
 - 未在空中时先按解锁状态执行自动解锁与起飞，已在空中则直接进入 `"WaitTarget"`；
 - 当 `guidance_mode = midcourse`（中制导+飞控末制导两阶段方案）时：满足首帧目标门控后进入 `"Midcourse"`，满足完整交班条件后按 `terminal_guidance.enter_on_handover` 决定保持中制导或交班进入 `"TerminalGuidance"`（飞控负责末制导开始条件判定与打击控制算法，机载负责目标门控、中制导解算、云台引导、交班条件组合与打击状态跟踪）；
 - 当 `guidance_mode = midcourse_e2e`（中制导+机载 E2E 末制导两阶段方案）时：满足首帧目标门控后进入 `"Midcourse"`，首拍锁定航迹的同时在后台启动机载 E2E `60` Hz `Warmup` 静默预热（仅演进算法隐状态与姿态消旋缓冲，不占用飞控与云台控制权）；当同时满足中制导配置信号（`[midcourse].handover_signal`）、导引头有效光学跟踪（`跟踪有效 = true`）且后台预热满 `[e2e].warmup_duration_ms` 时，按 `terminal_guidance.enter_on_handover` 决定保持中制导或在同一 `Offboard` 会话内零跳变交班进入 `"E2e"` 执行 `60` Hz 末端闭环打击（不依赖飞控末制导 `TUNNEL` 状态，也不发送 `TUNNEL Start/Stop`）；
+- 当 `guidance_mode = midcourse_terminal`（中制导+机载 `terminal_alg` 末制导两阶段方案）时：满足首帧目标门控后进入 `"Midcourse"`，首拍锁定航迹后在后台启动机载 `terminal_alg` 独立高频线程（默认 `50` Hz，处于 `NotStarted` 态，不占用飞控与云台控制权）持续喂入导引头量测与飞控高频运动遥测（含 `omega_body_rad_s`）并实时评估算法内部 `ready`；当同时满足中制导配置信号（`[midcourse].handover_signal`）与 `terminal_alg` 返回 `state = NotStarted && ready = true` 时，按 `terminal_guidance.enter_on_handover` 决定保持中制导或在同一 `Offboard` 会话内零跳变交班进入 `"OnboardTerminal"` 执行 `50` Hz NED 加速度末端打击（不依赖飞控末制导 `TUNNEL` 状态，也不发送 `TUNNEL Start/Stop`）；
 - 当 `guidance_mode = e2e`（全程端到端方案）时：满足首帧目标门控后进入 `"E2e"`，由机载集成的端到端制导库按 `60` Hz 闭环输出机体角速率与归一化推力并协同双轴预锁凝视与导引头自动跟踪。
 
 ### 5.1 目标门控与超时
@@ -230,6 +231,12 @@
   - 按制导模式独立约束自进入 `"E2e"` 节点起算的最长允许运行时长：全程 `e2e` 模式使用 `[e2e].timeout_ms`（正整数，默认及随包值为 `300000` ms 即 `5` 分钟，面向 `5000` m 全向远距追击）；`midcourse_e2e` 模式使用 `[e2e].terminal_timeout_ms`（正整数，默认及随包值为 `60000` ms 即 `1` 分钟，面向交班后高速末端冲刺安全封顶）。
   - `midcourse_e2e` 末端失锁保护：仅在 `midcourse_e2e` 正式进入 `"E2e"` 节点后生效（不影响全程 `e2e` 远距未锁段与中制导后台预热期）。若导引头光学跟踪连续无效达到 `[e2e].optical_loss_timeout_ms`（正整数，默认及随包值为 `2000` ms；期间重新锁定即清零计时），立即释放任务云台角度控制、退出 Offboard 切回飞控 `Hold` 悬停并结束任务。
   - 严格超过对应模式运行超时、触发末端连续失锁超时、算法 `step` 返回非 `Ok`、输出无效、请求 `hold_fallback_requested`、飞控断连或角速率设定值下发失败时，立即释放任务云台角度控制、退出 Offboard 切回飞控 `Hold` 并上报 `TaskState(currentBehaviorTree = "AntiUav", currentNode = "E2e", status = "Failed")`。任务停止、替换、超时、失败、人工接管或进程退出清理时：停止 `60` Hz 控制线程、释放任务云台通道、阻塞调用 `flush_log()` 确保 `.e2elog` 完整落盘、**仅在本次任务曾触发过自动锁定时**下发 `UnlockTarget`，并停止 Offboard 切回 `Hold`（人工接管保留飞控实际模式；E2E 分支不向飞控发送末制导 `TUNNEL Stop`）。
+
+### 5.6 机载末制导（`terminal_alg`）与退出清理
+
+- **配置校验与导引头一致性**：主配置 `config/plane.ini` 禁止包含 `[terminal_algorithm]` 节与废弃键 `terminal_alg.algorithm_config_file`；机载末制导分档 INI 目录由 `[terminal_alg].config_dir` 指定（默认及随包值为 `lib`），启动加载时按本机 `pod_model` 映射的 `SeekerType` 自动选取 `<config_dir>/terminal_strapdown.ini`（捷联）或 `<config_dir>/terminal_two_axis_gimbal.ini`（两轴平台），并在显式配置 `config_dir` 或 `guidance_mode = midcourse_terminal` 时校验文件可读且含 `[terminal_algorithm]` 节（`guidance_mode = midcourse_terminal` 且 `pod_model` 未知/留空时拒绝启动）。`TerminalAlgorithm::initFromIni` 直接消费对应分档 INI（含各自安装角 `strapdown_mount_*` / `gimbal_mount_*`），不读取 `common/config/seekers/<pod_model>.ini`。进入 `"Midcourse"` 首拍启动后台监测时二次校验 INI 中的 `seeker_type` 与本机 `pod_model` 映射的 `SeekerType` 一致，不一致则立即判任务失败。
+- **后台就绪评估与 `50` Hz 闭环控制**：`[terminal_alg].control_rate_hz`（范围 `1`～`500`，默认及随包 `50` Hz）决定独立控制线程周期 `update_dt_s = 1.0 / control_rate_hz`；`midcourse_terminal` 模式下飞控 `ATTITUDE` 遥测（含 `omega_body_rad_s`）自动提频至 `max(telemetry_rate_hz, 100)` Hz。中制导阶段后台线程保持 `NotStarted` 态喂入新导引头帧与本机运动遥测评估 `ready`；满足中制导交班信号且 `state = NotStarted && ready = true` 时，按 `terminal_guidance.enter_on_handover` 决定保持中制导或交班进入 `"OnboardTerminal"` 节点，原子下发 `Start` 切入 `Striking` 并在同一 Offboard 会话内以 `50` Hz 独占直发 NED 加速度设定值。
+- **运行超时、失败与退出清理**：进入 `"OnboardTerminal"` 后取消雷达目标 `2` 秒本地缺失监测，并自接管打击起算 `[terminal_alg].timeout_ms`（正整数，默认及随包 `60000` ms）。激活未能进入 `Striking`、算法进入 `Failed`（`TargetLost` / `SeekerTimeout` / `InvalidInput`）或异常退回 `NotStarted`、严格超过 `timeout_ms`、飞控断连、本机角速度遥测无效或加速度下发失败时，立即向算法发送 `Stop`、退出 Offboard 切回 `Hold` 并上报 `TaskState(currentBehaviorTree = "AntiUav", currentNode = "OnboardTerminal", status = "Failed")`。任务停止、替换、失败、人工接管或进程退出清理时：停止中制导与 `50` Hz 控制线程、调用 `Stop` 复位算法、**仅在本次任务曾触发过自动锁定时**下发 `UnlockTarget`，并停止 Offboard 切回 `Hold`（人工接管保留飞控实际模式；不向飞控发送 `TUNNEL Stop`）。
 
 ## 6. 吊舱控制与目标管理
 
