@@ -328,7 +328,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 
 ## 8. 验证与交付
 
-- onboard 的 ARM64 构建中间文件与测试程序位于 `/tmp/onboard_build`；可部署的完整运行包位于仓库 `output/plane/`，部署统一以该目录为来源。
+- onboard 的 ARM64 构建中间文件与测试程序位于 `/tmp/onboard_build`；`fleetctl.py` 的测试证据与日志默认位于 `/tmp/onboard_logs/fleet/`（部署暂存目录在 `/tmp` 下创建并在同步后即时回收）；可部署的完整运行包位于仓库 `output/plane/`，部署统一以该目录为来源。
 - 部署统一采用全量运行包，可执行程序、`lib/`（核心动态库、`libmidcourse_alg.so`、`libe2e_alg.so*` 与 `lib/midcourse_algorithm.ini`）、启停与服务脚本、`config/plane.ini`、`config/seekers/*.ini`、`config/e2e/`、`config/zenoh.json5` 及全部 `config/profiles/*.ini` 均以本次运行包为唯一来源；不读取、合并或继承板端旧配置，不保留旧版本兼容迁移路径。
 - 部署前必须校验完整运行包及配置引用完整性（`deployment.profile` 非空且指向随包预置）；校验失败时不得停止板端现有运行程序。
 - 全量同步覆盖全部配置与预置并清理包外遗留文件，仅保护运行目录下的 `logs/`（含 `logs/core/`）；整目录回退备份独立存放，不作为配置来源。

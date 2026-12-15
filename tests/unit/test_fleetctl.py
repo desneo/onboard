@@ -811,6 +811,7 @@ class FleetCtlTest(unittest.TestCase):
                 args = fleetctl.build_parser().parse_args([command, "--count", str(count)])
                 with patch.object(fleetctl, "ROOT", temporary_root), \
                      patch.object(fleetctl, "BUILD_DIR", temporary_root / "build"), \
+                     patch.object(fleetctl, "LOG_DIR", temporary_root / "fleet-logs"), \
                      patch.object(fleetctl, "preflight"), \
                      patch.object(fleetctl, "ensure_bundle", return_value=bundle), \
                      patch.object(fleetctl, "stop_planes") as stop, \
@@ -823,6 +824,7 @@ class FleetCtlTest(unittest.TestCase):
                 backup.assert_not_called()
                 upload.assert_not_called()
                 remote.rsync_to.assert_not_called()
+                self.assertFalse((temporary_root / "logs").exists())
 
     def test_all_deployment_commands_use_same_complete_prepared_package(self):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
@@ -850,8 +852,26 @@ class FleetCtlTest(unittest.TestCase):
                 args = fleetctl.build_parser().parse_args([command, "--count", str(count)])
                 endpoints = fleetctl.EndpointSet(("udpout://192.168.1.56:14580",), ())
                 failure = fleetctl.FleetError("测试终止：已到达统一全量上传")
+                log_dir = temporary_root / "fleet-logs"
+                observed: list[Path] = []
+                def verify_upload(_plane, deployment, _remote):
+                    self.assertIsInstance(deployment, fleetctl.PlaneDeployment)
+                    self.assertEqual(
+                        (deployment.directory / fleetctl.PLANE_CONFIG).read_bytes(),
+                        (bundle / fleetctl.PLANE_CONFIG).read_bytes(),
+                    )
+                    self.assertIn("safe_height_m = 20", deployment.configuration.main)
+                    self.assertEqual((deployment.directory / "config/profiles/unused.ini").read_text(), "包内未选中预置")
+                    self.assertTrue((deployment.directory / "lib/test.so").is_file())
+                    self.assertEqual(len(list(deployment.directory.parent.glob("*.deployment"))), count)
+                    self.assertFalse(deployment.directory.resolve().is_relative_to(log_dir.resolve()))
+                    self.assertFalse(deployment.directory.resolve().is_relative_to(temporary_root.resolve()))
+                    observed.append(deployment.directory)
+                    raise failure
+
                 with patch.object(fleetctl, "ROOT", temporary_root), \
                      patch.object(fleetctl, "BUILD_DIR", temporary_root / "build"), \
+                     patch.object(fleetctl, "LOG_DIR", log_dir), \
                      patch.object(fleetctl, "preflight"), \
                      patch.object(fleetctl, "ensure_bundle", return_value=bundle), \
                      patch.object(fleetctl, "check_sitl_profile_listeners"), \
@@ -861,19 +881,17 @@ class FleetCtlTest(unittest.TestCase):
                      patch.object(fleetctl, "install_system_dependencies"), \
                      patch.object(fleetctl, "stop_simulator"), \
                      patch.object(fleetctl, "start_simulator", return_value=endpoints), \
-                     patch.object(fleetctl, "deploy_plane_bundle", side_effect=failure) as upload:
+                     patch.object(fleetctl, "deploy_plane_bundle", side_effect=verify_upload) as upload:
                     function = getattr(fleetctl, "command_" + command.replace("-", "_"))
                     with self.assertRaisesRegex(fleetctl.FleetError, "已到达统一全量上传"):
                         function(args, config, remote)
                 stop.assert_called_once()
                 upload.assert_called_once()
-                deployment = upload.call_args.args[1]
-                self.assertIsInstance(deployment, fleetctl.PlaneDeployment)
-                self.assertEqual((deployment.directory / fleetctl.PLANE_CONFIG).read_bytes(), (bundle / fleetctl.PLANE_CONFIG).read_bytes())
-                self.assertIn("safe_height_m = 20", deployment.configuration.main)
-                self.assertEqual((deployment.directory / "config/profiles/unused.ini").read_text(), "包内未选中预置")
-                self.assertTrue((deployment.directory / "lib/test.so").is_file())
-                self.assertEqual(len(list((temporary_root / "logs/fleet").glob("*/*.deployment"))), count)
+                self.assertEqual(len(observed), 1)
+                self.assertFalse(observed[0].exists())
+                self.assertFalse(observed[0].parent.exists())
+                self.assertEqual(list(log_dir.glob("*/*.deployment")), [])
+                self.assertFalse((temporary_root / "logs").exists())
 
     def test_multi_aircraft_duplicate_package_ports_fail_before_backup_or_stop(self):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
@@ -892,6 +910,7 @@ class FleetCtlTest(unittest.TestCase):
             remote.run.side_effect = network_information
             args = fleetctl.build_parser().parse_args(["test", "--count", "2"])
             with patch.object(fleetctl, "ROOT", root), \
+                 patch.object(fleetctl, "LOG_DIR", root / "fleet-logs"), \
                  patch.object(fleetctl, "preflight"), \
                  patch.object(fleetctl, "ensure_bundle", return_value=bundle), \
                  patch.object(fleetctl, "backup_plane_runtime") as backup, \
@@ -925,6 +944,7 @@ class FleetCtlTest(unittest.TestCase):
                 remote.run.side_effect = network_information
                 args = fleetctl.build_parser().parse_args(["test", "--count", "2"])
                 with patch.object(fleetctl, "ROOT", root), \
+                     patch.object(fleetctl, "LOG_DIR", root / "fleet-logs"), \
                      patch.object(fleetctl, "preflight"), \
                      patch.object(fleetctl, "ensure_bundle", return_value=bundle), \
                      patch.object(fleetctl, "backup_plane_runtime"), \
@@ -1518,8 +1538,10 @@ class FleetCtlTest(unittest.TestCase):
                 root / "prepared",
                 self.configuration(plane, "[midcourse]\ntarget_history_size = 30\n"),
             )
+            log_dir = root / "fleet-logs"
             with patch.object(fleetctl, "ROOT", root), \
                  patch.object(fleetctl, "BUILD_DIR", root / "build"), \
+                 patch.object(fleetctl, "LOG_DIR", log_dir), \
                  patch.object(fleetctl, "preflight") as preflight, \
                  patch.object(fleetctl, "ensure_bundle", return_value=root / "bundle"), \
                  patch.object(fleetctl, "prepare_plane_deployment", return_value=deployment), \
@@ -1537,7 +1559,8 @@ class FleetCtlTest(unittest.TestCase):
             listener_check.assert_called_once_with(config, (deployment.configuration,), remote)
             stop_simulator.assert_not_called()
             start_simulator.assert_not_called()
-            report_path, = (root / "logs/fleet").glob("*/midcourse-report.json")
+            report_path, = log_dir.glob("*/midcourse-report.json")
+            self.assertFalse((root / "logs").exists())
             report = json.loads(report_path.read_text())
             self.assertEqual(report["status"], "passed")
             self.assertEqual(report["task_id"], "user-task")
@@ -1644,6 +1667,75 @@ class FleetCtlTest(unittest.TestCase):
     def test_presence_counts_match_exact_plane_id(self):
         text = "他机上线: uav2\n他机上线: uav20\n他机下线: uav2\n他机上线: uav2\n"
         self.assertEqual(fleetctl.presence_event_counts(text, "uav2"), (2, 1))
+
+    def test_log_dir_defaults_outside_workspace_and_supports_override_and_staging_cleanup(self):
+        self.assertEqual(fleetctl.LOG_DIR, Path("/tmp/onboard_logs/fleet"))
+        parser = fleetctl.build_parser()
+        default_args = parser.parse_args(["test", "--count", "1"])
+        self.assertIsNone(default_args.log_dir)
+        self.assertEqual(fleetctl.resolve_log_dir(default_args), fleetctl.LOG_DIR)
+
+        config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+        plane = config.planes[0]
+        with tempfile.TemporaryDirectory(prefix="fleet log override ") as directory:
+            root = Path(directory)
+            custom_logs = root / "custom-logs"
+            bundle = self.write_bundle(root, plane)
+            remote = self.local_remote({plane.host})
+            staged_dirs: list[Path] = []
+            cleaned_before_start: list[bool] = []
+
+            def record_upload(_plane, deployment, _remote):
+                self.assertTrue(deployment.directory.is_dir())
+                staged_dirs.append(deployment.directory)
+
+            def check_cleaned_before_start(_plane, _remote):
+                cleaned_before_start.append(all(not path.exists() for path in staged_dirs))
+
+            endpoints = fleetctl.EndpointSet(("udpout://192.168.1.56:14580",), ("udpout://192.168.1.56:14580",))
+            ok_result = [fleetctl.PlaneResult(plane_id=plane.plane_id, host=plane.host, process_running=True, flight_connected=True)]
+
+            def fake_start_simulator(_config, _ports, _remote, run_dir, start_count=None):
+                (run_dir / "endpoints.json").write_text(
+                    json.dumps({"flight_urls": list(endpoints.flight_urls), "all_uris": list(endpoints.all_uris)}),
+                    encoding="utf-8",
+                )
+                return endpoints
+
+            test_args = parser.parse_args(["--log-dir", str(custom_logs), "test", "--count", "1"])
+            self.assertEqual(fleetctl.resolve_log_dir(test_args), custom_logs)
+            with patch.object(fleetctl, "ROOT", root), \
+                 patch.object(fleetctl, "new_run_id", return_value="20261215-999999"), \
+                 patch.object(fleetctl, "preflight"), \
+                 patch.object(fleetctl, "ensure_bundle", return_value=bundle), \
+                 patch.object(fleetctl, "backup_plane_runtime", return_value="/tmp/backup"), \
+                 patch.object(fleetctl, "stop_planes"), \
+                 patch.object(fleetctl, "install_system_dependencies"), \
+                 patch.object(fleetctl, "stop_simulator"), \
+                 patch.object(fleetctl, "start_simulator", side_effect=fake_start_simulator), \
+                 patch.object(fleetctl, "deploy_plane_bundle", side_effect=record_upload), \
+                 patch.object(fleetctl, "check_remote_dependencies"), \
+                 patch.object(fleetctl, "start_plane", side_effect=check_cleaned_before_start), \
+                 patch.object(fleetctl, "verify_planes", return_value=ok_result):
+                self.assertEqual(fleetctl.command_test(test_args, config, remote), 0)
+
+            self.assertEqual(len(staged_dirs), 1)
+            self.assertEqual(cleaned_before_start, [True])
+            self.assertFalse(staged_dirs[0].exists())
+            self.assertFalse(staged_dirs[0].parent.exists())
+            self.assertFalse((root / "logs").exists())
+            run_dir = custom_logs / "20261215-999999"
+            self.assertTrue((run_dir / "report.json").is_file())
+            self.assertTrue((run_dir / "report.md").is_file())
+            self.assertEqual(list(run_dir.glob("*.deployment")), [])
+
+            verify_args = parser.parse_args(
+                ["--log-dir", str(custom_logs), "verify", "--count", "1", "--run-id", "20261215-999999"]
+            )
+            with patch.object(fleetctl, "verify_planes", return_value=ok_result):
+                self.assertEqual(fleetctl.command_verify(verify_args, config, remote), 0)
+            report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["endpoints"]["flight_urls"], ["udpout://192.168.1.56:14580"])
 
 
 if __name__ == "__main__":

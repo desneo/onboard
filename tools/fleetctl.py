@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_DIR = Path("/tmp/onboard_build")
+LOG_DIR = Path("/tmp/onboard_logs/fleet")
 DEFAULT_CONFIG = ROOT / "tests" / "fleet.ini"
 PLANE_CONFIG = "config/plane.ini"
 PROFILE_DIR = "config/profiles"
@@ -1124,14 +1125,19 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
     return configuration
 
 
+def resolve_log_dir(args: argparse.Namespace) -> Path:
+    log_dir = getattr(args, "log_dir", None)
+    return log_dir if log_dir is not None else LOG_DIR
+
+
 def prepare_plane_deployment(
-    plane: Plane, bundle: Path, remote: RemoteExecutor, run_dir: Path, simulator_host: str
+    plane: Plane, bundle: Path, remote: RemoteExecutor, stage_dir: Path, simulator_host: str
 ) -> PlaneDeployment:
     problems = bundle_problems(bundle)
     if problems:
         raise FleetError("运行包不完整: " + ", ".join(problems))
     configuration = configure_plane(read_bundle_config(plane, remote, bundle), plane, simulator_host)
-    directory = run_dir / (plane.plane_id + ".deployment")
+    directory = stage_dir / (plane.plane_id + ".deployment")
     shutil.copytree(bundle, directory)
     profile_file = bundle_config_file(directory, configuration.profile_path, "deployment.profile")
     native_config = configuration.get("communication", "zenoh_config_file").strip()
@@ -1376,7 +1382,7 @@ def command_test_presence(args: argparse.Namespace, config: FleetConfig, remote:
     if len(planes) != 2:
         raise FleetError("test-presence 当前要求 --count 2")
     run_id = new_run_id()
-    run_dir = ROOT / "logs" / "fleet" / run_id
+    run_dir = resolve_log_dir(args) / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     report = {"run_id": run_id, "status": "running", "checks": [], "backups": {}, "flight_or_task_commands_sent": False}
     print(f"[run] 上下线验证 run_id={run_id}, 证据目录={run_dir}", flush=True)
@@ -1470,23 +1476,25 @@ def command_test_presence(args: argparse.Namespace, config: FleetConfig, remote:
     try:
         preflight(config, planes, remote, include_simulator=False)
         bundle = ensure_bundle()
-        deployments = {
-            plane.plane_id: prepare_plane_deployment(plane, bundle, remote, run_dir, config.simulator.host)
-            for plane in planes
-        }
-        check_sitl_profile_listeners(config, tuple(item.configuration for item in deployments.values()), remote)
-        for plane in planes:
-            report["backups"][plane.plane_id] = backup_plane_runtime(plane, remote, run_id)
-        save_report()
-        stop_planes(planes, remote)
-        expected_sha = hashlib.sha256((bundle / "plane").read_bytes()).hexdigest()
-        for plane in planes:
-            deploy_plane_bundle(plane, deployments[plane.plane_id], remote)
-            check_remote_dependencies(plane, remote)
-            deps = remote.run(plane, f"cd {shlex.quote(plane.runtime_dir)} && sha256sum plane && ./plane --deps-check")
-            (run_dir / f"{plane.plane_id}.deps.log").write_text(deps.stdout, encoding="utf-8")
-            if expected_sha not in deps.stdout:
-                raise FleetError(f"{plane.plane_id} 程序校验值不匹配")
+        with tempfile.TemporaryDirectory(prefix=f"fleet-deploy-{run_id}-") as staging_root:
+            stage_dir = Path(staging_root)
+            deployments = {
+                plane.plane_id: prepare_plane_deployment(plane, bundle, remote, stage_dir, config.simulator.host)
+                for plane in planes
+            }
+            check_sitl_profile_listeners(config, tuple(item.configuration for item in deployments.values()), remote)
+            for plane in planes:
+                report["backups"][plane.plane_id] = backup_plane_runtime(plane, remote, run_id)
+            save_report()
+            stop_planes(planes, remote)
+            expected_sha = hashlib.sha256((bundle / "plane").read_bytes()).hexdigest()
+            for plane in planes:
+                deploy_plane_bundle(plane, deployments[plane.plane_id], remote)
+                check_remote_dependencies(plane, remote)
+                deps = remote.run(plane, f"cd {shlex.quote(plane.runtime_dir)} && sha256sum plane && ./plane --deps-check")
+                (run_dir / f"{plane.plane_id}.deps.log").write_text(deps.stdout, encoding="utf-8")
+                if expected_sha not in deps.stdout:
+                    raise FleetError(f"{plane.plane_id} 程序校验值不匹配")
         passed("双机部署校验及依赖自检")
         for plane in planes:
             start_plane(plane, remote)
@@ -1566,7 +1574,7 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
     if not agent_info_test_binary.is_file():
         raise FleetError(f"缺少 {agent_info_test_binary}，请先完成构建")
     run_id = new_run_id()
-    run_dir = ROOT / "logs" / "fleet" / run_id
+    run_dir = resolve_log_dir(args) / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     runtime = shlex.quote(plane.runtime_dir)
     test_dir = f"/tmp/plane-agent-info-{run_id}"
@@ -1658,28 +1666,29 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
         return text
 
     try:
-        deployment = prepare_plane_deployment(plane, bundle, remote, run_dir, config.simulator.host)
-        rendered = deployment.configuration
-        check_sitl_profile_listeners(config, (rendered,), remote)
-        station_endpoint = select_gcs_loopback_endpoint(plane, remote)
-        report["地面站本地端点"] = station_endpoint
-        is_sim = (
-            rendered.get("flight_control", "link_type") == "udp"
-            and is_sitl_port(endpoint_port(rendered.get("flight_control", "udp_url")))
-        )
-        expected = {"agentId": plane.plane_id, "agentType": "Vehicle", "boardIp": rendered.get("system", "board_ip"),
-                    "videoUrl": rendered.get("camera", "pod_video_url"), "isSim": is_sim}
-        stations = {
-            agent_id: {"agentId": agent_id, "agentType": "GroundStation", "boardIp": plane.host,
-                       "videoUrl": "", "isSim": True}
-            for agent_id in (station_a, station_b)
-        }
-        report["expected"] = expected
-        report["stations"] = list(stations.values())
-        report["backup"] = backup_plane_runtime(plane, remote, run_id)
-        save()
-        stop_planes(planes, remote)
-        deploy_plane_bundle(plane, deployment, remote)
+        with tempfile.TemporaryDirectory(prefix=f"fleet-deploy-{run_id}-") as staging_root:
+            deployment = prepare_plane_deployment(plane, bundle, remote, Path(staging_root), config.simulator.host)
+            rendered = deployment.configuration
+            check_sitl_profile_listeners(config, (rendered,), remote)
+            station_endpoint = select_gcs_loopback_endpoint(plane, remote)
+            report["地面站本地端点"] = station_endpoint
+            is_sim = (
+                rendered.get("flight_control", "link_type") == "udp"
+                and is_sitl_port(endpoint_port(rendered.get("flight_control", "udp_url")))
+            )
+            expected = {"agentId": plane.plane_id, "agentType": "Vehicle", "boardIp": rendered.get("system", "board_ip"),
+                        "videoUrl": rendered.get("camera", "pod_video_url"), "isSim": is_sim}
+            stations = {
+                agent_id: {"agentId": agent_id, "agentType": "GroundStation", "boardIp": plane.host,
+                           "videoUrl": "", "isSim": True}
+                for agent_id in (station_a, station_b)
+            }
+            report["expected"] = expected
+            report["stations"] = list(stations.values())
+            report["backup"] = backup_plane_runtime(plane, remote, run_id)
+            save()
+            stop_planes(planes, remote)
+            deploy_plane_bundle(plane, deployment, remote)
         remote.run(plane, f"mkdir -p {shlex.quote(test_dir)}")
         remote.rsync_to(plane, gcs_binary, test_dir + "/gcs_sim")
         remote.rsync_to(plane, agent_info_test_binary, test_dir + "/agent_info_test")
@@ -2198,7 +2207,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
     target_id = args.target_track_id.strip()
     if sitl_auto_target and target_id:
         raise FleetError("--sitl-auto-target 使用官方雷达动态分配的唯一航迹，不接受 --target-track-id")
-    run_dir = ROOT / "logs" / "fleet" / run_id
+    run_dir = resolve_log_dir(args) / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     test_dir = f"/tmp/plane-midcourse-{run_id}"
     report = {
@@ -2262,70 +2271,71 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         if not gcs_binary.is_file():
             raise FleetError(f"缺少 {gcs_binary}，请先完成构建")
 
-        deployment = prepare_plane_deployment(plane, bundle, remote, run_dir, config.simulator.host)
-        if sitl_auto_target:
-            deployment = set_deployment_main_value(
-                deployment, "terminal_guidance", "enter_on_handover", "true")
-        configuration = deployment.configuration
-        check_sitl_profile_listeners(config, (configuration,), remote)
-        pod_model = configuration.get("camera", "pod_model")
-        seeker_type = {
-            "jielian_a2416a": "Strapdown",
-            "aisheng-d75": "TwoAxisGimbal",
-            "aisheng-d65": "TwoAxisGimbal",
-            "zhongke_d80": "TwoAxisGimbal",
-        }.get(pod_model)
-        if seeker_type is None:
-            raise FleetError(f"中制导验收不支持当前 pod_model: {pod_model or '<空>'}")
-        if sitl_auto_target and pod_model not in {"aisheng-d75", "aisheng-d65"}:
-            raise FleetError("--sitl-auto-target 要求艾晟两轴（aisheng-d75 或 aisheng-d65）场景预置")
-        raw_target_history_size = configuration.get("midcourse", "target_history_size", "20")
-        try:
-            target_history_size = int(raw_target_history_size)
-        except ValueError as exc:
-            raise FleetError(
-                f"target_history_size 无效: {raw_target_history_size}（必须为 5～30 的整数）"
-            ) from exc
-        if not 5 <= target_history_size <= 30:
-            raise FleetError(f"target_history_size 无效: {target_history_size}（必须在 5～30 范围内）")
-        flight_endpoint = configuration.get("flight_control", "udp_url")
-        if configuration.get("flight_control", "link_type") == "serial":
-            flight_endpoint = f"serial://{configuration.get('flight_control', 'serial_device')}:{configuration.get('flight_control', 'serial_baud')}"
-        raw_mode = "Velocity"
-        algorithm_reference = configuration.get("midcourse", "algorithm_config_file", DEFAULT_MIDCOURSE_CONFIG).strip()
-        algorithm_ini = deployment.directory / (algorithm_reference or DEFAULT_MIDCOURSE_CONFIG)
-        if algorithm_ini.is_file():
-            algorithm_parser = configparser.ConfigParser(
-                interpolation=None, delimiters=("=",), inline_comment_prefixes=("#", ";")
-            )
-            algorithm_parser.read_string(algorithm_ini.read_text(encoding="utf-8-sig"), source=str(algorithm_ini))
-            raw_mode = algorithm_parser.get("midcourse_algorithm", "control_output_mode", fallback="Velocity").strip()
-        mode = {
-            "velocity": "Velocity",
-            "velocity_acceleration": "VelocityAcceleration",
-            "velocityacceleration": "VelocityAcceleration",
-            "attitude": "Attitude",
-        }.get(raw_mode.lower(), raw_mode)
-        midcourse_command = {
-            "Velocity": "mode=Velocity value=VelocityAccelerationCommand",
-            "VelocityAcceleration": "mode=VelocityAcceleration value=VelocityAccelerationCommand",
-            "Attitude": "mode=Attitude value=AttitudeCommand",
-        }.get(mode)
-        if midcourse_command is None:
-            raise FleetError(f"control_output_mode 无效: {raw_mode}")
-        handover_signal = configuration.get("midcourse", "handover_signal", "handover_ready")
-        if handover_signal not in {"handover_ready", "following"}:
-            raise FleetError(f"midcourse.handover_signal 无效: {handover_signal}（必须为 handover_ready 或 following）")
-        report["flight_endpoint"] = flight_endpoint
-        report["control_output_mode"] = mode
-        report["pod_model"] = pod_model
-        report["seeker_type"] = seeker_type
-        report["target_history_size"] = target_history_size
-        report["midcourse_handover_signal"] = handover_signal
-        report["backup"] = backup_plane_runtime(plane, remote, run_id)
-        save()
-        stop_planes(planes, remote)
-        deploy_plane_bundle(plane, deployment, remote)
+        with tempfile.TemporaryDirectory(prefix=f"fleet-deploy-{run_id}-") as staging_root:
+            deployment = prepare_plane_deployment(plane, bundle, remote, Path(staging_root), config.simulator.host)
+            if sitl_auto_target:
+                deployment = set_deployment_main_value(
+                    deployment, "terminal_guidance", "enter_on_handover", "true")
+            configuration = deployment.configuration
+            check_sitl_profile_listeners(config, (configuration,), remote)
+            pod_model = configuration.get("camera", "pod_model")
+            seeker_type = {
+                "jielian_a2416a": "Strapdown",
+                "aisheng-d75": "TwoAxisGimbal",
+                "aisheng-d65": "TwoAxisGimbal",
+                "zhongke_d80": "TwoAxisGimbal",
+            }.get(pod_model)
+            if seeker_type is None:
+                raise FleetError(f"中制导验收不支持当前 pod_model: {pod_model or '<空>'}")
+            if sitl_auto_target and pod_model not in {"aisheng-d75", "aisheng-d65"}:
+                raise FleetError("--sitl-auto-target 要求艾晟两轴（aisheng-d75 或 aisheng-d65）场景预置")
+            raw_target_history_size = configuration.get("midcourse", "target_history_size", "20")
+            try:
+                target_history_size = int(raw_target_history_size)
+            except ValueError as exc:
+                raise FleetError(
+                    f"target_history_size 无效: {raw_target_history_size}（必须为 5～30 的整数）"
+                ) from exc
+            if not 5 <= target_history_size <= 30:
+                raise FleetError(f"target_history_size 无效: {target_history_size}（必须在 5～30 范围内）")
+            flight_endpoint = configuration.get("flight_control", "udp_url")
+            if configuration.get("flight_control", "link_type") == "serial":
+                flight_endpoint = f"serial://{configuration.get('flight_control', 'serial_device')}:{configuration.get('flight_control', 'serial_baud')}"
+            raw_mode = "Velocity"
+            algorithm_reference = configuration.get("midcourse", "algorithm_config_file", DEFAULT_MIDCOURSE_CONFIG).strip()
+            algorithm_ini = deployment.directory / (algorithm_reference or DEFAULT_MIDCOURSE_CONFIG)
+            if algorithm_ini.is_file():
+                algorithm_parser = configparser.ConfigParser(
+                    interpolation=None, delimiters=("=",), inline_comment_prefixes=("#", ";")
+                )
+                algorithm_parser.read_string(algorithm_ini.read_text(encoding="utf-8-sig"), source=str(algorithm_ini))
+                raw_mode = algorithm_parser.get("midcourse_algorithm", "control_output_mode", fallback="Velocity").strip()
+            mode = {
+                "velocity": "Velocity",
+                "velocity_acceleration": "VelocityAcceleration",
+                "velocityacceleration": "VelocityAcceleration",
+                "attitude": "Attitude",
+            }.get(raw_mode.lower(), raw_mode)
+            midcourse_command = {
+                "Velocity": "mode=Velocity value=VelocityAccelerationCommand",
+                "VelocityAcceleration": "mode=VelocityAcceleration value=VelocityAccelerationCommand",
+                "Attitude": "mode=Attitude value=AttitudeCommand",
+            }.get(mode)
+            if midcourse_command is None:
+                raise FleetError(f"control_output_mode 无效: {raw_mode}")
+            handover_signal = configuration.get("midcourse", "handover_signal", "handover_ready")
+            if handover_signal not in {"handover_ready", "following"}:
+                raise FleetError(f"midcourse.handover_signal 无效: {handover_signal}（必须为 handover_ready 或 following）")
+            report["flight_endpoint"] = flight_endpoint
+            report["control_output_mode"] = mode
+            report["pod_model"] = pod_model
+            report["seeker_type"] = seeker_type
+            report["target_history_size"] = target_history_size
+            report["midcourse_handover_signal"] = handover_signal
+            report["backup"] = backup_plane_runtime(plane, remote, run_id)
+            save()
+            stop_planes(planes, remote)
+            deploy_plane_bundle(plane, deployment, remote)
         check_remote_dependencies(plane, remote)
         if sitl_auto_target:
             sitl_fixture = prepare_sitl_handover_fixture(config, remote, run_id)
@@ -2736,25 +2746,27 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
 def command_test(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
     planes = selected_planes(config, args.count)
     run_id = new_run_id()
-    run_dir = ROOT / "logs" / "fleet" / run_id
+    run_dir = resolve_log_dir(args) / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     print(f"[run] run_id={run_id}, 证据目录={run_dir}")
     preflight(config, planes, remote)
     bundle = ensure_bundle()
-    deployments = [prepare_plane_deployment(plane, bundle, remote, run_dir, config.simulator.host) for plane in planes]
-    flight_ports = configured_sitl_ports(tuple(item.configuration for item in deployments))
-    for plane in planes:
-        backup_plane_runtime(plane, remote, run_id)
-    stop_planes(planes, remote)
-    for plane in planes:
-        install_system_dependencies(config, plane, remote)
-    endpoints = EndpointSet((), ())
-    if flight_ports:
-        stop_simulator(config, remote)
-        endpoints = start_simulator(config, flight_ports, remote, run_dir, start_count=len(planes))
-    for plane, deployment in zip(planes, deployments):
-        deploy_plane_bundle(plane, deployment, remote)
-        check_remote_dependencies(plane, remote)
+    with tempfile.TemporaryDirectory(prefix=f"fleet-deploy-{run_id}-") as staging_root:
+        stage_dir = Path(staging_root)
+        deployments = [prepare_plane_deployment(plane, bundle, remote, stage_dir, config.simulator.host) for plane in planes]
+        flight_ports = configured_sitl_ports(tuple(item.configuration for item in deployments))
+        for plane in planes:
+            backup_plane_runtime(plane, remote, run_id)
+        stop_planes(planes, remote)
+        for plane in planes:
+            install_system_dependencies(config, plane, remote)
+        endpoints = EndpointSet((), ())
+        if flight_ports:
+            stop_simulator(config, remote)
+            endpoints = start_simulator(config, flight_ports, remote, run_dir, start_count=len(planes))
+        for plane, deployment in zip(planes, deployments):
+            deploy_plane_bundle(plane, deployment, remote)
+            check_remote_dependencies(plane, remote)
     for plane in planes:
         start_plane(plane, remote)
     results = verify_planes(config, planes, run_id, remote, run_dir)
@@ -2784,7 +2796,7 @@ def command_down(args: argparse.Namespace, config: FleetConfig, remote: RemoteEx
 def command_verify(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
     planes = selected_planes(config, args.count)
     run_id = args.run_id
-    run_dir = ROOT / "logs" / "fleet" / run_id
+    run_dir = resolve_log_dir(args) / run_id
     if not run_dir.is_dir():
         raise FleetError(f"本地不存在待复核的运行记录: {run_dir}")
 
@@ -2817,6 +2829,12 @@ def command_verify(args: argparse.Namespace, config: FleetConfig, remote: Remote
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="测试环境清单（默认 tests/fleet.ini）")
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=None,
+        help=f"测试证据与日志输出根目录（默认 {LOG_DIR}）",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (
         ("preflight", "只执行环境和连接预检"),

@@ -36,6 +36,7 @@ SITL 测试使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.168.1.
 
 - 用户要求启动或验证多架飞机时，必须使用 `python3 tools/fleetctl.py`，不得临时拼接远端命令绕过预检。
 - `fleetctl.py` 默认读取 `tests/fleet.ini`，可通过全局选项 `--config <路径>` 指定清单，只使用清单声明的板卡。
+- `fleetctl.py` 默认将验收报告与原始日志输出至 `/tmp/onboard_logs/fleet/<run_id>/`（可通过全局选项 `--log-dir <路径>` 覆盖）；单机部署暂存目录在 `/tmp` 下自动创建并在同步完成后即时回收，不向源码工作区写入临时日志或运行包副本。
 - 对已安装自启服务的板卡，执行 `sudo systemctl disable --now plane.service` 后再运行 `fleetctl` 的部署与启停测试。
 - 请求数量超过清单声明数量时，只报告环境不足，不启动部分 SITL 或机载程序。
 - 板端架构或 Ubuntu 版本与清单不一致时，必须在修改远端环境前终止，不得跨发行版混装 APT 依赖。
@@ -60,7 +61,7 @@ python3 tools/fleetctl.py test-presence --count 2
 ```
 
 该命令预检并操作清单中的前两块板卡，备份旧程序及配置，验证双向正常退出、恢复上线，再终止二号机进程以验证异常退出及恢复。
-初始和结束各观察 `10 秒`，检查重复上下线和位置更新日志。报告及各阶段原始日志保存在 `logs/fleet/<run_id>/`，成功后双机保持运行。
+初始和结束各观察 `10 秒`，检查重复上下线和位置更新日志。报告及各阶段原始日志保存在 `/tmp/onboard_logs/fleet/<run_id>/`，成功后双机保持运行。
 
 用户按包内预置手动启动 `192.168.1.56` 的 PX4 SITL（默认一号机端口为 `14580`）后，部署一号机并验证中末制导（不启停 SITL）：
 
@@ -91,7 +92,7 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 要求收到当前 `pod_model` 的实际吊舱遥测（自动锁定验收还须确认状态反馈和抓包证据）。观测 GCS 不接管雷达 UDP 输入、不发布目标，也不发送 Task、Command 或 Task Stop。
 输出 `"环境已就绪，可以开始下发反无任务。"` 后，由用户保持目标雷达更新并下发任务，按实际 `taskId` 和目标航迹验证初始化、Offboard 持续控制、平台式 `updateGimbal` 及至少 `5 秒`稳定的 `1 Hz` 中制导日志与持续目标更新。
 `terminal_guidance.enter_on_handover=false` 时验证完整交班条件满足后仍持续中制导且未发送 `Start`；设为 `true` 时验证中末制导交班和打击状态。
-正常阶段通过后提示用户暂停该目标更新，验证严格超过配置阈值后的失败日志、Offboard 停止、会话清理和 `TaskState::Failed`；恢复目标数据后旧任务不得重启。报告及原始证据保存在 `logs/fleet/<run_id>/`。
+正常阶段通过后提示用户暂停该目标更新，验证严格超过配置阈值后的失败日志、Offboard 停止、会话清理和 `TaskState::Failed`；恢复目标数据后旧任务不得重启。报告及原始证据保存在 `/tmp/onboard_logs/fleet/<run_id>/`。
 
 监控会话中断时，不重启现场复核并重写该次报告（将当前板端日志采集到指定本地证据目录，不读取板端历史运行）：
 
@@ -480,7 +481,7 @@ dyt_tg_sim start -m status_timeout
 `striking` 验证进入打击后持续运行并由 Task Stop 清理，`failed` 验证飞控失败，`start_timeout` 验证 `200 ms` 启动超时，
 `status_timeout` 验证 `1000 ms` 状态更新超时；模拟模块进入 `Striking` 后以 `100 Hz` 接管交班前最后一帧姿态设定值，
 不发送模式切换命令，也不进入实机启动配置。板端验收只有在用户确认 SITL 已启动后才允许发送控制；网络、权限或仿真环境缺失时必须明确报告阻塞。
-报告保存在 `logs/fleet/<run_id>/midcourse-report.json`，并保留各阶段 GCS 和机载原始日志。
+报告保存在 `/tmp/onboard_logs/fleet/<run_id>/midcourse-report.json`，并保留各阶段 GCS 和机载原始日志。
 
 ### 8.1 端到端（E2E）分支验收
 
@@ -572,4 +573,4 @@ python3 tools/fleetctl.py test-agent-info --count 1
 6. 不存在的 Agent 返回无响应或超时，非法查询类型明确失败。
 7. 板端二进制校验和依赖自检成功，机载保持运行，SITL 环境中验证飞控连接和遥测。
 
-不重启 SITL，除链路状态隔离验证所需的业务报文外不下发任务或飞控动作，不连接或处理视频流。证据保存到 `logs/fleet/<run_id>/agent-info-report.json` 及对应原始日志。
+不重启 SITL，除链路状态隔离验证所需的业务报文外不下发任务或飞控动作，不连接或处理视频流。证据保存到 `/tmp/onboard_logs/fleet/<run_id>/agent-info-report.json` 及对应原始日志。

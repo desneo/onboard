@@ -288,7 +288,7 @@ pgrep -a -x plane
 
 ### 中末制导自动化验收与 PX4 末制导模拟
 
-按 `tests/fleet.ini` 在仿真主机 `192.168.1.56` 启动 PX4 SITL 后，可通过 `fleetctl.py` 部署到 `uav1`（`192.168.1.100:/home/firefly/plane`）执行验收（报告输出至 `logs/fleet/<run_id>/`）：
+按 `tests/fleet.ini` 在仿真主机 `192.168.1.56` 启动 PX4 SITL 后，可通过 `fleetctl.py` 部署到 `uav1`（`192.168.1.100:/home/firefly/plane`）执行验收（报告默认输出至 `/tmp/onboard_logs/fleet/<run_id>/`，可通过全局选项 `--log-dir <路径>` 覆盖）：
 
 ```bash
 # 指定目标航迹验证中制导初始化、增量更新与停止清理
