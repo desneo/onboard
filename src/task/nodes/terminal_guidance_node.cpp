@@ -41,13 +41,13 @@ BT::NodeStatus TerminalGuidanceNode::checkFinish() {
     if (status && status->link_generation == link_generation_ && status->received_at != Clock::time_point{} &&
         status->received_at <= now &&
         now - status->received_at <=
-            std::chrono::milliseconds(app_config_->terminal_guidance_status_timeout_ms)) {
+            std::chrono::milliseconds(app_config_->px4_terminal_status_timeout_ms)) {
         last_status_received_at_ = status->received_at;
         last_state_ = status->state;
         switch (status->state) {
             case plane::flight_control::TerminalGuidanceState::NotStarted:
                 if (striking_seen_) {
-                    record_failure("末制导运行期间 state 异常恢复为 NotStarted");
+                    record_failure("末制导运行期间 state 异常恢复为 NotStarted", /*retryable=*/true);
                     return BT::NodeStatus::FAILURE;
                 }
                 break;
@@ -58,24 +58,25 @@ BT::NodeStatus TerminalGuidanceNode::checkFinish() {
                 }
                 return BT::NodeStatus::RUNNING;
             case plane::flight_control::TerminalGuidanceState::Failed:
-                record_failure("飞控上报末制导打击失败: state=Failed");
+                record_failure("飞控上报末制导打击失败: state=Failed", /*retryable=*/true);
                 return BT::NodeStatus::FAILURE;
         }
     }
 
     if (striking_seen_) {
         if (now - last_status_received_at_ >
-            std::chrono::milliseconds(app_config_->terminal_guidance_status_timeout_ms)) {
+            std::chrono::milliseconds(app_config_->px4_terminal_status_timeout_ms)) {
             record_failure("末制导状态更新超时（status_timeout_ms=" +
-                           std::to_string(app_config_->terminal_guidance_status_timeout_ms) + "）");
+                           std::to_string(app_config_->px4_terminal_status_timeout_ms) + "）");
             return BT::NodeStatus::FAILURE;
         }
         return BT::NodeStatus::RUNNING;
     }
 
-    if (now - started_at_ >= std::chrono::milliseconds(app_config_->terminal_guidance_start_timeout_ms)) {
+    if (now - started_at_ >= std::chrono::milliseconds(app_config_->px4_terminal_start_timeout_ms)) {
         record_failure("末制导启动确认超时（start_timeout_ms=" +
-                       std::to_string(app_config_->terminal_guidance_start_timeout_ms) + "）");
+                           std::to_string(app_config_->px4_terminal_start_timeout_ms) + "）",
+                       /*retryable=*/true);
         return BT::NodeStatus::FAILURE;
     }
     if (now - last_start_sent_at_ >= kCommandRetryInterval) {

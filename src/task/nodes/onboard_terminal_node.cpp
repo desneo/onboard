@@ -6,18 +6,26 @@
 namespace plane::task {
 
 bool OnboardTerminalNode::dispatch(std::string& error) {
-    if (controller_->activate(error)) {
+    const bool reattack_armed =
+        context_ != nullptr &&
+        app_config_->anti_uav_guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseOnboardTerminal &&
+        app_config_->midcourse_reattack_following_on_failure && app_config_->midcourse_enter_on_handover &&
+        context_->attackAttempt == 1 &&
+        context_->activeHandoverSignal == plane::core::MidcourseHandoverSignal::HandoverReady;
+    bool retryable = false;
+    if (controller_->activate(error, reattack_armed, &retryable)) {
         return true;
     }
-    record_failure(error);
+    record_failure(error, retryable);
     return false;
 }
 
 BT::NodeStatus OnboardTerminalNode::checkFinish() {
     std::string error;
-    if (controller_->poll(error) == OnboardTerminalController::Status::Failure) {
-        SPDLOG_ERROR("机载末制导失败: {}", error);
-        record_failure(error);
+    bool retryable = false;
+    if (controller_->poll(error, &retryable) == OnboardTerminalController::Status::Failure) {
+        SPDLOG_ERROR("机载末制导失败: retryable={} 原因={}", retryable, error);
+        record_failure(error, retryable);
         return BT::NodeStatus::FAILURE;
     }
     return BT::NodeStatus::RUNNING;

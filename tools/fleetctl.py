@@ -1089,6 +1089,10 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
         raise FleetError(f"运行包 {PLANE_CONFIG} 不支持 [midcourse_algorithm] 章节，请使用独立算法配置文件")
     if parser.has_section("terminal_algorithm"):
         raise FleetError(f"运行包 {PLANE_CONFIG} 不支持 [terminal_algorithm] 章节，请使用独立算法配置文件")
+    if parser.has_section("terminal_guidance"):
+        raise FleetError(f"运行包 {PLANE_CONFIG} 不支持 [terminal_guidance] 章节，请使用 [px4_terminal] 与 midcourse.enter_on_handover")
+    if parser.has_section("terminal_alg"):
+        raise FleetError(f"运行包 {PLANE_CONFIG} 不支持 [terminal_alg] 章节，请使用 [onboard_terminal]")
     if parser.has_option("deployment", "gimbal_config_file"):
         raise FleetError(f"运行包 {PLANE_CONFIG} 不支持 deployment.gimbal_config_file，请使用 deployment.seeker_config_dir")
     algorithm_reference = configuration.get("midcourse", "algorithm_config_file", DEFAULT_MIDCOURSE_CONFIG).strip()
@@ -1104,39 +1108,39 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
         raise FleetError(f"读取中制导算法参数文件失败: {exc}") from exc
     if not algorithm_parser.has_section("midcourse_algorithm"):
         raise FleetError("中制导算法参数文件缺少 [midcourse_algorithm] 章节")
-    guidance_mode = parser.get("anti-uav", "guidance_mode", fallback="midcourse").strip()
-    if guidance_mode not in {"midcourse", "midcourse_e2e", "midcourse_terminal", "e2e"}:
+    guidance_mode = parser.get("anti-uav", "guidance_mode", fallback="midcourse_px4_terminal").strip()
+    if guidance_mode not in {"midcourse_px4_terminal", "midcourse_e2e", "midcourse_onboard_terminal", "e2e"}:
         raise FleetError(
             f"运行包 {PLANE_CONFIG} 的 anti-uav.guidance_mode 非法: {guidance_mode}"
-            "（仅允许 midcourse、midcourse_e2e、midcourse_terminal 或 e2e）"
+            "（仅允许 midcourse_px4_terminal、midcourse_e2e、midcourse_onboard_terminal 或 e2e）"
         )
     e2e_config_reference = parser.get("e2e", "config_file", fallback=DEFAULT_E2E_CONFIG).strip()
     if guidance_mode in {"e2e", "midcourse_e2e"} or parser.has_option("e2e", "config_file"):
         if not e2e_config_reference:
             raise FleetError(f"运行包 {PLANE_CONFIG} 的 e2e.config_file 不能为空")
         bundle_config_file(bundle, e2e_config_reference, "e2e.config_file")
-    if parser.has_option("terminal_alg", "algorithm_config_file"):
+    if parser.has_option("onboard_terminal", "algorithm_config_file"):
         raise FleetError(
-            f"运行包 {PLANE_CONFIG} 不支持 terminal_alg.algorithm_config_file，请使用 terminal_alg.config_dir"
+            f"运行包 {PLANE_CONFIG} 不支持 onboard_terminal.algorithm_config_file，请使用 onboard_terminal.config_dir"
         )
-    terminal_config_dir = parser.get("terminal_alg", "config_dir", fallback=DEFAULT_TERMINAL_CONFIG_DIR).strip()
-    if guidance_mode == "midcourse_terminal" or parser.has_option("terminal_alg", "config_dir"):
+    terminal_config_dir = parser.get("onboard_terminal", "config_dir", fallback=DEFAULT_TERMINAL_CONFIG_DIR).strip()
+    if guidance_mode == "midcourse_onboard_terminal" or parser.has_option("onboard_terminal", "config_dir"):
         if not terminal_config_dir:
-            raise FleetError(f"运行包 {PLANE_CONFIG} 的 terminal_alg.config_dir 不能为空")
+            raise FleetError(f"运行包 {PLANE_CONFIG} 的 onboard_terminal.config_dir 不能为空")
         pod_model = configuration.get("camera", "pod_model")
         if pod_model == "jielian_a2416a":
             terminal_candidates = (TERMINAL_STRAPDOWN_INI,)
         elif pod_model in {"aisheng-d75", "aisheng-d65", "zhongke_d80"}:
             terminal_candidates = (TERMINAL_GIMBAL_INI,)
-        elif guidance_mode == "midcourse_terminal":
+        elif guidance_mode == "midcourse_onboard_terminal":
             raise FleetError(
-                f"运行包 {PLANE_CONFIG} 启用 midcourse_terminal 时不支持该 pod_model: {pod_model or '<空>'}"
+                f"运行包 {PLANE_CONFIG} 启用 midcourse_onboard_terminal 时不支持该 pod_model: {pod_model or '<空>'}"
             )
         else:
             terminal_candidates = (TERMINAL_STRAPDOWN_INI, TERMINAL_GIMBAL_INI)
         for ini_name in terminal_candidates:
             terminal_reference = f"{terminal_config_dir.rstrip('/')}/{ini_name}"
-            terminal_file = bundle_config_file(bundle, terminal_reference, "terminal_alg.config_dir")
+            terminal_file = bundle_config_file(bundle, terminal_reference, "onboard_terminal.config_dir")
             terminal_parser = configparser.ConfigParser(
                 interpolation=None, delimiters=("=",), inline_comment_prefixes=("#", ";")
             )
@@ -2317,7 +2321,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             deployment = prepare_plane_deployment(plane, bundle, remote, Path(staging_root), config.simulator.host)
             if sitl_auto_target:
                 deployment = set_deployment_main_value(
-                    deployment, "terminal_guidance", "enter_on_handover", "true")
+                    deployment, "midcourse", "enter_on_handover", "true")
             configuration = deployment.configuration
             check_sitl_profile_listeners(config, (configuration,), remote)
             pod_model = configuration.get("camera", "pod_model")
@@ -2381,7 +2385,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         check_remote_dependencies(plane, remote)
         if sitl_auto_target:
             sitl_fixture = prepare_sitl_handover_fixture(config, remote, run_id)
-            report["terminal_guidance_enter_on_handover"] = True
+            report["midcourse_enter_on_handover"] = True
             save()
         remote.run(plane, f"mkdir -p {shlex.quote(test_dir)}")
         remote.rsync_to(plane, gcs_binary, test_dir + "/gcs_sim")

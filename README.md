@@ -183,20 +183,21 @@ pgrep -a -x plane
 | `behavior_tree.mission_start_timeout_ms` | `3000` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |
 | `behavior_tree.height_adjust_tolerance_m` | `1.0` | `1.0` | 航线开始前相对高度调整的到达容差（m） |
 | `safety.alert_voltage_threshold_v` | `21.0` | `21.0` | 实机电池低电压告警阈值（V；命中 SITL 端口时自动禁用） |
-| `anti-uav.guidance_mode` | `midcourse` | `midcourse_e2e` | 反无任务制导分支（支持 `midcourse` 中制导+飞控末制导、`midcourse_e2e` 中制导预热+机载 E2E 末制导、`midcourse_terminal` 中制导+机载 `terminal_alg` 末制导或 `e2e` 全程端到端，重启生效） |
+| `anti-uav.guidance_mode` | `midcourse_px4_terminal` | `midcourse_e2e` | 反无任务制导分支（支持 `midcourse_px4_terminal` 中制导+PX4 飞控末制导、`midcourse_e2e` 中制导预热+机载 E2E 末制导、`midcourse_onboard_terminal` 中制导+机载传统末制导或 `e2e` 全程端到端，重启生效） |
 | `midcourse.target_history_size` | 必填（`5`～`30`） | `20` | 单航迹缓存帧数及两阶段 `AntiUav` 中制导初始化所需的严格递增有效雷达帧数 |
 | `midcourse.init_timeout_ms` | `30000` | `30000` | 进入中制导节点后等待集齐 `target_history_size` 帧雷达历史的超时（ms） |
 | `midcourse.target_timeout_ms` | 必填（正整数） | `5000` | `WaitTarget` 首帧门控及中制导阶段当前目标连续无有效更新的失败超时（ms） |
-| `midcourse.handover_signal` | `handover_ready` | `following` | 触发导引头自动锁定、交接提示及交班判定的算法信号（`handover_ready` 或 `following`） |
+| `midcourse.handover_signal` | `handover_ready` | `following` | 触发导引头自动锁定、交接提示及交班判定的算法信号（`handover_ready` 迎头或 `following` 尾追） |
+| `midcourse.reattack_following_on_failure` | `false` | `true` | 首轮迎头（`handover_ready`）交班进入末制导后发生可重攻打击失败时，是否自动切回中制导并以 `following` 执行二次尾追（最多 1 次） |
+| `midcourse.enter_on_handover` | `true` | `false` | 满足完整交班条件后是否进入末制导（适用于所有含中制导的两阶段分支：`true` 交班进入对应末制导；`false` 仅提示并继续中制导） |
 | `midcourse.algorithm_config_file` | `lib/midcourse_algorithm.ini` | `lib/midcourse_algorithm.ini` | 中制导算法与平台共享 INI 路径（显式配置含随包配置时启动期校验非空且含 `[midcourse_algorithm]` 节） |
-| `terminal_guidance.enter_on_handover` | `true` | `true` | 满足完整交班条件后是否进入末制导（`true` 下发 `Start` 交班；`false` 仅提示并继续中制导） |
-| `terminal_guidance.status_validity_ms` | `200` | `200` | 交班前飞控末制导状态允许的最大接收间隔（ms，正整数） |
-| `terminal_guidance.start_timeout_ms` | `200` | `200` | 首次下发 `Start` 后等待飞控进入 `Striking` 的确认超时（ms，正整数） |
-| `terminal_guidance.status_timeout_ms` | `1000` | `1000` | `Striking` 期间允许的最大状态接收间隔（ms，正整数） |
-| `terminal_guidance.stop_timeout_ms` | `200` | `200` | 退出清理时按 `50 ms` 周期重发 `Stop` 的最大等待时间（ms，正整数） |
-| `terminal_alg.config_dir` | `lib` | `lib` | 机载末制导算法（`terminal_alg`）分档 INI 目录，按本机 `pod_model` 自动选取 `terminal_strapdown.ini`（捷联）或 `terminal_two_axis_gimbal.ini`（两轴平台） |
-| `terminal_alg.control_rate_hz` | `50` | `50` | 机载末制导独立控制循环频率（Hz，范围 `1`～`500`） |
-| `terminal_alg.timeout_ms` | `60000` | `60000` | `midcourse_terminal` 模式进入 `OnboardTerminal` 后的最长允许运行时间（ms，正整数），超时切回 `Hold` 并判任务失败 |
+| `px4_terminal.status_validity_ms` | `200` | `200` | 交班前飞控末制导状态允许的最大接收间隔（ms，正整数） |
+| `px4_terminal.start_timeout_ms` | `200` | `200` | 首次下发 `Start` 后等待飞控进入 `Striking` 的确认超时（ms，正整数） |
+| `px4_terminal.status_timeout_ms` | `1000` | `1000` | `Striking` 期间允许的最大状态接收间隔（ms，正整数） |
+| `px4_terminal.stop_timeout_ms` | `200` | `200` | 退出清理时按 `50 ms` 周期重发 `Stop` 的最大等待时间（ms，正整数） |
+| `onboard_terminal.config_dir` | `lib` | `lib` | 机载末制导算法（`libterminal_alg.so`）分档 INI 目录，按本机 `pod_model` 自动选取 `terminal_strapdown.ini`（捷联）或 `terminal_two_axis_gimbal.ini`（两轴平台） |
+| `onboard_terminal.control_rate_hz` | `50` | `50` | 机载末制导独立控制循环频率（Hz，范围 `1`～`500`） |
+| `onboard_terminal.timeout_ms` | `60000` | `60000` | `midcourse_onboard_terminal` 模式进入 `OnboardTerminal` 后的最长允许运行时间（ms，正整数），超时切回 `Hold` 并判任务失败 |
 | `e2e.config_file` | `config/e2e/config/e2e.json` | `config/e2e/config/e2e.json` | 端到端制导算法唯一顶层装配 JSON 路径（`guidance_mode` 为 `e2e` 或 `midcourse_e2e`，或显式配置时启动期校验可读） |
 | `e2e.auto_track_distance_m` | `200.0` | `200.0` | 靶机与本机水平大地线距离小于该阈值（m，有限正数）时开启导引头自动跟踪（`AutoLockTarget`） |
 | `e2e.timeout_ms` | `300000` | `300000` | 全程 `e2e` 模式进入 `E2e` 后的最长允许运行时间（ms，正整数，默认 5 分钟，按 `5000 m` 拦截空域核定），超时切回 `Hold` 并判任务失败 |
@@ -259,7 +260,7 @@ pgrep -a -x plane
 
 脱机配置与排障红线：
 
-1. `config/plane.ini` 严禁写入 `[midcourse_algorithm]`、`[terminal_algorithm]` 节或废弃键 `deployment.gimbal_config_file`（存在即启动失败），且机载不以飞控 `MPC_*` 参数缓存覆盖算法限值。
+1. `config/plane.ini` 严禁写入未知配置节或未知配置项（含 `[midcourse_algorithm]`、`[terminal_algorithm]` 等外部算法节与未定义键名，存在即启动失败），且机载不以飞控 `MPC_*` 参数缓存覆盖算法限值。
 2. `pod_model` 留空、未知或设为 `two_axis` 时无法映射算法导引头类型，禁止启动 `AntiUav` 中制导任务（仅支持 `aisheng-d75`、`aisheng-d65`、`zhongke_d80`、`jielian_a2416a`）。
 3. 本机已启用非回环网卡 IPv4 无法在 `profile` 中唯一命中 `board_ip` 时程序启动即退出；`pod_local_ip` 缺失、非法或绑定失败仅禁用吊舱控制并通过日志与 `PodState` 提示，不阻断飞控和 Zenoh 启动。
 4. UDP 飞控端口位于 `14580`～`14589`（或兼容段 `14280`～`14289`）时判定 `isSim=true`，自动禁用低电压告警并以 MAVSDK `GroundStation` 身份发送 GCS 心跳（串口及其他 UDP 端口为 `CompanionComputer` 实机身份）。

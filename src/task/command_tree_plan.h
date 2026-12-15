@@ -16,6 +16,6 @@ std::vector<std::string> command_node_names(plane::common::CommandType type,
 /// AntiUav 任务按当前飞行状态与制导方案生成节点序列，首帧目标就绪后进入 Midcourse 或 E2e。
 std::vector<std::string> anti_uav_node_names(
     const plane::flight_control::FlightStatus& flight_status,
-    plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::Midcourse);
+    plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal);
 
 }  // namespace plane::task

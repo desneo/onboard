@@ -296,6 +296,7 @@ struct E2eController::Impl {
         std::string locked_track_id;
         std::uint64_t target_revision = 0;
         std::atomic<bool> prewarm_only{false};
+        std::atomic<bool> reattack_fallback_armed{false};
         std::int64_t prewarm_start_ms = 0;
         std::atomic<std::int64_t> session_start_ms{0};
         std::uint32_t cue_sequence = 0;
@@ -386,17 +387,48 @@ struct E2eController::Impl {
         wakeup_cv.notify_all();
     }
 
-    void record_failure(std::string reason) {
+    void record_failure(std::string reason, bool retryable = false) {
         {
             std::lock_guard<std::mutex> lock(state_mutex);
             if (!failed) {
                 failed = true;
                 failure_reason = std::move(reason);
+                failure_retryable = retryable;
             }
         }
         state_cv.notify_all();
         stop_requested.store(true, std::memory_order_release);
         notify_control_thread();
+    }
+
+    /// 迎头打击可重攻失败时，立刻以当前速度与航向切回 Offboard 速度保活，
+    /// 避免后续 E2E 线程停止与黑匣子刷盘期间设定值断流导致飞控切 Hold 误触人工接管。
+    bool finish_retryable_strike_failure(Session& s, const plane::flight_control::OwnMotionState& motion,
+                                         std::string reason) {
+        release_task_gimbal(s);
+        if (!s.reattack_fallback_armed.load(std::memory_order_acquire)) {
+            flight_control.clear_offboard();
+            record_failure(std::move(reason), /*retryable=*/false);
+            return false;
+        }
+        plane::common::NedVelocity hold_vel{};
+        if (std::isfinite(motion.vn_m_s) && std::isfinite(motion.ve_m_s) && std::isfinite(motion.vd_m_s)) {
+            hold_vel.north_m_s = motion.vn_m_s;
+            hold_vel.east_m_s = motion.ve_m_s;
+            hold_vel.down_m_s = motion.vd_m_s;
+        }
+        if (std::isfinite(motion.yaw_deg)) {
+            hold_vel.yaw_deg = motion.yaw_deg;
+        }
+        std::string fc_error;
+        if (!flight_control.set_ned_velocity(hold_vel, fc_error)) {
+            SPDLOG_ERROR("E2E 迎头失败切回 Offboard 速度保活失败，取消二次尾追并切 Hold: error={}", fc_error);
+            flight_control.clear_offboard();
+            record_failure(reason + "（Offboard 速度保活切换失败: " + fc_error + "）", /*retryable=*/false);
+            return false;
+        }
+        record_failure(std::move(reason), /*retryable=*/true);
+        return true;
     }
 
     void sync_latest_target(Session& s, double now_s) {
@@ -561,9 +593,9 @@ struct E2eController::Impl {
             const int timeout_ms = active_timeout_ms();
             if (!in_prewarm && elapsed_ms > timeout_ms) {
                 SPDLOG_ERROR("E2E 制导运行超时，触发安全退出: elapsed_ms={} timeout_ms={}", elapsed_ms, timeout_ms);
-                release_task_gimbal(*s);
-                flight_control.clear_offboard();
-                record_failure(fmt::format("E2E 制导超时: timeout_ms={}", timeout_ms));
+                const auto current_motion = flight_control.own_motion_state();
+                finish_retryable_strike_failure(*s, current_motion,
+                                                fmt::format("E2E 制导超时: timeout_ms={}", timeout_ms));
                 return;
             }
 
@@ -598,14 +630,16 @@ struct E2eController::Impl {
                         std::chrono::duration_cast<std::chrono::milliseconds>(tick_now - *s->optical_loss_since)
                             .count();
                     if (loss_ms >= config.e2e_optical_loss_timeout_ms) {
+                        const bool reattack_armed = s->reattack_fallback_armed.load(std::memory_order_acquire);
                         SPDLOG_ERROR(
-                            "midcourse_e2e 末端阶段导引头连续丢失目标超时，结束任务并切回 Hold 悬停: loss_ms={} "
+                            "midcourse_e2e 末端阶段导引头连续丢失目标超时，{}: loss_ms={} "
                             "optical_loss_timeout_ms={}",
-                            loss_ms, config.e2e_optical_loss_timeout_ms);
-                        release_task_gimbal(*s);
-                        flight_control.clear_offboard();
-                        record_failure(fmt::format("E2E 末端导引头连续丢失目标超时: loss_ms={} optical_loss_timeout_ms={}",
-                                                   loss_ms, config.e2e_optical_loss_timeout_ms));
+                            reattack_armed ? "准备转入二次尾追" : "结束任务并切回 Hold 悬停", loss_ms,
+                            config.e2e_optical_loss_timeout_ms);
+                        finish_retryable_strike_failure(
+                            *s, motion,
+                            fmt::format("E2E 末端导引头连续丢失目标超时: loss_ms={} optical_loss_timeout_ms={}",
+                                        loss_ms, config.e2e_optical_loss_timeout_ms));
                         return;
                     }
                 }
@@ -685,6 +719,14 @@ struct E2eController::Impl {
                 const char* safety_name = plane::algorithm::e2e_safety_state_name(out.safety_state);
                 SPDLOG_WARN("E2E 安全仲裁状态切换: safety_state={} safety_intervened={}",
                             safety_name ? safety_name : "Unknown", out.safety_intervened);
+            }
+
+            if (active_now && out.mode == plane::algorithm::E2eMode::Active &&
+                out.safety_state == plane::algorithm::E2eSafetyState::PassAbortLatched &&
+                s->reattack_fallback_armed.load(std::memory_order_acquire)) {
+                SPDLOG_WARN("midcourse_e2e 首轮迎头触发 PassAbortLatched 越点改平保护，立即判定迎头失败并转入二次尾追");
+                finish_retryable_strike_failure(*s, motion, "E2E 迎头打击触发越点改平保护（PassAbortLatched）");
+                return;
             }
 
             if (active_now && out.mode == plane::algorithm::E2eMode::Active &&
@@ -848,6 +890,7 @@ struct E2eController::Impl {
         {
             std::lock_guard<std::mutex> state_lock(state_mutex);
             failed = false;
+            failure_retryable = false;
             failure_reason.clear();
             activate_requested = false;
             activated = false;
@@ -947,6 +990,7 @@ struct E2eController::Impl {
     std::thread control_thread;
     std::atomic<bool> stop_requested{false};
     bool failed = false;
+    bool failure_retryable = false;
     std::string failure_reason;
     bool activate_requested = false;
     bool activated = false;
@@ -975,7 +1019,7 @@ bool E2eController::begin_prewarm(const std::string& target_track_id, std::uint6
 }
 
 bool E2eController::activate_or_begin(const std::string& target_track_id, std::uint64_t target_revision,
-                                      std::string& error) {
+                                      std::string& error, bool reattack_fallback_armed) {
     bool wait_for_activation = false;
     {
         std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
@@ -986,6 +1030,7 @@ bool E2eController::activate_or_begin(const std::string& target_track_id, std::u
                 return false;
             }
             if (!impl_->loop_exited) {
+                impl_->session->reattack_fallback_armed.store(reattack_fallback_armed, std::memory_order_release);
                 impl_->activate_requested = true;
                 impl_->activated = false;
                 wait_for_activation = true;
@@ -1053,8 +1098,11 @@ void E2eController::handoff_auto_lock(bool auto_lock_requested) {
     }
 }
 
-E2eController::Status E2eController::poll(std::string& error) {
+E2eController::Status E2eController::poll(std::string& error, bool* retryable_out) {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    if (retryable_out) {
+        *retryable_out = impl_->failed && impl_->failure_retryable;
+    }
     if (impl_->failed) {
         error = impl_->failure_reason;
         return Status::Failure;

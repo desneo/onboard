@@ -96,7 +96,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 - **单执行槽无等待队列**：任意时刻只允许一个 `Task` 或独立 `Command` 执行；新控制请求由 `Task Scheduler` 先中止当前执行再启动最新内容。`SelfCheck` 仅占用空闲调度槽，基础指令与自检优先级规则见 [`SPEC.md#41-控制模型`](SPEC.md#41-控制模型) 与 [`SPEC.md#42-基础指令`](SPEC.md#42-基础指令)。
 - **调度与执行分离**：`Task Scheduler` 不创建 BehaviorTree，也不直接调用 PX4；`Task Execution Engine` 在行为树节点内同步调用 `Flight Control`、`State` 和 `Camera Control` 能力。
 - **MAVSDK 连接身份**：连接 UDP `14580`～`14589` 或兼容仿真端口 `14280`～`14289` 时以 MAVSDK `GroundStation` 身份发送 GCS 心跳；串口及其他 UDP 端口以 `CompanionComputer` 身份接入。
-- **MAVLink 消息级速率请求**：飞控连接后（重建或设置失败按周期重试），按 `[flight_control].telemetry_rate_hz`（默认 `30 Hz`）异步请求 `GLOBAL_POSITION_INT`（同时驱动 `position` 与 `velocity_ned`）和 `ATTITUDE`（同时驱动 `attitude_euler` 与 `angular_velocity_body`；当 `[anti-uav].guidance_mode` 为 `e2e`、`midcourse_e2e` 或 `midcourse_terminal` 时 `ATTITUDE` 请求频率自动提升至 `max(telemetry_rate_hz, 100) Hz` 以支撑姿态 `Slerp` 消旋与高频 `omega_body_rad_s` 解算）；`EXTENDED_SYS_STATE` 实机请求 `2 Hz`、SITL 请求 `10 Hz`；`VFR_HUD` 固定请求 `2 Hz`；同时在当前机载链路上显式停发 `HIGHRES_IMU`、`ATTITUDE_QUATERNION`、`GPS_RAW_INT`、`LOCAL_POSITION_NED`、`ODOMETRY` 等未使用的默认高频遥测流（不影响 QGC 链路与飞控日志）。
+- **MAVLink 消息级速率请求**：飞控连接后（重建或设置失败按周期重试），按 `[flight_control].telemetry_rate_hz`（默认 `30 Hz`）异步请求 `GLOBAL_POSITION_INT`（同时驱动 `position` 与 `velocity_ned`）和 `ATTITUDE`（同时驱动 `attitude_euler` 与 `angular_velocity_body`；当 `[anti-uav].guidance_mode` 为 `e2e`、`midcourse_e2e` 或 `midcourse_onboard_terminal` 时 `ATTITUDE` 请求频率自动提升至 `max(telemetry_rate_hz, 100) Hz` 以支撑姿态 `Slerp` 消旋与高频 `omega_body_rad_s` 解算）；`EXTENDED_SYS_STATE` 实机请求 `2 Hz`、SITL 请求 `10 Hz`；`VFR_HUD` 固定请求 `2 Hz`；同时在当前机载链路上显式停发 `HIGHRES_IMU`、`ATTITUDE_QUATERNION`、`GPS_RAW_INT`、`LOCAL_POSITION_NED`、`ODOMETRY` 等未使用的默认高频遥测流（不影响 QGC 链路与飞控日志）。
 - **状态通知与拉取分离**：`Flight Control` 仅在电压或飞控连接状态变化时发布 `kOwnStateChanged` 通知 `StateMonitor`；对外 `VehicleState` 由 `Communication` 按 `[system].state_report_period_ms` 独立拉取。
 
 ### 3.2 通信与设备传输边界
@@ -264,7 +264,7 @@ Radar UDP :7790 ── gcs_sim ──┘
      捷联传 `quat_body_to_ned = nullopt`），有效输出首次满足 `midcourse.handover_signal` 时先声明任务自动锁定，
      再下发飞控设定值（`Velocity`／`VelocityAcceleration` 下发纯 NED 速度与航向，`Attitude` 下发姿态四元数与
      归一化推力，飞控层先发设定值再启动 Offboard），下发成功后立即调用 `getTelemetry()` 刷新最新 `MidcourseState` 快照；
-   - 紧接检查交班条件：满足完整交班条件且 `terminal_guidance.enter_on_handover = true` 时，在**同一 BT tick 内**
+   - 紧接检查交班条件：满足完整交班条件且 `midcourse.enter_on_handover = true` 时，在**同一 BT tick 内**
      停止任务云台角度控制（保持任务自动锁定维持期望至任务退出）、清空 `MidcourseState`、停止机载 MAVSDK 设定值重发并发送首个末制导 `Start`（保持 PX4
      Offboard，杜绝机载与飞控并发发布设定值）；
    - 继续留在中制导时，在两轴型号未人工机械接管且导引头未处于
@@ -284,8 +284,13 @@ Radar UDP :7790 ── gcs_sim ──┘
 
 **契约 D：`OnboardTerminalController` 50 Hz 独立线程与接口调用契约**
 
-1. **后台就绪监测（`Standby`）**：`midcourse_terminal` 模式在 `MidcourseController` 锁定航迹后通过 `OnboardTerminalHooks::begin_standby` 校验由 `[terminal_alg].config_dir` 与本机 `pod_model` 解析出的分档 INI（`terminal_strapdown.ini` 或 `terminal_two_axis_gimbal.ini`）中 `seeker_type` 与本机 `SeekerType` 一致，调用 `TerminalAlgorithm::initFromIni(ini_path, 1.0 / control_rate_hz, error)` 并启动独立 `50 Hz` 单调时钟线程（处于 `NotStarted` 态，不输出飞控与云台控制）；每拍以 `own_motion_state()` 构造 `EgoState`（含 `quat_body_to_ned` 与 `omega_body_rad_s`），仅在 `PodOpticalState.frame_sequence` 递增或连接变化时按 `SeekerType` 分别调用 `updateStrapdownSeeker` 或 `updatePlatformSeeker`，再固定周期调用 `update()` 刷新缓存 `TerminalStatus`。
-2. **零跳变交班与独占直发**：满足中制导交班信号、`status.state == NotStarted && status.ready` 与 `enter_on_handover == true` 时，中制导释放任务云台引导并保持同一 `mavsdk::Offboard` 会话不断开；`OnboardTerminalNode::dispatch` 调用 `activate()` 唤醒 `50 Hz` 线程原子下发 `setDesiredState(Start)` 与首拍 `update()`，确认进入 `Striking` 后将 `AccelerationCommand` 经 `FlightControlApi::set_acceleration_ned` 独占直发（`FlightControlModule::offboard_loop()` 不对 `AccelerationNed` 做后台并发重发）。任何异常、失败终态或超过 `terminal_alg.timeout_ms` 均在当拍下发 `Stop` 并调用 `clear_offboard()` 切回 `Hold`。
+1. **后台就绪监测（`Standby`）**：`midcourse_onboard_terminal` 模式在 `MidcourseController` 锁定航迹后通过 `OnboardTerminalHooks::begin_standby` 校验由 `[onboard_terminal].config_dir` 与本机 `pod_model` 解析出的分档 INI（`terminal_strapdown.ini` 或 `terminal_two_axis_gimbal.ini`）中 `seeker_type` 与本机 `SeekerType` 一致，调用 `TerminalAlgorithm::initFromIni(ini_path, 1.0 / control_rate_hz, error)` 并启动独立 `50 Hz` 单调时钟线程（处于 `NotStarted` 态，不输出飞控与云台控制）；每拍以 `own_motion_state()` 构造 `EgoState`（含 `quat_body_to_ned` 与 `omega_body_rad_s`），仅在 `PodOpticalState.frame_sequence` 递增或连接变化时按 `SeekerType` 分别调用 `updateStrapdownSeeker` 或 `updatePlatformSeeker`，再固定周期调用 `update()` 刷新缓存 `TerminalStatus`。
+2. **零跳变交班与独占直发**：满足中制导交班信号、`status.state == NotStarted && status.ready` 与 `midcourse.enter_on_handover == true` 时，中制导释放任务云台引导并保持同一 `mavsdk::Offboard` 会话不断开；`OnboardTerminalNode::dispatch` 调用 `activate()` 唤醒 `50 Hz` 线程原子下发 `setDesiredState(Start)` 与首拍 `update()`，确认进入 `Striking` 后将 `AccelerationCommand` 经 `FlightControlApi::set_acceleration_ned` 独占直发（`FlightControlModule::offboard_loop()` 不对 `AccelerationNed` 做后台并发重发）。任何异常、失败终态或超过 `onboard_terminal.timeout_ms` 均在当拍下发 `Stop`；未武装迎头二次尾追或发生致命故障时调用 `clear_offboard()` 切回 `Hold`。
+
+**契约 E：两阶段迎头失败转二次尾追编排（`AntiUavInterceptNode`）**
+
+1. **行为树结构与信号注入**：含中制导的两阶段分支在根 `Sequence` 下以专用控制节点 `AntiUavInterceptNode` 包裹 `Midcourse` 与对应末制导子节点；`SuicideTaskContext` 维护当前轮次 `attackAttempt`（`1`/`2`）与生效信号 `activeHandoverSignal`，`MidcourseController::begin()` 接收轮次覆盖信号而非静态读取全局配置。
+2. **回合间无断流切换与安全红线**：`FlightActionNode` 通过黑板 `failure_retryable` 区分可重攻业务打击失败与不可重攻系统故障。首轮 `handover_ready` 末制导可重攻失败且启用 `midcourse.reattack_following_on_failure` 时，`E2eController` / `OnboardTerminalController` 在退出高频控制线程瞬间先下发当前速度 `set_ned_velocity` 由 MAVSDK `50 ms` 保活线程接管 Offboard（防止 `flush_log()` 刷盘或停线程期间触发 PX4 切 `Hold` 误判人工接管）；`midcourse_px4_terminal` 则必须先经 `Stop` 重发窗口确认飞控复位至 `NotStarted` 后才允许下发保活速度恢复机载 Offboard。随后执行 `UnlockTarget`、恢复目标缺失监测、将轮次信号切为 `following` 并 `resetChildren()` 重入 `Midcourse`（业务判据见 [`SPEC.md#54-中末制导交班与退出清理`](SPEC.md#54-中末制导交班与退出清理)）。
 
 ## 7. 编码与依赖
 

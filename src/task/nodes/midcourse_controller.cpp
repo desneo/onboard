@@ -200,7 +200,7 @@ struct MidcourseController::Impl {
     }
 
     bool uses_onboard_terminal() const {
-        return config.anti_uav_guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseTerminal;
+        return config.anti_uav_guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseOnboardTerminal;
     }
 
     void sync_target_filter(bool accepting, const std::string& track_id, std::int64_t last_ts_ms,
@@ -376,7 +376,7 @@ struct MidcourseController::Impl {
         }
         if (uses_onboard_terminal() && !onboard_terminal_standby_started) {
             if (!terminal_hooks.begin_standby || !terminal_hooks.poll_healthy || !terminal_hooks.latest_status) {
-                error = "MidcourseTerminal 模式缺少机载末制导后台监测回调";
+                error = "MidcourseOnboardTerminal 模式缺少机载末制导后台监测回调";
                 return false;
             }
             if (!terminal_hooks.begin_standby(error)) {
@@ -400,7 +400,7 @@ struct MidcourseController::Impl {
                 terminal_status && terminal_status->received_at != std::chrono::steady_clock::time_point{} &&
                 terminal_status->received_at <= terminal_status_now &&
                 terminal_status_now - terminal_status->received_at <=
-                    std::chrono::milliseconds(config.terminal_guidance_status_validity_ms);
+                    std::chrono::milliseconds(config.px4_terminal_status_validity_ms);
             if (!terminal_status_valid ||
                 terminal_status->state != plane::flight_control::TerminalGuidanceState::NotStarted) {
                 SPDLOG_WARN("中制导启动时飞控末制导状态异常，继续启动 Offboard: 状态在有效期内={} ready={} state={}",
@@ -613,6 +613,9 @@ struct MidcourseController::Impl {
     bool task_auto_lock_requested = false;
     bool task_gimbal_control_started = false;
     bool task_gimbal_manual_override = false;
+    plane::core::MidcourseHandoverSignal active_handover_signal =
+        plane::core::MidcourseHandoverSignal::HandoverReady;
+    int attack_attempt = 1;
     std::string requested_track_id;
     std::string locked_track_id;
     std::int64_t start_ms = 0;
@@ -658,8 +661,10 @@ void MidcourseController::shutdown() {
     stop();
 }
 
-bool MidcourseController::begin(const std::string& requested_track_id,
-                                std::uint64_t target_history_start_revision, std::string& error) {
+bool MidcourseController::begin(const std::string& requested_track_id, std::uint64_t target_history_start_revision,
+                                std::string& error,
+                                std::optional<plane::core::MidcourseHandoverSignal> handover_signal_override,
+                                int attack_attempt) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->config.midcourse_target_timeout_ms <= 0) {
         error = "中制导配置非法: target_timeout_ms 必须为正整数";
@@ -683,6 +688,8 @@ bool MidcourseController::begin(const std::string& requested_track_id,
     impl_->target_update_logged = false;
     impl_->task_auto_lock_requested = false;
     impl_->task_gimbal_manual_override = false;
+    impl_->active_handover_signal = handover_signal_override.value_or(impl_->config.midcourse_handover_signal);
+    impl_->attack_attempt = attack_attempt;
     impl_->requested_track_id = requested_track_id;
     impl_->locked_track_id.clear();
     impl_->target_revision = target_history_start_revision;
@@ -696,10 +703,10 @@ bool MidcourseController::begin(const std::string& requested_track_id,
     impl_->session.emplace();
     SPDLOG_INFO(
         "中制导会话启动: requested_track_id={} target_history_start_revision={} target_history_size={} "
-        "target_timeout_ms={} handover_signal={}",
+        "target_timeout_ms={} handover_signal={} attack_attempt={}",
         requested_track_id.empty() ? "<自动>" : requested_track_id, impl_->target_revision,
         impl_->config.midcourse_target_history_size, impl_->config.midcourse_target_timeout_ms,
-        plane::core::midcourse_handover_signal_name(impl_->config.midcourse_handover_signal));
+        plane::core::midcourse_handover_signal_name(impl_->active_handover_signal), impl_->attack_attempt);
     return true;
 }
 
@@ -792,7 +799,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     const bool updated = impl_->session->algorithm.update(vehicle, output, error);
     const std::int64_t now = plane::core::now_ms();
     auto& last_update_log_ms = impl_->session->last_update_log_ms;
-    const auto handover_signal = impl_->config.midcourse_handover_signal;
+    const auto handover_signal = impl_->active_handover_signal;
     const auto handover_signal_name = plane::core::midcourse_handover_signal_name(handover_signal);
     const bool midcourse_ready = handover_signal == plane::core::MidcourseHandoverSignal::Following
                                      ? output.following
@@ -871,7 +878,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
             const bool prewarm_ok =
                 impl_->e2e_hooks.prewarm_ready && impl_->e2e_hooks.prewarm_ready(&prewarm_elapsed_ms);
             const bool terminal_ready = tracking_ok && prewarm_ok;
-            if (terminal_ready && impl_->config.terminal_guidance_enter_on_handover) {
+            if (terminal_ready && impl_->config.midcourse_enter_on_handover) {
                 SPDLOG_INFO(
                     "中末制导交班条件满足（E2E 末端）: {}=true tracking_valid=true e2e_prewarm_ready=true "
                     "prewarm_elapsed_ms={}",
@@ -896,7 +903,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
                 }
             } else if (!impl_->session->handover_disabled_logged) {
                 SPDLOG_INFO(
-                    "中末制导交班条件已满足（E2E 末端），但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
+                    "中末制导交班条件已满足（E2E 末端），但 midcourse.enter_on_handover=false，中制导将持续运行");
                 impl_->session->handover_disabled_logged = true;
             }
         } else if (impl_->uses_onboard_terminal()) {
@@ -904,7 +911,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
                                                                     : plane::algorithm::TerminalStatus{};
             const bool terminal_ready =
                 status.state == plane::algorithm::TerminalState::NotStarted && status.ready;
-            if (terminal_ready && impl_->config.terminal_guidance_enter_on_handover) {
+            if (terminal_ready && impl_->config.midcourse_enter_on_handover) {
                 SPDLOG_INFO("中末制导交班条件满足（机载末制导）: {}=true ready=true state=NotStarted",
                             handover_signal_name);
                 impl_->end_task_gimbal_control_locked();
@@ -923,7 +930,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
                 }
             } else if (!impl_->session->handover_disabled_logged) {
                 SPDLOG_INFO(
-                    "中末制导交班条件已满足（机载末制导），但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
+                    "中末制导交班条件已满足（机载末制导），但 midcourse.enter_on_handover=false，中制导将持续运行");
                 impl_->session->handover_disabled_logged = true;
             }
         } else {
@@ -933,10 +940,10 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
                                           status->received_at != std::chrono::steady_clock::time_point{} &&
                                           status->received_at <= received_now &&
                                           received_now - status->received_at <=
-                                              std::chrono::milliseconds(impl_->config.terminal_guidance_status_validity_ms);
+                                              std::chrono::milliseconds(impl_->config.px4_terminal_status_validity_ms);
             const bool terminal_ready = status_in_effect && status->ready &&
                                         status->state == plane::flight_control::TerminalGuidanceState::NotStarted;
-            if (terminal_ready && impl_->config.terminal_guidance_enter_on_handover) {
+            if (terminal_ready && impl_->config.midcourse_enter_on_handover) {
                 SPDLOG_INFO("中末制导交班条件满足: {}=true ready=true state=NotStarted", handover_signal_name);
                 impl_->end_task_gimbal_control_locked();
                 impl_->set_latest_state(std::nullopt);
@@ -959,7 +966,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
                 }
             } else if (!impl_->session->handover_disabled_logged) {
                 SPDLOG_INFO(
-                    "中末制导交班条件已满足，但 terminal_guidance.enter_on_handover=false，中制导将持续运行");
+                    "中末制导交班条件已满足，但 midcourse.enter_on_handover=false，中制导将持续运行");
                 impl_->session->handover_disabled_logged = true;
             }
         }

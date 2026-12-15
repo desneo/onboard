@@ -22,30 +22,30 @@ inline constexpr double kDefaultE2eVMaxMS = 40.0;
 inline constexpr double kMinE2eVMaxMS = 18.0;
 inline constexpr double kMaxE2eVMaxMS = 65.0;
 inline constexpr double kDefaultE2eCagedPitchDeg = -52.0;
-inline constexpr int kDefaultTerminalAlgControlRateHz = 50;
-inline constexpr int kMaxTerminalAlgControlRateHz = 500;
-inline constexpr int kDefaultTerminalAlgTimeoutMs = 60000;
+inline constexpr int kDefaultOnboardTerminalControlRateHz = 50;
+inline constexpr int kMaxOnboardTerminalControlRateHz = 500;
+inline constexpr int kDefaultOnboardTerminalTimeoutMs = 60000;
 
-/// 反无任务制导分支：中制导+飞控末制导、中制导+机载 E2E 末制导、中制导+机载 terminal_alg 末制导，或全程端到端（E2E）。
+/// 反无任务制导分支：中制导+PX4 飞控末制导、中制导+机载 E2E 末制导、中制导+机载传统末制导，或全程端到端（E2E）。
 enum class AntiUavGuidanceMode {
-    Midcourse,
+    MidcoursePx4Terminal,
     MidcourseE2e,
-    MidcourseTerminal,
+    MidcourseOnboardTerminal,
     E2e,
 };
 
 inline constexpr std::string_view anti_uav_guidance_mode_name(AntiUavGuidanceMode mode) {
     switch (mode) {
-        case AntiUavGuidanceMode::Midcourse:
-            return "midcourse";
+        case AntiUavGuidanceMode::MidcoursePx4Terminal:
+            return "midcourse_px4_terminal";
         case AntiUavGuidanceMode::MidcourseE2e:
             return "midcourse_e2e";
-        case AntiUavGuidanceMode::MidcourseTerminal:
-            return "midcourse_terminal";
+        case AntiUavGuidanceMode::MidcourseOnboardTerminal:
+            return "midcourse_onboard_terminal";
         case AntiUavGuidanceMode::E2e:
             return "e2e";
     }
-    return "midcourse";
+    return "midcourse_px4_terminal";
 }
 
 inline constexpr bool anti_uav_uses_e2e(AntiUavGuidanceMode mode) {
@@ -53,7 +53,7 @@ inline constexpr bool anti_uav_uses_e2e(AntiUavGuidanceMode mode) {
 }
 
 inline constexpr bool anti_uav_uses_onboard_terminal(AntiUavGuidanceMode mode) {
-    return mode == AntiUavGuidanceMode::MidcourseTerminal;
+    return mode == AntiUavGuidanceMode::MidcourseOnboardTerminal;
 }
 
 inline constexpr bool anti_uav_uses_high_rate_attitude(AntiUavGuidanceMode mode) {
@@ -119,18 +119,20 @@ struct AppConfig {
 
     double alert_voltage_threshold_v = 21.0;
 
-    AntiUavGuidanceMode anti_uav_guidance_mode = AntiUavGuidanceMode::Midcourse;
+    AntiUavGuidanceMode anti_uav_guidance_mode = AntiUavGuidanceMode::MidcoursePx4Terminal;
 
     int midcourse_init_timeout_ms = 30000;
     int midcourse_target_history_size = 0;
     int midcourse_target_timeout_ms = 0;
     MidcourseHandoverSignal midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;
+    bool midcourse_reattack_following_on_failure = false;
+    bool midcourse_enter_on_handover = true;
     std::string midcourse_config_file = "lib/midcourse_algorithm.ini";
-    bool terminal_guidance_enter_on_handover = true;
-    int terminal_guidance_status_validity_ms = 200;
-    int terminal_guidance_start_timeout_ms = 200;
-    int terminal_guidance_status_timeout_ms = 1000;
-    int terminal_guidance_stop_timeout_ms = 200;
+
+    int px4_terminal_status_validity_ms = 200;
+    int px4_terminal_start_timeout_ms = 200;
+    int px4_terminal_status_timeout_ms = 1000;
+    int px4_terminal_stop_timeout_ms = 200;
 
     std::string e2e_config_file = "config/e2e/config/e2e.json";
     double e2e_auto_track_distance_m = kDefaultE2eAutoTrackDistanceM;
@@ -142,10 +144,10 @@ struct AppConfig {
     bool e2e_gaze_assist_enable = true;
     double e2e_caged_pitch_deg = kDefaultE2eCagedPitchDeg;
 
-    std::string terminal_alg_config_dir = "lib";
-    std::string terminal_alg_config_file;
-    int terminal_alg_control_rate_hz = kDefaultTerminalAlgControlRateHz;
-    int terminal_alg_timeout_ms = kDefaultTerminalAlgTimeoutMs;
+    std::string onboard_terminal_config_dir = "lib";
+    std::string onboard_terminal_config_file;
+    int onboard_terminal_control_rate_hz = kDefaultOnboardTerminalControlRateHz;
+    int onboard_terminal_timeout_ms = kDefaultOnboardTerminalTimeoutMs;
 };
 
 /// 根据吊舱型号（pod_model）解析公共导引头类型。

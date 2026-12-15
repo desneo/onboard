@@ -355,9 +355,9 @@ void test_command_tree_plan() {
     in_air.in_air = true;
     in_air.armed = true;
     const auto mid_nodes =
-        plane::task::anti_uav_node_names(in_air, plane::core::AntiUavGuidanceMode::Midcourse);
+        plane::task::anti_uav_node_names(in_air, plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal);
     require(mid_nodes == std::vector<std::string>({"WaitTarget", "Midcourse", "TerminalGuidance"}),
-            "Midcourse 分支节点序列错误");
+            "MidcoursePx4Terminal 分支节点序列错误");
 
     const auto mid_e2e_nodes =
         plane::task::anti_uav_node_names(in_air, plane::core::AntiUavGuidanceMode::MidcourseE2e);

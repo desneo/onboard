@@ -27,12 +27,15 @@ class E2eController {
     /// 在中制导期间启动后台 60 Hz 静默预热会话（仅演进算法隐状态与消旋缓冲，不下发飞控或云台指令）。
     bool begin_prewarm(const std::string& target_track_id, std::uint64_t target_revision, std::string& error);
     /// 交班或独立进入 E2e 节点时调用：若已有预热会话则无缝激活为 Active，否则按独立模式新建会话。
-    bool activate_or_begin(const std::string& target_track_id, std::uint64_t target_revision, std::string& error);
+    /// @param reattack_fallback_armed 为 true 时表示当前处于迎头首轮且允许失败转二次尾追：
+    ///        发生越点改平（PassAbortLatched）、光学失锁超时或末端超时时将标记为可重攻失败并保持 Offboard 速度保活。
+    bool activate_or_begin(const std::string& target_track_id, std::uint64_t target_revision, std::string& error,
+                           bool reattack_fallback_armed = false);
     /// 查询后台预热会话是否健康且已满 warmup_duration_ms。
     bool prewarm_ready(std::int64_t* elapsed_ms_out = nullptr) const;
     /// 交班前将中制导已触发的导引头自动锁定状态移交给预热会话。
     void handoff_auto_lock(bool auto_lock_requested);
-    Status poll(std::string& error);
+    Status poll(std::string& error, bool* retryable_out = nullptr);
     void stop();
 
    private:

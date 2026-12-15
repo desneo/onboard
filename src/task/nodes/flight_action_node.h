@@ -27,6 +27,7 @@ class FlightActionNode : public BT::StatefulActionNode {
           app_config_(app_config) {}
 
     static constexpr char kFailureDetail[] = "failure_detail";
+    static constexpr char kFailureRetryable[] = "failure_retryable";
 
    protected:
     BT::NodeStatus onStart() override {
@@ -34,7 +35,11 @@ class FlightActionNode : public BT::StatefulActionNode {
         dispatched_ = false;
         pending_dispatch_failure_.reset();
         failure_detail_.clear();
-        if (config().blackboard) config().blackboard->set(kFailureDetail, std::string{});
+        failure_retryable_ = false;
+        if (config().blackboard) {
+            config().blackboard->set(kFailureDetail, std::string{});
+            config().blackboard->set(kFailureRetryable, false);
+        }
         return start_action();
     }
 
@@ -108,9 +113,13 @@ class FlightActionNode : public BT::StatefulActionNode {
     }
 
     /// 保存业务根因，供执行引擎在失败时上报；日志不承担跨模块传递详情。
-    void record_failure(const std::string& detail) {
+    void record_failure(const std::string& detail, bool retryable = false) {
         failure_detail_ = detail;
-        if (config().blackboard) config().blackboard->set(kFailureDetail, detail);
+        failure_retryable_ = retryable;
+        if (config().blackboard) {
+            config().blackboard->set(kFailureDetail, detail);
+            config().blackboard->set(kFailureRetryable, retryable);
+        }
     }
 
     plane::flight_control::FlightControlApi* flight_control_;
@@ -138,7 +147,8 @@ class FlightActionNode : public BT::StatefulActionNode {
             return BT::NodeStatus::RUNNING;
         }
         if (!dispatched_) {
-            record_failure("节点 " + name() + " 分发失败：" + (error.empty() ? "未提供原因" : error));
+            record_failure("节点 " + name() + " 分发失败：" + (error.empty() ? "未提供原因" : error),
+                           failure_retryable_);
             SPDLOG_ERROR("{}", failure_detail_);
             return BT::NodeStatus::FAILURE;
         }
@@ -175,6 +185,7 @@ class FlightActionNode : public BT::StatefulActionNode {
     bool dispatched_ = false;
     std::optional<std::string> pending_dispatch_failure_;
     std::string failure_detail_;
+    bool failure_retryable_ = false;
 };
 
 }  // namespace plane::task

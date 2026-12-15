@@ -5,7 +5,13 @@
 namespace plane::task {
 
 bool E2eNode::dispatch(std::string& error) {
-    if (controller_->activate_or_begin(context_->targetTrackId, context_->targetHistoryStartRevision, error)) {
+    const bool reattack_armed =
+        app_config_->anti_uav_guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseE2e &&
+        app_config_->midcourse_reattack_following_on_failure && app_config_->midcourse_enter_on_handover &&
+        context_->attackAttempt == 1 &&
+        context_->activeHandoverSignal == plane::core::MidcourseHandoverSignal::HandoverReady;
+    if (controller_->activate_or_begin(context_->targetTrackId, context_->targetHistoryStartRevision, error,
+                                       reattack_armed)) {
         return true;
     }
     record_failure(error);
@@ -14,9 +20,10 @@ bool E2eNode::dispatch(std::string& error) {
 
 BT::NodeStatus E2eNode::checkFinish() {
     std::string error;
-    if (controller_->poll(error) == E2eController::Status::Failure) {
-        SPDLOG_ERROR("E2E 制导失败: {}", error);
-        record_failure(error);
+    bool retryable = false;
+    if (controller_->poll(error, &retryable) == E2eController::Status::Failure) {
+        SPDLOG_ERROR("E2E 制导失败: retryable={} 原因={}", retryable, error);
+        record_failure(error, retryable);
         return BT::NodeStatus::FAILURE;
     }
     return BT::NodeStatus::RUNNING;

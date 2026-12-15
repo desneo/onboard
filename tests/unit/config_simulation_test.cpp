@@ -106,10 +106,11 @@ int main() {
         defaults.bt_tick_period_s() != 0.0 || defaults.midcourse_target_timeout_ms != 0 ||
         defaults.midcourse_target_history_size != 0 ||
         defaults.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady ||
+        defaults.midcourse_reattack_following_on_failure ||
         defaults.midcourse_config_file != "lib/midcourse_algorithm.ini" ||
-        !defaults.terminal_guidance_enter_on_handover || defaults.terminal_guidance_status_validity_ms != 200 ||
-        defaults.terminal_guidance_start_timeout_ms != 200 || defaults.terminal_guidance_status_timeout_ms != 1000 ||
-        defaults.terminal_guidance_stop_timeout_ms != 200) {
+        !defaults.midcourse_enter_on_handover || defaults.px4_terminal_status_validity_ms != 200 ||
+        defaults.px4_terminal_start_timeout_ms != 200 || defaults.px4_terminal_status_timeout_ms != 1000 ||
+        defaults.px4_terminal_stop_timeout_ms != 200) {
         return 28;
     }
 
@@ -162,9 +163,10 @@ int main() {
     }
     if (!write_main("[logging]\nflush_interval_ms = 250\n"
                     "[midcourse]\ninit_timeout_ms = 12345\nhandover_signal = following\n"
+                    "reattack_following_on_failure = true\nenter_on_handover = false\n"
                     "algorithm_config_file = " +
                         cleanup.algorithm_path +
-                        "\n[terminal_guidance]\nenter_on_handover = false\n"
+                        "\n[px4_terminal]\n"
                         "status_validity_ms = 321\nstart_timeout_ms = 322\n"
                         "status_timeout_ms = 1234\nstop_timeout_ms = 323\n",
                     custom_options)) {
@@ -176,14 +178,15 @@ int main() {
     if (config.log_flush_interval_ms != 250 || config.midcourse_init_timeout_ms != 12345 ||
         config.midcourse_target_history_size != 30 || config.midcourse_target_timeout_ms != 6500 ||
         config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::Following ||
+        !config.midcourse_reattack_following_on_failure ||
         config.midcourse_config_file != cleanup.algorithm_path ||
         config.seeker_config_dir != cleanup.seeker_dir ||
         config.seeker_config_file != expected_aisheng_file ||
-        config.terminal_guidance_enter_on_handover ||
-        config.terminal_guidance_status_validity_ms != 321 ||
-        config.terminal_guidance_start_timeout_ms != 322 ||
-        config.terminal_guidance_status_timeout_ms != 1234 ||
-        config.terminal_guidance_stop_timeout_ms != 323) {
+        config.midcourse_enter_on_handover ||
+        config.px4_terminal_status_validity_ms != 321 ||
+        config.px4_terminal_start_timeout_ms != 322 ||
+        config.px4_terminal_status_timeout_ms != 1234 ||
+        config.px4_terminal_stop_timeout_ms != 323) {
         return 6;
     }
 
@@ -240,8 +243,8 @@ int main() {
                        "pod_model = zhongke_d80\n") ||
         !write_seeker("zhongke_d80", valid_seeker_ini) ||
         !write_main("[logging]\nflush_interval_ms = 250\n"
-                    "[midcourse]\nhandover_signal = following\n"
-                    "[terminal_guidance]\nenter_on_handover = false\n"
+                    "[midcourse]\nhandover_signal = following\nenter_on_handover = false\n"
+                    "[px4_terminal]\n"
                     "status_validity_ms = 321\nstart_timeout_ms = 322\n"
                     "status_timeout_ms = 1234\nstop_timeout_ms = 323\n",
                     custom_options) ||
@@ -251,22 +254,30 @@ int main() {
     }
 
     for (const std::string invalid : {"1", "0", "True", "False", "on", "off", "yes", "abc", ""}) {
-        if (!write_main("[terminal_guidance]\nenter_on_handover = " + invalid + '\n')) return 58;
+        if (!write_main("[midcourse]\nenter_on_handover = " + invalid + '\n')) return 58;
         if (plane::core::load_config(path, config, &first) ||
-            config.terminal_guidance_enter_on_handover ||
+            config.midcourse_enter_on_handover ||
             config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::Following ||
-            config.terminal_guidance_status_validity_ms != 321 ||
-            config.terminal_guidance_start_timeout_ms != 322 ||
-            config.terminal_guidance_status_timeout_ms != 1234 ||
-            config.terminal_guidance_stop_timeout_ms != 323) {
+            config.px4_terminal_status_validity_ms != 321 ||
+            config.px4_terminal_start_timeout_ms != 322 ||
+            config.px4_terminal_status_timeout_ms != 1234 ||
+            config.px4_terminal_stop_timeout_ms != 323) {
             return 59;
+        }
+    }
+    for (const std::string invalid : {"1", "0", "True", "False", "on", "off", "yes", "abc", ""}) {
+        if (!write_main("[midcourse]\nreattack_following_on_failure = " + invalid + '\n')) return 91;
+        if (plane::core::load_config(path, config, &first) ||
+            config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::Following ||
+            config.midcourse_enter_on_handover) {
+            return 92;
         }
     }
     for (const std::string invalid : {"1", "0", "HandoverReady", "Following", "FOLLOWING", "true", "false", "abc", ""}) {
         if (!write_main("[midcourse]\nhandover_signal = " + invalid + '\n')) return 68;
         if (plane::core::load_config(path, config, &first) ||
             config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::Following ||
-            config.terminal_guidance_enter_on_handover) {
+            config.midcourse_enter_on_handover) {
             return 69;
         }
     }
@@ -301,29 +312,33 @@ int main() {
     }
     for (const char* key : {"status_validity_ms", "start_timeout_ms", "status_timeout_ms", "stop_timeout_ms"}) {
         for (const std::string invalid : {"0", "-1", "abc", "1.5", "200ms", "2147483648", ""}) {
-            if (!write_main(std::string("[terminal_guidance]\n") + key + " = " + invalid + '\n')) return 56;
+            if (!write_main(std::string("[px4_terminal]\n") + key + " = " + invalid + '\n')) return 56;
             if (plane::core::load_config(path, config, &first) ||
-                config.terminal_guidance_status_validity_ms != 321 ||
-                config.terminal_guidance_start_timeout_ms != 322 ||
-                config.terminal_guidance_status_timeout_ms != 1234 ||
-                config.terminal_guidance_stop_timeout_ms != 323) {
+                config.px4_terminal_status_validity_ms != 321 ||
+                config.px4_terminal_start_timeout_ms != 322 ||
+                config.px4_terminal_status_timeout_ms != 1234 ||
+                config.px4_terminal_stop_timeout_ms != 323) {
                 return 57;
             }
         }
     }
     if (!write_main("") || !plane::core::load_config(path, config, &first) ||
-        !config.terminal_guidance_enter_on_handover ||
+        !config.midcourse_enter_on_handover || config.midcourse_reattack_following_on_failure ||
         config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady ||
         config.midcourse_config_file != "lib/midcourse_algorithm.ini") {
         return 61;
     }
-    if (!write_main("[midcourse]\nhandover_signal = following\n[terminal_guidance]\nenter_on_handover = false\n") ||
-        !plane::core::load_config(path, config, &first) || config.terminal_guidance_enter_on_handover ||
+    if (!write_main("[midcourse]\nhandover_signal = following\nreattack_following_on_failure = true\n"
+                    "enter_on_handover = false\n") ||
+        !plane::core::load_config(path, config, &first) || config.midcourse_enter_on_handover ||
+        !config.midcourse_reattack_following_on_failure ||
         config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::Following) {
         return 60;
     }
-    if (!write_main("[midcourse]\nhandover_signal = handover_ready\n[terminal_guidance]\nenter_on_handover = true\n") ||
-        !plane::core::load_config(path, config, &first) || !config.terminal_guidance_enter_on_handover ||
+    if (!write_main("[midcourse]\nhandover_signal = handover_ready\nreattack_following_on_failure = false\n"
+                    "enter_on_handover = true\n") ||
+        !plane::core::load_config(path, config, &first) || !config.midcourse_enter_on_handover ||
+        config.midcourse_reattack_following_on_failure ||
         config.midcourse_handover_signal != plane::core::MidcourseHandoverSignal::HandoverReady) {
         return 70;
     }
@@ -551,7 +566,7 @@ int main() {
     }
     if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
         config.fc_telemetry_rate_hz != 30 ||
-        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::Midcourse ||
+        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal ||
         config.e2e_auto_track_distance_m != 200.0 || config.e2e_timeout_ms != 300000 ||
         config.e2e_terminal_timeout_ms != 60000 || config.e2e_optical_loss_timeout_ms != 2000) {
         return 78;
@@ -581,19 +596,19 @@ int main() {
         out << "[terminal_algorithm]\nseeker_type = two_axis_gimbal\n";
     }
     const std::string valid_midcourse_terminal_extra =
-        "[anti-uav]\nguidance_mode = midcourse_terminal\n[terminal_alg]\nconfig_dir = " +
+        "[anti-uav]\nguidance_mode = midcourse_onboard_terminal\n[onboard_terminal]\nconfig_dir = " +
         fake_terminal_dir + "\ncontrol_rate_hz = 50\ntimeout_ms = 45000\n";
     if (!write_main(valid_midcourse_terminal_extra, tree_options) ||
         !plane::core::load_config(path, config, &first) ||
-        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcourseTerminal ||
-        config.terminal_alg_config_dir != fake_terminal_dir ||
-        config.terminal_alg_config_file != (fake_terminal_dir + "/terminal_strapdown.ini") ||
-        config.terminal_alg_control_rate_hz != 50 || config.terminal_alg_timeout_ms != 45000) {
+        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcourseOnboardTerminal ||
+        config.onboard_terminal_config_dir != fake_terminal_dir ||
+        config.onboard_terminal_config_file != (fake_terminal_dir + "/terminal_strapdown.ini") ||
+        config.onboard_terminal_control_rate_hz != 50 || config.onboard_terminal_timeout_ms != 45000) {
         return 83;
     }
     if (!write_profile(tcp_aisheng_profile) || !plane::core::load_config(path, config, &first) ||
-        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcourseTerminal ||
-        config.terminal_alg_config_file != (fake_terminal_dir + "/terminal_two_axis_gimbal.ini")) {
+        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcourseOnboardTerminal ||
+        config.onboard_terminal_config_file != (fake_terminal_dir + "/terminal_two_axis_gimbal.ini")) {
         return 84;
     }
     const std::string unsupported_pod_profile =
@@ -617,8 +632,14 @@ int main() {
         return 79;
     }
     for (const auto* invalid_extra : {
+             "[anti-uav]\nguidance_mode = midcourse\n",
+             "[anti-uav]\nguidance_mode = midcourse_terminal\n",
              "[anti-uav]\nguidance_mode = e2e_check\n",
              "[anti-uav]\nguidance_mode = unknown\n",
+             "[terminal_guidance]\nenter_on_handover = false\n",
+             "[px4_terminal]\nenter_on_handover = false\n",
+             "[terminal_alg]\nconfig_dir = lib\n",
+             "[system]\nunknown_key = 1\n",
              "[e2e]\nauto_track_distance_m = 0\n",
              "[e2e]\nauto_track_distance_m = -10\n",
              "[e2e]\ntimeout_ms = 0\n",
@@ -634,12 +655,12 @@ int main() {
              "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = /nonexistent/path/e2e.json\n",
              "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = /tmp\n",
              "[terminal_algorithm]\nseeker_type = strapdown\n",
-             "[terminal_alg]\nalgorithm_config_file = lib/terminal_strapdown.ini\n",
-             "[terminal_alg]\nconfig_dir = \n",
-             "[terminal_alg]\nconfig_dir = /nonexistent/terminal_dir\n",
-             "[terminal_alg]\ncontrol_rate_hz = 0\n",
-             "[terminal_alg]\ncontrol_rate_hz = 501\n",
-             "[terminal_alg]\ntimeout_ms = 0\n",
+             "[onboard_terminal]\nalgorithm_config_file = lib/terminal_strapdown.ini\n",
+             "[onboard_terminal]\nconfig_dir = \n",
+             "[onboard_terminal]\nconfig_dir = /nonexistent/terminal_dir\n",
+             "[onboard_terminal]\ncontrol_rate_hz = 0\n",
+             "[onboard_terminal]\ncontrol_rate_hz = 501\n",
+             "[onboard_terminal]\ntimeout_ms = 0\n",
              "[system]\nsafe_height_m = 0\n",
              "[system]\nsafe_height_m = -1\n",
              "[system]\nsafe_height_m = nan\n",
@@ -663,7 +684,7 @@ int main() {
         }
     }
     if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
-        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::Midcourse ||
+        config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal ||
         config.e2e_timeout_ms != 300000 || config.e2e_terminal_timeout_ms != 60000 ||
         config.e2e_optical_loss_timeout_ms != 2000) {
         return 82;

@@ -399,12 +399,13 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"midcourse.target_history_size", "midcourse_target_history_size"},
         {"midcourse.target_timeout_ms", "midcourse_target_timeout_ms"},
         {"midcourse.handover_signal", "midcourse_handover_signal"},
+        {"midcourse.reattack_following_on_failure", "midcourse_reattack_following_on_failure"},
+        {"midcourse.enter_on_handover", "midcourse_enter_on_handover"},
         {"midcourse.algorithm_config_file", "midcourse_config_file"},
-        {"terminal_guidance.enter_on_handover", "terminal_guidance_enter_on_handover"},
-        {"terminal_guidance.status_validity_ms", "terminal_guidance_status_validity_ms"},
-        {"terminal_guidance.start_timeout_ms", "terminal_guidance_start_timeout_ms"},
-        {"terminal_guidance.status_timeout_ms", "terminal_guidance_status_timeout_ms"},
-        {"terminal_guidance.stop_timeout_ms", "terminal_guidance_stop_timeout_ms"},
+        {"px4_terminal.status_validity_ms", "px4_terminal_status_validity_ms"},
+        {"px4_terminal.start_timeout_ms", "px4_terminal_start_timeout_ms"},
+        {"px4_terminal.status_timeout_ms", "px4_terminal_status_timeout_ms"},
+        {"px4_terminal.stop_timeout_ms", "px4_terminal_stop_timeout_ms"},
         {"e2e.config_file", "e2e_config_file"},
         {"e2e.auto_track_distance_m", "e2e_auto_track_distance_m"},
         {"e2e.timeout_ms", "e2e_timeout_ms"},
@@ -414,10 +415,9 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"e2e.v_max_m_s", "e2e_v_max_m_s"},
         {"e2e.gaze_assist_enable", "e2e_gaze_assist_enable"},
         {"e2e.caged_pitch_deg", "e2e_caged_pitch_deg"},
-        {"terminal_alg.config_dir", "terminal_alg_config_dir"},
-        {"terminal_alg.algorithm_config_file", "terminal_alg_config_file"},
-        {"terminal_alg.control_rate_hz", "terminal_alg_control_rate_hz"},
-        {"terminal_alg.timeout_ms", "terminal_alg_timeout_ms"},
+        {"onboard_terminal.config_dir", "onboard_terminal_config_dir"},
+        {"onboard_terminal.control_rate_hz", "onboard_terminal_control_rate_hz"},
+        {"onboard_terminal.timeout_ms", "onboard_terminal_timeout_ms"},
     };
     const std::string qualified = section + "." + key;
     const auto it = keys.find(qualified);
@@ -437,7 +437,7 @@ bool detect_is_simulation(const AppConfig& config) {
     return (port >= 14580 && port <= 14589) || (port >= 14280 && port <= 14289);
 }
 
-std::string read_main_config(const std::string& path, AppConfig& out, bool& terminal_alg_dir_configured) {
+std::string read_main_config(const std::string& path, AppConfig& out, bool& onboard_terminal_dir_configured) {
     std::ifstream file(path);
     if (!file.is_open()) {
         throw std::runtime_error("无法打开文件");
@@ -448,7 +448,7 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& term
     bool seeker_dir_configured = false;
     bool midcourse_config_configured = false;
     bool e2e_config_configured = false;
-    terminal_alg_dir_configured = false;
+    onboard_terminal_dir_configured = false;
     bool log_level_configured = false;
     std::string line;
     std::string section;
@@ -468,7 +468,7 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& term
             }
             if (section == "terminal_algorithm") {
                 throw std::invalid_argument(
-                    "不支持配置节 [terminal_algorithm]，请通过 terminal_alg.config_dir 指定分档配置目录");
+                    "不支持配置节 [terminal_algorithm]，请通过 onboard_terminal.config_dir 指定分档配置目录");
             }
             continue;
         }
@@ -608,17 +608,17 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& term
             }
             out.alert_voltage_threshold_v = threshold;
         } else if (key == "anti_uav_guidance_mode") {
-            if (value == "midcourse") {
-                out.anti_uav_guidance_mode = AntiUavGuidanceMode::Midcourse;
+            if (value == "midcourse_px4_terminal") {
+                out.anti_uav_guidance_mode = AntiUavGuidanceMode::MidcoursePx4Terminal;
             } else if (value == "midcourse_e2e") {
                 out.anti_uav_guidance_mode = AntiUavGuidanceMode::MidcourseE2e;
-            } else if (value == "midcourse_terminal") {
-                out.anti_uav_guidance_mode = AntiUavGuidanceMode::MidcourseTerminal;
+            } else if (value == "midcourse_onboard_terminal") {
+                out.anti_uav_guidance_mode = AntiUavGuidanceMode::MidcourseOnboardTerminal;
             } else if (value == "e2e") {
                 out.anti_uav_guidance_mode = AntiUavGuidanceMode::E2e;
             } else {
                 throw std::invalid_argument(
-                    "anti-uav.guidance_mode 必须为 midcourse、midcourse_e2e、midcourse_terminal 或 e2e");
+                    "anti-uav.guidance_mode 必须为 midcourse_px4_terminal、midcourse_e2e、midcourse_onboard_terminal 或 e2e");
             }
         } else if (key == "midcourse_init_timeout_ms") {
             const int timeout_ms = parse_positive_int(value);
@@ -646,6 +646,22 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& term
             } else {
                 throw std::invalid_argument("midcourse.handover_signal 必须为 handover_ready 或 following");
             }
+        } else if (key == "midcourse_reattack_following_on_failure") {
+            if (value == "true") {
+                out.midcourse_reattack_following_on_failure = true;
+            } else if (value == "false") {
+                out.midcourse_reattack_following_on_failure = false;
+            } else {
+                throw std::invalid_argument("midcourse.reattack_following_on_failure 必须为 true 或 false");
+            }
+        } else if (key == "midcourse_enter_on_handover") {
+            if (value == "true") {
+                out.midcourse_enter_on_handover = true;
+            } else if (value == "false") {
+                out.midcourse_enter_on_handover = false;
+            } else {
+                throw std::invalid_argument("midcourse.enter_on_handover 必须为 true 或 false");
+            }
         } else if (key == "midcourse_config_file") {
             if (midcourse_config_configured) {
                 throw std::invalid_argument("midcourse.algorithm_config_file 重复");
@@ -656,33 +672,25 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& term
             require_ini_section(value, "midcourse_algorithm", "中制导算法参数文件");
             out.midcourse_config_file = value;
             midcourse_config_configured = true;
-        } else if (key == "terminal_guidance_enter_on_handover") {
-            if (value == "true") {
-                out.terminal_guidance_enter_on_handover = true;
-            } else if (value == "false") {
-                out.terminal_guidance_enter_on_handover = false;
-            } else {
-                throw std::invalid_argument("terminal_guidance.enter_on_handover 必须为 true 或 false");
+        } else if (key == "px4_terminal_status_validity_ms") {
+            out.px4_terminal_status_validity_ms = parse_positive_int(value);
+            if (out.px4_terminal_status_validity_ms == 0) {
+                throw std::invalid_argument("px4_terminal.status_validity_ms 必须为正整数");
             }
-        } else if (key == "terminal_guidance_status_validity_ms") {
-            out.terminal_guidance_status_validity_ms = parse_positive_int(value);
-            if (out.terminal_guidance_status_validity_ms == 0) {
-                throw std::invalid_argument("terminal_guidance.status_validity_ms 必须为正整数");
+        } else if (key == "px4_terminal_start_timeout_ms") {
+            out.px4_terminal_start_timeout_ms = parse_positive_int(value);
+            if (out.px4_terminal_start_timeout_ms == 0) {
+                throw std::invalid_argument("px4_terminal.start_timeout_ms 必须为正整数");
             }
-        } else if (key == "terminal_guidance_start_timeout_ms") {
-            out.terminal_guidance_start_timeout_ms = parse_positive_int(value);
-            if (out.terminal_guidance_start_timeout_ms == 0) {
-                throw std::invalid_argument("terminal_guidance.start_timeout_ms 必须为正整数");
+        } else if (key == "px4_terminal_status_timeout_ms") {
+            out.px4_terminal_status_timeout_ms = parse_positive_int(value);
+            if (out.px4_terminal_status_timeout_ms == 0) {
+                throw std::invalid_argument("px4_terminal.status_timeout_ms 必须为正整数");
             }
-        } else if (key == "terminal_guidance_status_timeout_ms") {
-            out.terminal_guidance_status_timeout_ms = parse_positive_int(value);
-            if (out.terminal_guidance_status_timeout_ms == 0) {
-                throw std::invalid_argument("terminal_guidance.status_timeout_ms 必须为正整数");
-            }
-        } else if (key == "terminal_guidance_stop_timeout_ms") {
-            out.terminal_guidance_stop_timeout_ms = parse_positive_int(value);
-            if (out.terminal_guidance_stop_timeout_ms == 0) {
-                throw std::invalid_argument("terminal_guidance.stop_timeout_ms 必须为正整数");
+        } else if (key == "px4_terminal_stop_timeout_ms") {
+            out.px4_terminal_stop_timeout_ms = parse_positive_int(value);
+            if (out.px4_terminal_stop_timeout_ms == 0) {
+                throw std::invalid_argument("px4_terminal.stop_timeout_ms 必须为正整数");
             }
         } else if (key == "e2e_config_file") {
             if (e2e_config_configured) {
@@ -743,32 +751,29 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& term
                 throw std::invalid_argument("e2e.caged_pitch_deg 必须为 -90.0 到 90.0 之间的有限数值");
             }
             out.e2e_caged_pitch_deg = pitch_deg;
-        } else if (key == "terminal_alg_config_dir") {
-            if (terminal_alg_dir_configured) {
-                throw std::invalid_argument("terminal_alg.config_dir 重复");
+        } else if (key == "onboard_terminal_config_dir") {
+            if (onboard_terminal_dir_configured) {
+                throw std::invalid_argument("onboard_terminal.config_dir 重复");
             }
             if (value.empty()) {
-                throw std::invalid_argument("terminal_alg.config_dir 不能为空");
+                throw std::invalid_argument("onboard_terminal.config_dir 不能为空");
             }
-            out.terminal_alg_config_dir = value;
-            terminal_alg_dir_configured = true;
-        } else if (key == "terminal_alg_config_file") {
-            throw std::invalid_argument(
-                "不支持配置项 terminal_alg.algorithm_config_file，请使用 terminal_alg.config_dir");
-        } else if (key == "terminal_alg_control_rate_hz") {
+            out.onboard_terminal_config_dir = value;
+            onboard_terminal_dir_configured = true;
+        } else if (key == "onboard_terminal_control_rate_hz") {
             const int rate_hz = parse_positive_int(value);
-            if (rate_hz == 0 || rate_hz > kMaxTerminalAlgControlRateHz) {
-                throw std::invalid_argument("terminal_alg.control_rate_hz 必须为 1 到 500 之间的正整数");
+            if (rate_hz == 0 || rate_hz > kMaxOnboardTerminalControlRateHz) {
+                throw std::invalid_argument("onboard_terminal.control_rate_hz 必须为 1 到 500 之间的正整数");
             }
-            out.terminal_alg_control_rate_hz = rate_hz;
-        } else if (key == "terminal_alg_timeout_ms") {
+            out.onboard_terminal_control_rate_hz = rate_hz;
+        } else if (key == "onboard_terminal_timeout_ms") {
             const int timeout_ms = parse_positive_int(value);
             if (timeout_ms == 0) {
-                throw std::invalid_argument("terminal_alg.timeout_ms 必须为正整数");
+                throw std::invalid_argument("onboard_terminal.timeout_ms 必须为正整数");
             }
-            out.terminal_alg_timeout_ms = timeout_ms;
+            out.onboard_terminal_timeout_ms = timeout_ms;
         } else {
-            SPDLOG_WARN("未知配置项: {}.{}", section, raw_key);
+            throw std::invalid_argument("未知配置项: " + section + "." + raw_key);
         }
     }
     if (file.bad()) {
@@ -799,9 +804,9 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& term
 bool load_config(const std::string& path, AppConfig& out, const std::vector<std::string>* local_ipv4_addresses) {
     AppConfig loaded;
     std::string profile;
-    bool terminal_alg_dir_configured = false;
+    bool onboard_terminal_dir_configured = false;
     try {
-        profile = read_main_config(path, loaded, terminal_alg_dir_configured);
+        profile = read_main_config(path, loaded, onboard_terminal_dir_configured);
         if (local_ipv4_addresses == nullptr) {
             apply_profile(profile, get_local_ipv4_addresses(), loaded);
         } else {
@@ -823,13 +828,14 @@ bool load_config(const std::string& path, AppConfig& out, const std::vector<std:
             const char* ini_name = seeker_type == plane::common::SeekerType::Strapdown
                                        ? "terminal_strapdown.ini"
                                        : "terminal_two_axis_gimbal.ini";
-            loaded.terminal_alg_config_file =
-                (std::filesystem::path(loaded.terminal_alg_config_dir) / ini_name).lexically_normal().string();
-            if (anti_uav_uses_onboard_terminal(loaded.anti_uav_guidance_mode) || terminal_alg_dir_configured) {
-                require_ini_section(loaded.terminal_alg_config_file, "terminal_algorithm", "机载末制导算法参数文件");
+            loaded.onboard_terminal_config_file =
+                (std::filesystem::path(loaded.onboard_terminal_config_dir) / ini_name).lexically_normal().string();
+            if (anti_uav_uses_onboard_terminal(loaded.anti_uav_guidance_mode) || onboard_terminal_dir_configured) {
+                require_ini_section(loaded.onboard_terminal_config_file, "terminal_algorithm",
+                                    "机载末制导算法参数文件");
             }
         } else if (anti_uav_uses_onboard_terminal(loaded.anti_uav_guidance_mode)) {
-            throw std::runtime_error("启用 midcourse_terminal 模式需要受支持的 pod_model，当前 pod_model=" +
+            throw std::runtime_error("启用 midcourse_onboard_terminal 模式需要受支持的 pod_model，当前 pod_model=" +
                                      (loaded.pod_model.empty() ? std::string("<空>") : loaded.pod_model));
         }
     } catch (const std::exception& error) {

@@ -15,6 +15,7 @@
 
 #include "task/command_tree_plan.h"
 #include "task/nodes/adjust_height_node.h"
+#include "task/nodes/anti_uav_intercept_node.h"
 #include "task/nodes/arm_node.h"
 #include "task/nodes/disarm_node.h"
 #include "task/nodes/e2e_node.h"
@@ -180,6 +181,8 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
     task_context_.targetTrackId = task.targetTrackId;
     task_context_.targetHistoryStartRevision =
         target_store_.prepare_task_targets(task.targetTrackId, task.targetHistory);
+    task_context_.activeHandoverSignal = config_.midcourse_handover_signal;
+    task_context_.attackAttempt = 1;
     command_context_.takeoffHeight_m = static_cast<float>(system_param_.current().safeHeight_m);
     is_task_tree_ = true;
     active_guidance_mode_ = guidance_mode;
@@ -244,7 +247,7 @@ bool TaskExecutionEngine::start_command(std::uint64_t execution_id, const plane:
     command_context_.waypoints = command.waypoints;
     command_context_.takeoffHeight_m = height;
     is_task_tree_ = false;
-    active_guidance_mode_ = plane::core::AntiUavGuidanceMode::Midcourse;
+    active_guidance_mode_ = plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal;
     launch_tree_locked(execution_id, std::move(tree), std::string("cmd-") + std::string(type_name),
                        sequence_structure(node_names));
     SPDLOG_INFO("指令行为树已创建: currentBehaviorTree={} commandId={}", current_tree_name_, command.commandId);
@@ -308,9 +311,12 @@ BT::Tree TaskExecutionEngine::build_task_tree(const std::vector<std::string>& no
                                             &midcourse_controller_);
     factory.registerNodeType<TerminalGuidanceNode>("TerminalGuidance", &flight_control_, &state_store_, &config_);
     factory.registerNodeType<OnboardTerminalNode>("OnboardTerminal", &flight_control_, &state_store_, &config_,
-                                                  &onboard_terminal_controller_);
+                                                  &onboard_terminal_controller_, &task_context_);
     factory.registerNodeType<E2eNode>("E2e", &flight_control_, &state_store_, &config_, &task_context_,
                                       &e2e_controller_);
+    factory.registerNodeType<AntiUavInterceptNode>(
+        "AntiUavIntercept", &flight_control_, &config_, &task_context_,
+        [this](std::string& error) { return prepare_reattack_to_following(error); });
 
     auto subtree = std::make_shared<BT::Tree::Subtree>();
     subtree->blackboard = BT::Blackboard::create();
@@ -325,10 +331,28 @@ BT::Tree TaskExecutionEngine::build_task_tree(const std::vector<std::string>& no
         throw std::runtime_error("无法创建 Sequence 根节点");
     }
     subtree->nodes.push_back(std::move(root));
-    for (const std::string& node_name : node_names) {
+    const bool has_two_stage_intercept = node_names.size() >= 2 && node_names[node_names.size() - 2] == "Midcourse";
+    const std::size_t prefix_count = has_two_stage_intercept ? (node_names.size() - 2) : node_names.size();
+    for (std::size_t index = 0; index < prefix_count; ++index) {
+        const std::string& node_name = node_names[index];
         auto node = factory.instantiateTreeNode(node_name, node_name, node_config);
         control->addChild(node.get());
         subtree->nodes.push_back(std::move(node));
+    }
+    if (has_two_stage_intercept) {
+        auto intercept = factory.instantiateTreeNode("AntiUavIntercept", "AntiUavIntercept", node_config);
+        auto* intercept_control = dynamic_cast<BT::ControlNode*>(intercept.get());
+        if (intercept_control == nullptr) {
+            throw std::runtime_error("无法创建 AntiUavIntercept 控制节点");
+        }
+        control->addChild(intercept.get());
+        subtree->nodes.push_back(std::move(intercept));
+        for (std::size_t index = prefix_count; index < node_names.size(); ++index) {
+            const std::string& node_name = node_names[index];
+            auto node = factory.instantiateTreeNode(node_name, node_name, node_config);
+            intercept_control->addChild(node.get());
+            subtree->nodes.push_back(std::move(node));
+        }
     }
 
     BT::Tree tree;
@@ -346,7 +370,7 @@ bool TaskExecutionEngine::stop_control_locked(bool acknowledge_takeover, bool re
     halt_tree_locked(restore_self_check);
     bool need_cleanup = false;
     bool is_task_tree = false;
-    plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::Midcourse;
+    plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal;
     std::uint64_t exec_id = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -574,25 +598,25 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
         return;
     }
     if (is_task_tree) {
-        std::string error;
+        std::string stop_error;
         const auto status_before_stop = flight_control_.terminal_guidance_status();
         const bool initial_state_was_not_started =
             status_before_stop &&
             status_before_stop->state == plane::flight_control::TerminalGuidanceState::NotStarted;
-        const bool first_stop_sent = flight_control_.stop_terminal_guidance(error);
+        const bool first_stop_sent = flight_control_.stop_terminal_guidance(stop_error);
         std::optional<std::chrono::steady_clock::time_point> stop_sent_at;
-        if (first_stop_sent) stop_sent_at = std::chrono::steady_clock::now();
         if (first_stop_sent) {
+            stop_sent_at = std::chrono::steady_clock::now();
             SPDLOG_INFO("末制导 Stop 已下发，开始清理自动控制");
-        } else if (!error.empty()) {
-            SPDLOG_WARN("末制导 Stop 首次下发失败: {}", error);
+        } else if (!stop_error.empty()) {
+            SPDLOG_WARN("末制导 Stop 首次下发失败: {}", stop_error);
         }
         camera_control_.set_task_auto_lock_enabled(false);
         midcourse_controller_.stop();
         flight_control_.clear_offboard();
 
         const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(config_.terminal_guidance_stop_timeout_ms);
+                              std::chrono::milliseconds(config_.px4_terminal_stop_timeout_ms);
         bool saw_non_not_started_after_stop = false;
         while (true) {
             const auto status = flight_control_.terminal_guidance_status();
@@ -618,9 +642,9 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
         }
         if (initial_state_was_not_started && !saw_non_not_started_after_stop && stop_sent_at) {
             SPDLOG_INFO("末制导 Stop 重发窗口完成: stop_timeout_ms={}",
-                        config_.terminal_guidance_stop_timeout_ms);
+                        config_.px4_terminal_stop_timeout_ms);
         } else {
-            SPDLOG_WARN("末制导 Stop 确认超时: stop_timeout_ms={}", config_.terminal_guidance_stop_timeout_ms);
+            SPDLOG_WARN("末制导 Stop 确认超时: stop_timeout_ms={}", config_.px4_terminal_stop_timeout_ms);
         }
         return;
     }
@@ -630,11 +654,125 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
     flight_control_.clear_offboard();
 }
 
+bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption, std::string& error) {
+    const auto status_before_stop = flight_control_.terminal_guidance_status();
+    const bool initial_state_was_not_started =
+        status_before_stop &&
+        status_before_stop->state == plane::flight_control::TerminalGuidanceState::NotStarted;
+    std::string send_error;
+    const bool first_stop_sent = flight_control_.stop_terminal_guidance(send_error);
+    std::optional<std::chrono::steady_clock::time_point> stop_sent_at;
+    if (first_stop_sent) {
+        stop_sent_at = std::chrono::steady_clock::now();
+        SPDLOG_INFO("二次尾追切换：末制导 Stop 已下发，等待飞控复位至 NotStarted");
+    } else if (!send_error.empty()) {
+        SPDLOG_WARN("二次尾追切换：末制导 Stop 首次下发失败: {}", send_error);
+    }
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.px4_terminal_stop_timeout_ms);
+    bool saw_non_not_started_after_stop = false;
+    while (true) {
+        if (abort_on_interruption && (!ticking_.load() || !flight_control_.control_can_advance())) {
+            error = "任务已中止或触发人工接管";
+            return false;
+        }
+        const auto status = flight_control_.terminal_guidance_status();
+        if (stop_sent_at && status && status->received_at >= *stop_sent_at &&
+            status->state != plane::flight_control::TerminalGuidanceState::NotStarted) {
+            saw_non_not_started_after_stop = true;
+        }
+        if (stop_sent_at && plane::flight_control::terminal_guidance_stop_confirmed(
+                                status, *stop_sent_at, initial_state_was_not_started,
+                                saw_non_not_started_after_stop)) {
+            SPDLOG_INFO("二次尾追切换：飞控末制导已确认复位至 NotStarted");
+            return true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(50)));
+        std::string retry_error;
+        if (flight_control_.stop_terminal_guidance(retry_error) && !stop_sent_at) {
+            stop_sent_at = std::chrono::steady_clock::now();
+        }
+    }
+    if (initial_state_was_not_started && !saw_non_not_started_after_stop && stop_sent_at) {
+        SPDLOG_INFO("二次尾追切换：末制导 Stop 确认窗口完成且未进入打击状态: stop_timeout_ms={}",
+                    config_.px4_terminal_stop_timeout_ms);
+        return true;
+    }
+    error = "飞控末制导 Stop 复位确认超时（stop_timeout_ms=" + std::to_string(config_.px4_terminal_stop_timeout_ms) +
+            "），禁止并发恢复机载 Offboard";
+    return false;
+}
+
+bool TaskExecutionEngine::prepare_reattack_to_following(std::string& error) {
+    if (!ticking_.load() || !flight_control_.control_can_advance()) {
+        error = "任务已中止或触发人工接管";
+        return false;
+    }
+    const auto flight_status = flight_control_.flight_status();
+    if (!flight_status.connected) {
+        error = "飞控未连接";
+        return false;
+    }
+
+    if (active_guidance_mode_ == plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal) {
+        if (!stop_px4_terminal_and_wait(/*abort_on_interruption=*/true, error)) {
+            return false;
+        }
+        const auto motion = flight_control_.own_motion_state();
+        plane::common::NedVelocity hold_vel{};
+        if (std::isfinite(motion.vn_m_s) && std::isfinite(motion.ve_m_s) && std::isfinite(motion.vd_m_s)) {
+            hold_vel.north_m_s = motion.vn_m_s;
+            hold_vel.east_m_s = motion.ve_m_s;
+            hold_vel.down_m_s = motion.vd_m_s;
+        }
+        if (std::isfinite(motion.yaw_deg)) {
+            hold_vel.yaw_deg = motion.yaw_deg;
+        }
+        std::string fc_error;
+        if (!flight_control_.set_ned_velocity(hold_vel, fc_error)) {
+            error = "恢复机载 Offboard 速度保活失败: " + fc_error;
+            return false;
+        }
+    } else if (active_guidance_mode_ == plane::core::AntiUavGuidanceMode::MidcourseE2e) {
+        e2e_controller_.stop();
+        if (!ticking_.load() || !flight_control_.control_can_advance()) {
+            error = "E2E 会话停止期间任务已中止或触发人工接管";
+            return false;
+        }
+        restore_target_requirement(task_context_.targetTrackId);
+    } else if (active_guidance_mode_ == plane::core::AntiUavGuidanceMode::MidcourseOnboardTerminal) {
+        onboard_terminal_controller_.stop();
+        if (!ticking_.load() || !flight_control_.control_can_advance()) {
+            error = "机载末制导停止期间任务已中止或触发人工接管";
+            return false;
+        }
+        restore_target_requirement(task_context_.targetTrackId);
+    } else {
+        error = "当前制导分支不支持二次尾追";
+        return false;
+    }
+
+    // 取消首轮自动锁定与残余光学跟踪，防止掉头绕飞期间误锁杂波阻塞两轴云台引导。
+    camera_control_.set_task_auto_lock_enabled(false);
+    midcourse_controller_.stop();
+    return true;
+}
+
 void TaskExecutionEngine::cancel_target_requirement() {
     // Runtime 已停止模块后可先析构目标管理；已取消的需求不再访问该依赖。
     if (target_requirement_active_.exchange(false)) {
         target_store_.set_required_gcs_target(std::nullopt);
     }
+}
+
+void TaskExecutionEngine::restore_target_requirement(const std::string& track_id) {
+    target_requirement_active_.store(true);
+    target_store_.set_required_gcs_target(track_id);
 }
 
 }  // namespace plane::task

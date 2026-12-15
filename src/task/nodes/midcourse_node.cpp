@@ -5,7 +5,8 @@
 namespace plane::task {
 
 bool MidcourseNode::dispatch(std::string& error) {
-    if (controller_->begin(context_->targetTrackId, context_->targetHistoryStartRevision, error)) {
+    if (controller_->begin(context_->targetTrackId, context_->targetHistoryStartRevision, error,
+                           context_->activeHandoverSignal, context_->attackAttempt)) {
         return true;
     }
     record_failure(error);

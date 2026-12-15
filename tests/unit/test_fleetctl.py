@@ -1760,8 +1760,8 @@ class FleetCtlTest(unittest.TestCase):
         main = (
             "[system]\nsafe_height_m = 20\nlog_dir = logs\n"
             "[camera]\npod_state_report_hz = 7\n"
-            "[anti-uav]\nguidance_mode = midcourse_terminal\n"
-            "[terminal_alg]\nconfig_dir = lib\n"
+            "[anti-uav]\nguidance_mode = midcourse_onboard_terminal\n"
+            "[onboard_terminal]\nconfig_dir = lib\n"
         )
         strapdown_rel = f"{fleetctl.DEFAULT_TERMINAL_CONFIG_DIR}/{fleetctl.TERMINAL_STRAPDOWN_INI}"
         gimbal_rel = f"{fleetctl.DEFAULT_TERMINAL_CONFIG_DIR}/{fleetctl.TERMINAL_GIMBAL_INI}"
@@ -1775,7 +1775,7 @@ class FleetCtlTest(unittest.TestCase):
             bundle = self.write_bundle(directory, plane, main=main)
             self.assertEqual(fleetctl.bundle_problems(bundle), [])
             config = fleetctl.read_bundle_config(plane, remote, bundle)
-            self.assertEqual(config.get("anti-uav", "guidance_mode"), "midcourse_terminal")
+            self.assertEqual(config.get("anti-uav", "guidance_mode"), "midcourse_onboard_terminal")
 
             (bundle / strapdown_rel).write_text("[other]\nx = 1\n", encoding="utf-8")
             with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[terminal_algorithm\\] 章节"):
@@ -1791,13 +1791,34 @@ class FleetCtlTest(unittest.TestCase):
             with self.assertRaisesRegex(fleetctl.FleetError, "缺少 \\[terminal_algorithm\\] 章节"):
                 fleetctl.read_bundle_config(plane, remote, bundle)
 
-            # 3. 禁止旧键 terminal_alg.algorithm_config_file
+            # 3. 禁止 onboard_terminal.algorithm_config_file 以及非法节/非法 guidance_mode
             plane_cfg_text = (bundle / fleetctl.PLANE_CONFIG).read_text(encoding="utf-8")
             (bundle / fleetctl.PLANE_CONFIG).write_text(
                 plane_cfg_text.replace("config_dir = lib", "algorithm_config_file = lib/terminal_two_axis_gimbal.ini"),
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(fleetctl.FleetError, "不支持 terminal_alg.algorithm_config_file"):
+            with self.assertRaisesRegex(fleetctl.FleetError, "不支持 onboard_terminal.algorithm_config_file"):
+                fleetctl.read_bundle_config(plane, remote, bundle)
+
+            (bundle / fleetctl.PLANE_CONFIG).write_text(
+                plane_cfg_text.replace("[onboard_terminal]", "[terminal_alg]"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(fleetctl.FleetError, "不支持 \\[terminal_alg\\] 章节"):
+                fleetctl.read_bundle_config(plane, remote, bundle)
+
+            (bundle / fleetctl.PLANE_CONFIG).write_text(
+                plane_cfg_text + "\n[terminal_guidance]\nenter_on_handover = false\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(fleetctl.FleetError, "不支持 \\[terminal_guidance\\] 章节"):
+                fleetctl.read_bundle_config(plane, remote, bundle)
+
+            (bundle / fleetctl.PLANE_CONFIG).write_text(
+                plane_cfg_text.replace("midcourse_onboard_terminal", "midcourse_terminal"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(fleetctl.FleetError, "anti-uav.guidance_mode 非法"):
                 fleetctl.read_bundle_config(plane, remote, bundle)
 
             # 4. bundle_problems 检查两份分档 INI 缺失

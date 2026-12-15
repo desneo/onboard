@@ -114,12 +114,15 @@ void test_failed_state() {
     auto bt_config = node_config();
     plane::task::TerminalGuidanceNode node("TerminalGuidance", bt_config, &flight, &states, &config);
     require(node.executeTick() == BT::NodeStatus::FAILURE, "Failed 应使节点失败");
+    bool retryable = false;
+    require(bt_config.blackboard->get(plane::task::FlightActionNode::kFailureRetryable, retryable) && retryable,
+            "飞控上报 Failed 应标记为可重攻失败");
 }
 
 void test_start_and_status_timeouts() {
     plane::core::AppConfig config;
-    config.terminal_guidance_start_timeout_ms = 2;
-    config.terminal_guidance_status_timeout_ms = 2;
+    config.px4_terminal_start_timeout_ms = 2;
+    config.px4_terminal_status_timeout_ms = 2;
     FakeStateStore states;
 
     FakeFlightControl start_flight;
@@ -129,6 +132,10 @@ void test_start_and_status_timeouts() {
     require(start_node.executeTick() == BT::NodeStatus::RUNNING, "启动超时场景未进入运行");
     std::this_thread::sleep_for(std::chrono::milliseconds(4));
     require(start_node.executeTick() == BT::NodeStatus::FAILURE, "超过 start_timeout_ms 后应失败");
+    bool start_retryable = false;
+    require(start_config.blackboard->get(plane::task::FlightActionNode::kFailureRetryable, start_retryable) &&
+                start_retryable,
+            "start_timeout_ms 启动超时应标记为可重攻失败");
 
     FakeFlightControl status_flight;
     status_flight.terminal_status = status(plane::flight_control::TerminalGuidanceState::Striking);
@@ -137,6 +144,10 @@ void test_start_and_status_timeouts() {
     require(running_node.executeTick() == BT::NodeStatus::RUNNING, "状态超时场景未进入 Striking");
     std::this_thread::sleep_for(std::chrono::milliseconds(4));
     require(running_node.executeTick() == BT::NodeStatus::FAILURE, "超过 status_timeout_ms 后应失败");
+    bool status_retryable = true;
+    require(running_config.blackboard->get(plane::task::FlightActionNode::kFailureRetryable, status_retryable) &&
+                !status_retryable,
+            "status_timeout_ms 断流超时不得标记为可重攻失败");
 }
 
 void test_stop_confirmation_requires_new_status() {
@@ -183,6 +194,9 @@ void test_disconnect_or_link_generation_change_fails() {
         require(node.executeTick() == BT::NodeStatus::RUNNING, "Striking 应进入运行");
         flight.status.connected = false;
         require(node.executeTick() == BT::NodeStatus::FAILURE, "飞控断链后末制导节点必须立即失败");
+        bool retryable = true;
+        require(bt_config.blackboard->get(plane::task::FlightActionNode::kFailureRetryable, retryable) && !retryable,
+                "飞控断链不得标记为可重攻失败");
     }
     {
         FakeFlightControl flight;
@@ -193,6 +207,9 @@ void test_disconnect_or_link_generation_change_fails() {
         flight.status.link_generation = 2;
         flight.terminal_status->link_generation = 2;
         require(node.executeTick() == BT::NodeStatus::FAILURE, "飞控连接代次变化后末制导节点必须立即失败");
+        bool retryable = true;
+        require(bt_config.blackboard->get(plane::task::FlightActionNode::kFailureRetryable, retryable) && !retryable,
+                "飞控连接代次变化不得标记为可重攻失败");
     }
 }
 

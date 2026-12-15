@@ -96,6 +96,7 @@ add_library(plane_task STATIC
   src/task/task_execution_engine.cpp
   src/task/nodes/arm_node.cpp
   src/task/nodes/adjust_height_node.cpp
+  src/task/nodes/anti_uav_intercept_node.cpp
   src/task/nodes/disarm_node.cpp
   src/task/nodes/mission_node.cpp
   src/task/nodes/takeoff_node.cpp
@@ -369,6 +370,22 @@ if(BUILD_TESTING)
   )
   add_test(NAME onboard_terminal_controller COMMAND onboard_terminal_controller_test)
   set_tests_properties(onboard_terminal_controller PROPERTIES TIMEOUT 30 WORKING_DIRECTORY "${PLANE_PACKAGE_DIR}")
+
+  add_executable(anti_uav_reattack_test tests/unit/anti_uav_reattack_test.cpp)
+  target_compile_options(anti_uav_reattack_test PRIVATE ${PLANE_WARNING_FLAGS})
+  target_link_libraries(anti_uav_reattack_test PRIVATE
+    plane_task
+    plane::eventpp
+    plane::magic_enum
+    plane::behaviortree
+    plane::midcourse_alg
+    plane::e2e_alg
+    plane::terminal_alg
+    GeographicLib::GeographicLib
+    spdlog::spdlog
+  )
+  add_test(NAME anti_uav_reattack COMMAND anti_uav_reattack_test "${PLANE_E2E_ALG_CONFIG_DIR}/e2e.json")
+  set_tests_properties(anti_uav_reattack PROPERTIES TIMEOUT 30 WORKING_DIRECTORY "${PLANE_PACKAGE_DIR}")
 endif()
 
 # 默认构建即组装 output/plane 独立运行目录：复制三方库、改写 rpath；不分发图像插件。

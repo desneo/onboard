@@ -282,16 +282,16 @@ plane::core::AppConfig make_base_config(const std::string& pod_model, const std:
     plane::core::AppConfig config;
     config.plane_id = "uav1";
     config.pod_model = pod_model;
-    config.anti_uav_guidance_mode = plane::core::AntiUavGuidanceMode::MidcourseTerminal;
+    config.anti_uav_guidance_mode = plane::core::AntiUavGuidanceMode::MidcourseOnboardTerminal;
     config.bt_update_rate_hz = 20;
     config.midcourse_target_history_size = 5;
     config.midcourse_target_timeout_ms = 5000;
     config.midcourse_init_timeout_ms = 5000;
     config.midcourse_handover_signal = plane::core::MidcourseHandoverSignal::Following;
-    config.terminal_guidance_enter_on_handover = true;
-    config.terminal_alg_config_file = terminal_ini;
-    config.terminal_alg_control_rate_hz = 50;
-    config.terminal_alg_timeout_ms = 5000;
+    config.midcourse_enter_on_handover = true;
+    config.onboard_terminal_config_file = terminal_ini;
+    config.onboard_terminal_control_rate_hz = 50;
+    config.onboard_terminal_timeout_ms = 5000;
     return config;
 }
 
@@ -320,7 +320,7 @@ void test_strapdown_standby_activate_and_timeout(const std::filesystem::path& di
                                            "ready_height_hysteresis_m = 2.0\n"
                                            "ready_lock_frames = 2\n");
     auto config = make_base_config("jielian_a2416a", ini);
-    config.terminal_alg_timeout_ms = 5000;
+    config.onboard_terminal_timeout_ms = 5000;
     FakeFlightControl fc;
     FakeCamera camera;
     plane::task::OnboardTerminalController controller(config, fc, camera);
@@ -479,7 +479,7 @@ void test_body_rate_invalid_and_timeout(const std::filesystem::path& dir) {
                                            "ready_min_height_m = 10.0\n"
                                            "ready_lock_frames = 1\n");
     auto config = make_base_config("aisheng-d75", ini);
-    config.terminal_alg_timeout_ms = 120;
+    config.onboard_terminal_timeout_ms = 120;
     FakeFlightControl fc;
     FakeCamera camera;
     auto motion = fc.own_motion_state();
@@ -504,7 +504,7 @@ void test_body_rate_invalid_and_timeout(const std::filesystem::path& dir) {
                 camera.push_platform_frame(true, true, 0.0, 0.0, 0.0, 0.0, plane::core::now_ms() / 1000.0);
                 return controller.poll(poll_error) == plane::task::OnboardTerminalController::Status::Failure;
             }, 1500ms),
-            "超过 terminal_alg.timeout_ms 应触发安全退出");
+            "超过 onboard_terminal.timeout_ms 应触发安全退出");
     require(poll_error.find("超时") != std::string::npos, "失败原因应含超时: " + poll_error);
     controller.stop();
 }
@@ -589,9 +589,9 @@ void test_midcourse_terminal_full_handover(const std::filesystem::path& dir) {
     });
 
     std::string error;
-    require(engine.start(1, task, error), "启动 AntiUav(midcourse_terminal) 任务失败: " + error);
+    require(engine.start(1, task, error), "启动 AntiUav(midcourse_onboard_terminal) 任务失败: " + error);
     require(wait_until([&]() { return fc.velocity_calls.load() >= 1; }, 1000ms),
-            "MidcourseTerminal 中制导未初始化并下发首帧速度");
+            "MidcourseOnboardTerminal 中制导未初始化并下发首帧速度");
 
     // 持续推送第 21+ 帧实时增量目标触发规划与 following，直至交班进入 OnboardTerminal。
     const auto handover_deadline = std::chrono::steady_clock::now() + 5000ms;
@@ -613,17 +613,17 @@ void test_midcourse_terminal_full_handover(const std::filesystem::path& dir) {
         }
         if (entered_onboard_terminal) break;
     }
-    require(entered_onboard_terminal, "midcourse_terminal 任务应完成交班进入 OnboardTerminal 节点");
+    require(entered_onboard_terminal, "midcourse_onboard_terminal 任务应完成交班进入 OnboardTerminal 节点");
     require(wait_until([&]() { return fc.accel_count() >= 3; }, 2000ms),
             "进入 OnboardTerminal 后应持续下发 NED 加速度");
-    require(fc.tunnel_start_calls.load() == 0, "midcourse_terminal 模式不得下发飞控 TUNNEL Start");
-    require(fc.release_offboard_calls.load() == 0, "midcourse_terminal 交班不得释放 Offboard 句柄");
+    require(fc.tunnel_start_calls.load() == 0, "midcourse_onboard_terminal 模式不得下发飞控 TUNNEL Start");
+    require(fc.release_offboard_calls.load() == 0, "midcourse_onboard_terminal 交班不得释放 Offboard 句柄");
 
     require(engine.abort(), "中止任务失败");
     keep_feeding.store(false);
     if (feeder.joinable()) feeder.join();
 
-    require(fc.tunnel_stop_calls.load() == 0, "midcourse_terminal 退出清理不得下发飞控 TUNNEL Stop");
+    require(fc.tunnel_stop_calls.load() == 0, "midcourse_onboard_terminal 退出清理不得下发飞控 TUNNEL Stop");
     require(fc.clear_offboard_calls.load() >= 1, "退出清理应停止 Offboard");
     engine.stop();
     target_store.stop();

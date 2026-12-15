@@ -80,7 +80,7 @@ python3 tools/fleetctl.py test-midcourse --count 1 --sitl-auto-target
 ```
 
 该模式调用场景正式的 `radar_manager.py` 和 `target_manager.py` 启动唯一 `xiaobianfu` 靶机，将雷达航迹发往板端 GCS `192.168.1.100:7790`，并启动 PX4 `dyt_tg_sim striking`。
-工具在本次部署副本中显式确保 `terminal_guidance.enter_on_handover` 为 `true`，按当前 `midcourse.handover_signal` 核对交班证据，实际下发 `AntiUav` 并逐项核对：
+工具在本次部署副本中显式确保 `midcourse.enter_on_handover` 为 `true`，按当前 `midcourse.handover_signal` 核对交班证据，实际下发 `AntiUav` 并逐项核对：
 有效算法类型、初始化、Offboard、平台式吊舱角度控制、自动锁定请求与状态确认、PX4 交班、`Start`、`Striking` 持续运行、Task Stop、`Stop`、解锁请求与状态确认；任一环节缺失都不得报告通过。
 
 用户通过地面站自行下发反无任务时，使用人工发令模式：
@@ -92,7 +92,7 @@ python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
 该模式全量部署 uav1 到 `/home/firefly/plane`，复用既有 SITL 核对飞控连接、实际遥测、通信和日志采集，同时预检运行包中的飞控 UDP、吊舱控制（TCP 或 UDP）和已启用的状态转发 UDP 端口，
 要求收到当前 `pod_model` 的实际吊舱遥测（自动锁定验收还须确认状态反馈和抓包证据）。观测 GCS 不接管雷达 UDP 输入、不发布目标，也不发送 Task、Command 或 Task Stop。
 输出 `"环境已就绪，可以开始下发反无任务。"` 后，由用户保持目标雷达更新并下发任务，按实际 `taskId` 和目标航迹验证初始化、Offboard 持续控制、平台式 `updateGimbal` 及至少 `5 秒`稳定的 `1 Hz` 中制导日志与持续目标更新。
-`terminal_guidance.enter_on_handover=false` 时验证完整交班条件满足后仍持续中制导且未发送 `Start`；设为 `true` 时验证中末制导交班和打击状态。
+`midcourse.enter_on_handover=false` 时验证完整交班条件满足后仍持续中制导且未发送 `Start`；设为 `true` 时验证中末制导交班和打击状态。
 正常阶段通过后提示用户暂停该目标更新，验证严格超过配置阈值后的失败日志、Offboard 停止、会话清理和 `TaskState::Failed`；恢复目标数据后旧任务不得重启。报告及原始证据保存在 `/tmp/onboard_logs/fleet/<run_id>/`。
 
 监控会话中断时，不重启现场复核并重写该次报告（将当前板端日志采集到指定本地证据目录，不读取板端历史运行）：
@@ -212,14 +212,14 @@ cd /home/firefly/plane
 - `config_simulation`：验证 `14580`～`14589` 为场景 02 默认仿真链路、`14280`～`14289` 为兼容仿真端口，范围外端口和串口不判定为仿真；
   覆盖按 `board_ip` 匹配飞机 ID/RTSP、UDP 与串口飞控、单机预置及 `profile` 缺失/为空、读取失败、重复 ID/IP、必填项无效（含 `camera.pod_state_report_hz`、`behavior_tree.tree_update_rate_hz`、`midcourse.target_history_size`、`midcourse.target_timeout_ms`）、零匹配和多匹配。
   覆盖 `pod_local_ip` 正常读取及缺失/格式非法/非本机地址时仍完成主配置加载且不参与身份匹配、不阻塞 `fleetctl` 部署；覆盖状态帧转发缺省/显式关闭、UDP/串口地址及非法值校验；
-  覆盖 `midcourse.handover_signal`（缺省 `handover_ready`、显式 `handover_ready`/`following` 及非法值）、`terminal_guidance.enter_on_handover`（缺省 `true`、显式 `true/false` 及非法值）与 `status_validity_ms`、`start_timeout_ms`、`status_timeout_ms`、`stop_timeout_ms`（默认值 `200`/`200`/`1000`/`200` ms、正整数、零、负数及非法值）；
+  覆盖 `midcourse.handover_signal`（缺省 `handover_ready`、显式 `handover_ready`/`following` 及非法值）、`midcourse.reattack_following_on_failure`（缺省 `false`、显式 `true/false` 及非法值）、`midcourse.enter_on_handover`（缺省 `true`、显式 `true/false` 及非法值）与 `[px4_terminal]` 下 `status_validity_ms`、`start_timeout_ms`、`status_timeout_ms`、`stop_timeout_ms`（默认值 `200`/`200`/`1000`/`200` ms、正整数、零、负数及非法值），以及未知配置项严格拒绝加载；
   覆盖四款 `pod_model`（`aisheng-d75`、`aisheng-d65`、`zhongke_d80`、`jielian_a2416a`）到 `plane::common::SeekerType` 映射、`[deployment].seeker_config_dir` 两轴 `<pod_model>.ini` 含 `[seeker]` 节校验（捷联 `jielian_a2416a` 不读取）、`[midcourse].algorithm_config_file` 显式配置时含 `[midcourse_algorithm]` 节校验、主配置拒绝 `[midcourse_algorithm]` 节、`target_history_size` 边界 `5` 和 `30` 及越界值，以及 `tree_update_rate_hz` 到 `update_dt_s` 换算。所有重载失败均保留原有效配置，切换预置不残留旧飞控连接或转发地址。
 - `fleetctl` 单测：验证默认清单路径、`--config` 覆盖及完整运行包唯一配置来源（板端旧配置损坏或为空不影响部署；包内 `profile` 无效在停机前拒绝部署；包内 `safe_height_m = 20` 覆盖板端 `30`，
   预置全覆盖、包外遗留文件删除、`logs/` 与 `logs/core/` 保留；SITL 端口及启用的 UDP 状态转发目的端口唯一、不冲突且远端实际监听，串口转发不检查远端 UDP）。
 - `radar_target_filter`（`tools/gcs_sim/tests`）：验证无速度/方位角航迹、JSON 容错、空扫描、`coasting` 忽略、`confirmed` 过滤、严格递增时间戳、多友机全局匹配、`50 米`门限、NED 状态外推、过期状态失败关闭，以及友机未出现在雷达帧时仍转发靶机。
 - 中末制导与姿态单测：`midcourse_controller` 使用真实 ARM64 `libmidcourse_alg.so`、`lib/midcourse_algorithm.ini` 与 `config/seekers/*.ini` 验证两轴首拍 `initSeekerFromIni`（捷联跳过）、任务前历史隔离、累计 `N` 帧后按 `update_dt_s` 调 `initFromIni`、增量更新、速度/姿态双模式、会话重置、错误路径与目标超时边界；
   `midcourse_controller_log` 用可控单调时间与门面替身验证 `1 Hz` 成对日志的 `500`／`1000` ms 边界、首拍/失败立即输出、会话重启与逐 tick 调用计数；
-  末制导单测验证连接代次、`200 ms` 状态有效期、禁交班持续控制与进入沿提示、同 tick 交班、`50 ms` `Start` 重试、`200 ms` 启动确认、`1000 ms` 状态超时及清理前缓存 `NotStarted` 不确认本次 `Stop`；`attitude_conversion` 验证四元数归一化与姿态转换。
+  末制导单测验证连接代次、`200 ms` 状态有效期、禁交班持续控制与进入沿提示、同 tick 交班、`50 ms` `Start` 重试、`200 ms` 启动确认、`1000 ms` 状态超时及清理前缓存 `NotStarted` 不确认本次 `Stop`；`anti_uav_reattack` 验证首轮 `handover_ready` 可重攻打击失败转二次 `following` 尾追（最多 1 次）、中制导或不可重攻故障不重攻、回合间清理失败终止、`E2eController` 与 `OnboardTerminalController` 在武装二次尾追时的 Offboard 速度保活衔接；`attitude_conversion` 验证四元数归一化与姿态转换。
   板端按 `logs/plane.log` 时间顺序核对 `initSeekerFromIni`、`initFromIni`（含算法库 `[配置]` 指纹与参数摘要）、有效控制输出、飞控进入/保持 Offboard 及首次增量更新，失败保留原始错误字符串。
 
 在开发宿主机运行 Python 单测；ARM64 二进制单测须在 ARM64 主机或部署到板端后执行，`ctest --test-dir /tmp/onboard_build` 仅适用于原生 ARM64 构建环境。
@@ -469,7 +469,7 @@ LD_LIBRARY_PATH=/home/firefly/plane/lib ./midcourse_controller_log_test
   人工 `SetRate`/单轴归零/`SetAngles` 锁存本会话接管（含暂停期接管后丢目标不再恢复，人工 `SetAngles` 仍先退自动锁定，非机械指令不接管，新会话恢复算法控制，人工接管后满足 `handover_signal` 仍触发任务自动锁定）。首次满足 `handover_signal` 立即请求 `AutoLockTarget`（同会话持续为 `true` 或 `true → false → true` 不重复声明；未确认时每 `250 ms` 重试、满 `1 秒`后按 `1 Hz` 告警、按型号确认后停发、失效后恢复、人工优先操作取消期望且不使 `AntiUav` 失败）。
   每次有效 `update` 并下发控制后调 `getTelemetry()` 刷新 `MidcourseState` 快照（失败 `1 Hz` 告警不中断控制），按 `camera.pod_state_report_hz` 上报至 `sendToStation`（`agent_info` 覆盖 JSON 往返、非有限数清洗、非法输入拒绝与无吊舱配置上报），并在交班、失败、中止、人工接管或停止后立即清空停发。
 - [ ] **同拍交班 7 步严格顺序与禁止交班模式**：中制导启动时若 PX4 末制导状态缺失、过期或非 `NotStarted`（如上一任务残留 `Striking`），输出一次 `[warn]` 并继续 Offboard 控制。完整交班条件要求满足当前配置的 `handover_signal` 且收到当前连接代次 `200 ms` 有效期内的 `ready=true/state=NotStarted`。
-  `terminal_guidance.enter_on_handover=false` 时条件满足后仍持续逐拍中制导控制与云台闭环，不释放设定值发布权、不发 `Start`、不进 `TerminalGuidance`（连续满足仅输出一次禁止交班提示，退出后再次满足重新输出）；设为 `true`（默认）时交班前须观察到 `updateGimbal AngleTrack` 与 `SetAngles` 控制帧及实测角度到位，并在交班 tick 严格按 **7 步顺序** 执行：
+  `midcourse.enter_on_handover=false` 时条件满足后仍持续逐拍中制导控制与云台闭环，不释放设定值发布权、不发 `Start`、不进 `TerminalGuidance`（连续满足仅输出一次禁止交班提示，退出后再次满足重新输出）；设为 `true`（默认）时交班前须观察到 `updateGimbal AngleTrack` 与 `SetAngles` 控制帧及实测角度到位，并在交班 tick 严格按 **7 步顺序** 执行：
   ①有效 `update` 输出 `<handover_signal>=true` → ②输出 `中制导已具备交接: handover_signal=<handover_ready|following>` → ③请求自动锁定（若本会话首次满足，即使当拍后续目标检查或设定值下发失败也已发出） → ④下发本周期最后一帧中制导设定值 → ⑤读取有效 PX4 末制导状态 → ⑥停止任务云台控制、清空 `MidcourseState` 并停止 MAVSDK 定时重发 → ⑦发送首个 `Start`（交班拍及之后不再出现 `updateGimbal`，PX4 保持 Offboard，机载与末制导不并发发布设定值）。
 - [ ] **末制导运行监控与退出清理顺序**：PX4 状态负载为 `3` 字节 `[ready,ready_msg,state]`（仅接受 `0=NotStarted`、`1=Striking`、`2=Failed`）；`Start` 每 `50 ms` 重发，`200 ms` 内进入 `Striking` 后停发（超时判败）；`Striking` 期间若超过 `1000 ms` 未收到新状态、飞控上报 `Failed` 或从 `Striking` 退回 `NotStarted`，均立即判定任务失败；
   首次状态或 `ready/ready_msg/state` 任一字段变化时翻译 `ready_msg` 低四位记录日志，位 `2`（高度条件位）为 `0` 和 `1` 时均附带当前连接最新 `geoPos.height`（无有效位置遥测记 `"不可用"`，机载不复算高度条件）；核对 PX4 `DYT_TG_STAT_HZ` 默认 `20 Hz`（范围 `10～50 Hz`），状态桥仅在新 uORB 样本到达时发送，停发 uORB 后机载必须触发状态更新超时。
@@ -495,7 +495,7 @@ dyt_tg_sim start -m status_timeout
 
 | 场景 | 通过标准 |
 | --- | --- |
-| 分支选择与导引头防错配 | `[anti-uav].guidance_mode` 接受 `midcourse`、`midcourse_e2e` 或 `e2e`；启动 E2E 会话或后台预热时校验 `e2e.config_file` 的 `seeker` 与本机 `pod_model` 一致，不匹配立即拒绝启动 |
+| 分支选择与导引头防错配 | `[anti-uav].guidance_mode` 接受 `midcourse_px4_terminal`、`midcourse_e2e`、`midcourse_onboard_terminal` 或 `e2e`；启动 E2E 会话或后台预热时校验 `e2e.config_file` 的 `seeker` 与本机 `pod_model` 一致，不匹配立即拒绝启动 |
 | 中制导预热与平滑交班（`midcourse_e2e`） | `Midcourse` 首拍即在后台启动 E2E `60 Hz` 静默预热（不下发 `BodyRateThrust` 也不抢占云台）；未光学锁定时保持中制导不提前交班；同时满足中制导配置信号、`tracking_valid = true` 与预热满 `e2e.warmup_duration_ms` 后在同一 `Offboard` 会话内零跳变切入 `E2e` 下发 `BodyRateThrust`（不发 `TUNNEL Start/Stop`，不调用 `clear_offboard` 退 `Hold`），退出清理正常切 `Hold`、执行 `UnlockTarget` 并落盘 `.e2elog` |
 | 单帧启动与 60 Hz 独占追击 | 收到至少 1 帧有效目标（含 `TaskInfo.targetHistory` 预置首帧）后无需等待 20 帧即可进入 `E2e`，完成 `Warmup` 预热后切入 `Active` 并以 `60 Hz` 独占直发 `BodyRateThrust`（无后台 `20 Hz` 重发穿插） |
 | 单源运动遥测时标与断流回退 | 未收到真实飞控运动遥测时标（`receive_time_s <= 0`）拒绝启动；运行期仅由飞控遥测回调单源推入 `OwnState`，遥测停止更新超过 `own_telemetry_timeout_s` 后不被 `60 Hz` 循环旧缓存掩盖，立即触发安全回退切回 `Hold` |
@@ -581,10 +581,10 @@ python3 tools/fleetctl.py test-agent-info --count 1
 
 不重启 SITL，除链路状态隔离验证所需的业务报文外不下发任务或飞控动作，不连接或处理视频流。证据保存到 `/tmp/onboard_logs/fleet/<run_id>/agent-info-report.json` 及对应原始日志。
 
-## 14. 机载末制导（`midcourse_terminal`）验证
+## 14. 机载传统末制导（`midcourse_onboard_terminal`）验证
 
 - **自动化单测**：在 ARM64 板端运行 `onboard_terminal_controller_test`、`config_simulation_test`、`midcourse_controller_test`、`e2e_controller_test` 与宿主机 `python3 -m unittest tests/unit/test_fleetctl.py`，核对：
   1. 捷联（`jielian_a2416a`）与两轴平台（`aisheng-d75`）后台 `Standby` → `ready` → 交班激活 → `50 Hz` `set_acceleration_ned` 闭环；
-  2. `TargetLost`、`SeekerTimeout`、`terminal_alg.timeout_ms` 超时、`body_rate_valid = false`、未 `ready` 激活及 `seeker_type` 不匹配等异常路径均正确切 `Hold` 并判失败；
-  3. `midcourse_terminal` 模式 `WaitTarget → Midcourse → OnboardTerminal` 全流程交班不断开 Offboard、不发送飞控 `TUNNEL Start/Stop`，且既有 `midcourse`、`midcourse_e2e`、`e2e` 三条打击路径零回归。
-- **板端部署与依赖检查**：全量部署至 `uav1`（`/home/firefly/plane`）后核对 `lib/libterminal_alg.so`、`lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini` 随包到位、`ldd ./plane` 直连 `libterminal_alg.so` 且无 `not found`、`./plane --deps-check` 输出 `terminal_alg_status=Ok`，切换 `guidance_mode = midcourse_terminal`（D75 预置自动命中 `lib/terminal_two_axis_gimbal.ini`）时核对飞控建连后 `ATTITUDE` 遥测请求频率提升至 `attitude_rate_hz=100` 及 D75 SITL 闭环表现。
+  2. `TargetLost`、`SeekerTimeout`、`onboard_terminal.timeout_ms` 超时、`body_rate_valid = false`、未 `ready` 激活及 `seeker_type` 不匹配等异常路径均正确切 `Hold` 并判失败；
+  3. `midcourse_onboard_terminal` 模式 `WaitTarget → Midcourse → OnboardTerminal` 全流程交班不断开 Offboard、不发送飞控 `TUNNEL Start/Stop`，且既有 `midcourse_px4_terminal`、`midcourse_e2e`、`e2e` 三条打击路径零回归。
+- **板端部署与依赖检查**：全量部署至 `uav1`（`/home/firefly/plane`）后核对 `lib/libterminal_alg.so`、`lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini` 随包到位、`ldd ./plane` 直连 `libterminal_alg.so` 且无 `not found`、`./plane --deps-check` 输出 `terminal_alg_status=Ok`，切换 `guidance_mode = midcourse_onboard_terminal`（D75 预置自动命中 `lib/terminal_two_axis_gimbal.ini`）时核对飞控建连后 `ATTITUDE` 遥测请求频率提升至 `attitude_rate_hz=100` 及 D75 SITL 闭环表现。

@@ -432,9 +432,9 @@ int main() {
         plane::core::EventBus events;
         plane::core::AppConfig config;
         require(config.midcourse_handover_signal == plane::core::MidcourseHandoverSignal::HandoverReady &&
-                    config.terminal_guidance_enter_on_handover,
+                    config.midcourse_enter_on_handover,
                 "AppConfig 默认值应为 handover_signal=handover_ready 且 enter_on_handover=true");
-        config.terminal_guidance_enter_on_handover = false;
+        config.midcourse_enter_on_handover = false;
         config.bt_update_rate_hz = 20;
         config.pod_model = "aisheng-d75";
         config.seeker_config_file = "config/seekers/aisheng-d75.ini";
@@ -748,7 +748,7 @@ int main() {
 
         require(camera.enable_calls == auto_lock_before_handover_session,
                 "handover_ready 模式下 following=true 但 handover_ready=false 时不得请求自动锁定");
-        config.terminal_guidance_enter_on_handover = true;
+        config.midcourse_enter_on_handover = true;
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             true, 0x0F, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
             std::chrono::steady_clock::now()};
@@ -756,7 +756,7 @@ int main() {
                     camera.enable_calls == auto_lock_before_handover_session &&
                     flight.release_calls == 0 && flight.start_terminal_calls == 0,
                 "handover_ready 模式下 following=true 但 handover_ready=false 时即使飞控就绪也不得交班或请求自动锁定");
-        config.terminal_guidance_enter_on_handover = false;
+        config.midcourse_enter_on_handover = false;
 
         test_now_ms = 1'006'000;
         algorithm_calls.following = false;
@@ -783,7 +783,7 @@ int main() {
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
             true, 0x0F, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
             std::chrono::steady_clock::now() -
-                std::chrono::milliseconds(config.terminal_guidance_status_validity_ms + 1)};
+                std::chrono::milliseconds(config.px4_terminal_status_validity_ms + 1)};
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "超过有效期的飞控末制导状态不得交班");
 
@@ -798,7 +798,7 @@ int main() {
             std::chrono::steady_clock::now()};
         test_now_ms += 1000;
         const auto operations_before_disabled_handover = flight.operations.size();
-        const auto disabled_logs_before = sink->matching("terminal_guidance.enter_on_handover=false").size();
+        const auto disabled_logs_before = sink->matching("midcourse.enter_on_handover=false").size();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running &&
                     controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "enter_on_handover=false 时交班条件满足后应持续运行中制导: " + error);
@@ -808,7 +808,7 @@ int main() {
                     flight.operations[operations_before_disabled_handover] == "setpoint" &&
                     flight.operations[operations_before_disabled_handover + 1] == "setpoint",
                 "enter_on_handover=false 时应持续下发中制导设定值");
-        require(sink->matching("terminal_guidance.enter_on_handover=false").size() == disabled_logs_before + 1,
+        require(sink->matching("midcourse.enter_on_handover=false").size() == disabled_logs_before + 1,
                 "持续满足交班条件时禁止交班提示应只记录一次");
 
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
@@ -821,7 +821,7 @@ int main() {
             std::chrono::steady_clock::now()};
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "交班条件再次满足时中制导应持续运行");
-        require(sink->matching("terminal_guidance.enter_on_handover=false").size() == disabled_logs_before + 2,
+        require(sink->matching("midcourse.enter_on_handover=false").size() == disabled_logs_before + 2,
                 "交班条件退出后再次满足时应重新记录禁止交班提示");
         require(camera.enable_calls == auto_lock_before_handover_ready + 1,
                 "同一中制导会话持续或重新进入 handover_ready 不得重复创建自动锁定请求");
@@ -838,7 +838,7 @@ int main() {
         require(camera.enable_calls == auto_lock_before_handover_ready + 1,
                 "同一中制导会话 handover_ready=true→false→true 不得重复创建自动锁定请求");
 
-        config.terminal_guidance_enter_on_handover = true;
+        config.midcourse_enter_on_handover = true;
         const auto operations_before_handover = flight.operations.size();
         const auto handover_complete_logs_before =
             sink->matching("中末制导交班条件满足: handover_ready=true ready=true state=NotStarted").size();
@@ -863,7 +863,7 @@ int main() {
 
         // following 配置模式：handover_ready=true 且 following=false 不触发，following=true 且 handover_ready=false 触发并交班。
         config.midcourse_handover_signal = plane::core::MidcourseHandoverSignal::Following;
-        config.terminal_guidance_enter_on_handover = true;
+        config.midcourse_enter_on_handover = true;
         algorithm_calls.handover_ready = true;
         algorithm_calls.following = false;
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
@@ -968,7 +968,7 @@ int main() {
         // 中制导全程（含满足交班信号但尚未进入末制导）按导引头有效跟踪状态暂停/恢复云台控制；
         // 丢目标后立即恢复指向，正式交班进入末制导时才结束任务云台控制。
         config.pod_model = "aisheng-d75";
-        config.terminal_guidance_enter_on_handover = false;
+        config.midcourse_enter_on_handover = false;
         algorithm_calls.following = false;
         algorithm_calls.handover_ready = false;
         flight.terminal_status = plane::flight_control::TerminalGuidanceStatus{
@@ -1047,7 +1047,7 @@ int main() {
                 "满足交班信号后丢目标恢复首拍未立即输出 updateGimbal 日志");
 
         // 开启 enter_on_handover 并满足交班条件：即使当拍未跟踪，交班拍也不再调用 updateGimbal 并结束任务云台控制。
-        config.terminal_guidance_enter_on_handover = true;
+        config.midcourse_enter_on_handover = true;
         test_now_ms += 50;
         const int release_before_reacquire_handover = flight.release_calls;
         const int start_before_reacquire_handover = flight.start_terminal_calls;
@@ -1068,7 +1068,7 @@ int main() {
         controller.stop();
 
         // 导引头有效跟踪暂停期间若发生人工机械接管，应立刻锁存接管；后续丢目标也不得恢复算法云台控制。
-        config.terminal_guidance_enter_on_handover = false;
+        config.midcourse_enter_on_handover = false;
         algorithm_calls.following = false;
         algorithm_calls.handover_ready = false;
         camera.tracking = true;

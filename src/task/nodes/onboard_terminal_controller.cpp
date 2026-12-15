@@ -184,6 +184,7 @@ struct OnboardTerminalController::Impl {
         double update_dt_s = 0.02;
         std::chrono::microseconds control_period{20000};
         std::atomic<bool> standby_only{true};
+        std::atomic<bool> reattack_fallback_armed{false};
         std::atomic<std::int64_t> strike_start_ms{0};
         std::uint32_t last_optical_sequence = 0;
         bool last_optical_connected = false;
@@ -217,17 +218,46 @@ struct OnboardTerminalController::Impl {
         return cached_status;
     }
 
-    void record_failure(std::string reason) {
+    void record_failure(std::string reason, bool retryable = false) {
         {
             std::lock_guard<std::mutex> lock(state_mutex);
             if (!failed) {
                 failed = true;
                 failure_reason = std::move(reason);
+                failure_retryable = retryable;
             }
         }
         state_cv.notify_all();
         stop_requested.store(true, std::memory_order_release);
         notify_control_thread();
+    }
+
+    /// 迎头打击可重攻失败时，先复位算法并切回 Offboard 速度保活，避免线程退出与二次中制导衔接期间掉出 Offboard。
+    void finish_retryable_strike_failure(Session& s, const plane::flight_control::OwnMotionState& motion,
+                                         std::string reason) {
+        stop_algorithm_safely(s);
+        if (!s.reattack_fallback_armed.load(std::memory_order_acquire)) {
+            flight_control.clear_offboard();
+            record_failure(std::move(reason), /*retryable=*/false);
+            return;
+        }
+        plane::common::NedVelocity hold_vel{};
+        if (std::isfinite(motion.vn_m_s) && std::isfinite(motion.ve_m_s) && std::isfinite(motion.vd_m_s)) {
+            hold_vel.north_m_s = motion.vn_m_s;
+            hold_vel.east_m_s = motion.ve_m_s;
+            hold_vel.down_m_s = motion.vd_m_s;
+        }
+        if (std::isfinite(motion.yaw_deg)) {
+            hold_vel.yaw_deg = motion.yaw_deg;
+        }
+        std::string fc_error;
+        if (!flight_control.set_ned_velocity(hold_vel, fc_error)) {
+            SPDLOG_ERROR("机载末制导迎头失败切回 Offboard 速度保活失败，取消二次尾追并切 Hold: error={}", fc_error);
+            flight_control.clear_offboard();
+            record_failure(reason + "（Offboard 速度保活切换失败: " + fc_error + "）", /*retryable=*/false);
+            return;
+        }
+        record_failure(std::move(reason), /*retryable=*/true);
     }
 
     void sleep_until_next_tick(Clock::time_point& next_tick, std::chrono::microseconds period) {
@@ -374,9 +404,7 @@ struct OnboardTerminalController::Impl {
                 if (!optical.connected || !optical.tracking_valid) {
                     SPDLOG_ERROR("机载末制导激活瞬间导引头未处于有效跟踪状态，中止交班: connected={} tracking_valid={}",
                                  optical.connected, optical.tracking_valid);
-                    stop_algorithm_safely(*s);
-                    flight_control.clear_offboard();
-                    record_failure("机载末制导激活瞬间导引头失锁");
+                    finish_retryable_strike_failure(*s, motion, "机载末制导激活瞬间导引头失锁");
                     return;
                 }
                 std::string alg_error;
@@ -401,9 +429,15 @@ struct OnboardTerminalController::Impl {
                                           magic_enum::enum_name(out.status.state), out.status.ready,
                                           magic_enum::enum_name(out.status.fail));
                     SPDLOG_ERROR("{}", reason);
-                    stop_algorithm_safely(*s);
-                    flight_control.clear_offboard();
-                    record_failure(reason);
+                    const bool retryable_activation_failure =
+                        update_ok && out.status.fail != plane::algorithm::TerminalFailReason::InvalidInput;
+                    if (retryable_activation_failure) {
+                        finish_retryable_strike_failure(*s, motion, reason);
+                    } else {
+                        stop_algorithm_safely(*s);
+                        flight_control.clear_offboard();
+                        record_failure(reason);
+                    }
                     return;
                 }
                 std::string dispatch_error;
@@ -422,8 +456,8 @@ struct OnboardTerminalController::Impl {
                 }
                 state_cv.notify_all();
                 SPDLOG_INFO("机载末制导已接管末端打击: seeker_type={} control_rate_hz={} timeout_ms={}",
-                            magic_enum::enum_name(s->seeker_type), config.terminal_alg_control_rate_hz,
-                            config.terminal_alg_timeout_ms);
+                            magic_enum::enum_name(s->seeker_type), config.onboard_terminal_control_rate_hz,
+                            config.onboard_terminal_timeout_ms);
                 sleep_until_next_tick(next_tick, s->control_period);
                 continue;
             }
@@ -431,12 +465,13 @@ struct OnboardTerminalController::Impl {
             const bool in_standby = s->standby_only.load(std::memory_order_acquire);
             if (!in_standby) {
                 const std::int64_t elapsed_ms = now_ms - s->strike_start_ms.load(std::memory_order_acquire);
-                if (elapsed_ms > config.terminal_alg_timeout_ms) {
+                if (elapsed_ms > config.onboard_terminal_timeout_ms) {
                     SPDLOG_ERROR("机载末制导运行超时，触发安全退出: elapsed_ms={} timeout_ms={}", elapsed_ms,
-                                 config.terminal_alg_timeout_ms);
-                    stop_algorithm_safely(*s);
-                    flight_control.clear_offboard();
-                    record_failure(fmt::format("机载末制导超时: timeout_ms={}", config.terminal_alg_timeout_ms));
+                                 config.onboard_terminal_timeout_ms);
+                    const auto current_motion = flight_control.own_motion_state();
+                    finish_retryable_strike_failure(
+                        *s, current_motion,
+                        fmt::format("机载末制导超时: timeout_ms={}", config.onboard_terminal_timeout_ms));
                     return;
                 }
             }
@@ -511,9 +546,16 @@ struct OnboardTerminalController::Impl {
                 if (out.status.state == plane::algorithm::TerminalState::Failed) {
                     const std::string fail_name(magic_enum::enum_name(out.status.fail));
                     SPDLOG_ERROR("机载末制导算法进入 Failed 终态: fail={}", fail_name);
-                    stop_algorithm_safely(*s);
-                    flight_control.clear_offboard();
-                    record_failure("机载末制导打击失败: fail=" + fail_name);
+                    const bool retryable_fail =
+                        out.status.fail == plane::algorithm::TerminalFailReason::TargetLost ||
+                        out.status.fail == plane::algorithm::TerminalFailReason::SeekerTimeout;
+                    if (retryable_fail) {
+                        finish_retryable_strike_failure(*s, motion, "机载末制导打击失败: fail=" + fail_name);
+                    } else {
+                        stop_algorithm_safely(*s);
+                        flight_control.clear_offboard();
+                        record_failure("机载末制导打击失败: fail=" + fail_name);
+                    }
                     return;
                 }
                 if (out.status.state != plane::algorithm::TerminalState::Striking) {
@@ -567,6 +609,7 @@ struct OnboardTerminalController::Impl {
             activated = false;
             loop_exited = false;
             failed = false;
+            failure_retryable = false;
             failure_reason.clear();
         }
         stop_requested.store(false, std::memory_order_release);
@@ -594,6 +637,7 @@ struct OnboardTerminalController::Impl {
     bool activated = false;
     bool loop_exited = false;
     bool failed = false;
+    bool failure_retryable = false;
     std::string failure_reason;
 };
 
@@ -614,22 +658,22 @@ bool OnboardTerminalController::begin_standby(std::string& error) {
                 (impl_->config.pod_model.empty() ? std::string("<空>") : impl_->config.pod_model);
         return false;
     }
-    if (impl_->config.terminal_alg_config_file.empty()) {
-        error = "缺少由 terminal_alg.config_dir 与 pod_model 解析出的机载末制导算法配置文件路径";
+    if (impl_->config.onboard_terminal_config_file.empty()) {
+        error = "缺少由 onboard_terminal.config_dir 与 pod_model 解析出的机载末制导算法配置文件路径";
         return false;
     }
-    if (impl_->config.terminal_alg_control_rate_hz <= 0 ||
-        impl_->config.terminal_alg_control_rate_hz > plane::core::kMaxTerminalAlgControlRateHz) {
-        error = "机载末制导配置非法: terminal_alg.control_rate_hz 必须为 1 到 500 之间的正整数";
+    if (impl_->config.onboard_terminal_control_rate_hz <= 0 ||
+        impl_->config.onboard_terminal_control_rate_hz > plane::core::kMaxOnboardTerminalControlRateHz) {
+        error = "机载末制导配置非法: onboard_terminal.control_rate_hz 必须为 1 到 500 之间的正整数";
         return false;
     }
-    if (impl_->config.terminal_alg_timeout_ms <= 0) {
-        error = "机载末制导配置非法: terminal_alg.timeout_ms 必须为正整数";
+    if (impl_->config.onboard_terminal_timeout_ms <= 0) {
+        error = "机载末制导配置非法: onboard_terminal.timeout_ms 必须为正整数";
         return false;
     }
 
     plane::common::SeekerType ini_seeker_type = plane::common::SeekerType::Unknown;
-    if (!read_terminal_ini_seeker_type(impl_->config.terminal_alg_config_file, ini_seeker_type, error)) {
+    if (!read_terminal_ini_seeker_type(impl_->config.onboard_terminal_config_file, ini_seeker_type, error)) {
         return false;
     }
     if (ini_seeker_type != pod_seeker_type) {
@@ -642,14 +686,14 @@ bool OnboardTerminalController::begin_standby(std::string& error) {
 
     auto s = std::make_shared<Impl::Session>();
     s->seeker_type = pod_seeker_type;
-    s->update_dt_s = 1.0 / static_cast<double>(impl_->config.terminal_alg_control_rate_hz);
+    s->update_dt_s = 1.0 / static_cast<double>(impl_->config.onboard_terminal_control_rate_hz);
     s->control_period = std::chrono::microseconds(
-        std::max<std::int64_t>(1000, std::llround(1e6 / static_cast<double>(impl_->config.terminal_alg_control_rate_hz))));
+        std::max<std::int64_t>(1000, std::llround(1e6 / static_cast<double>(impl_->config.onboard_terminal_control_rate_hz))));
 
     SPDLOG_INFO("机载末制导算法 TerminalAlgorithm::initFromIni 输入: ini_path={} update_dt_s={:.4f} seeker_type={}",
-                impl_->config.terminal_alg_config_file, s->update_dt_s, magic_enum::enum_name(s->seeker_type));
+                impl_->config.onboard_terminal_config_file, s->update_dt_s, magic_enum::enum_name(s->seeker_type));
     std::string init_error;
-    const bool initialized = s->algorithm.initFromIni(impl_->config.terminal_alg_config_file, s->update_dt_s, init_error);
+    const bool initialized = s->algorithm.initFromIni(impl_->config.onboard_terminal_config_file, s->update_dt_s, init_error);
     SPDLOG_INFO("机载末制导算法 TerminalAlgorithm::initFromIni 输出: 返回值={} error={}", initialized, init_error);
     if (!initialized) {
         error = "机载末制导 initFromIni 失败: " + init_error;
@@ -660,13 +704,16 @@ bool OnboardTerminalController::begin_standby(std::string& error) {
     impl_->update_cached_status(plane::algorithm::TerminalStatus{});
     impl_->control_thread = std::thread([impl = impl_.get(), s]() { impl->control_loop(s); });
     SPDLOG_INFO("机载末制导后台监测会话已启动: config_file={} control_rate_hz={} timeout_ms={} seeker_type={}",
-                impl_->config.terminal_alg_config_file, impl_->config.terminal_alg_control_rate_hz,
-                impl_->config.terminal_alg_timeout_ms, magic_enum::enum_name(s->seeker_type));
+                impl_->config.onboard_terminal_config_file, impl_->config.onboard_terminal_control_rate_hz,
+                impl_->config.onboard_terminal_timeout_ms, magic_enum::enum_name(s->seeker_type));
     return true;
 }
 
-bool OnboardTerminalController::activate(std::string& error) {
+bool OnboardTerminalController::activate(std::string& error, bool reattack_fallback_armed, bool* retryable_out) {
     std::lock_guard<std::mutex> lifecycle_lock(impl_->lifecycle_mutex);
+    if (retryable_out) {
+        *retryable_out = false;
+    }
     if (!impl_->session) {
         error = "机载末制导后台监测会话未启动";
         return false;
@@ -675,6 +722,9 @@ bool OnboardTerminalController::activate(std::string& error) {
         std::lock_guard<std::mutex> lock(impl_->state_mutex);
         if (impl_->failed) {
             error = impl_->failure_reason.empty() ? "机载末制导已失败" : impl_->failure_reason;
+            if (retryable_out) {
+                *retryable_out = impl_->failure_retryable;
+            }
             return false;
         }
         return true;
@@ -683,14 +733,19 @@ bool OnboardTerminalController::activate(std::string& error) {
         std::lock_guard<std::mutex> lock(impl_->state_mutex);
         if (impl_->failed) {
             error = impl_->failure_reason.empty() ? "机载末制导后台监测异常" : impl_->failure_reason;
+            if (retryable_out) {
+                *retryable_out = impl_->failure_retryable;
+            }
             return false;
         }
+        impl_->session->reattack_fallback_armed.store(reattack_fallback_armed, std::memory_order_release);
         impl_->activate_requested = true;
         impl_->activated = false;
     }
     impl_->notify_control_thread(/*immediate=*/true);
 
     bool ok = false;
+    bool retryable = false;
     {
         std::unique_lock<std::mutex> lock(impl_->state_mutex);
         const bool finished = impl_->state_cv.wait_for(
@@ -699,11 +754,15 @@ bool OnboardTerminalController::activate(std::string& error) {
             ok = true;
         } else if (impl_->failed) {
             error = impl_->failure_reason.empty() ? "机载末制导激活失败" : impl_->failure_reason;
+            retryable = impl_->failure_retryable;
         } else if (!finished) {
             error = "机载末制导激活等待超时";
         } else {
             error = "机载末制导控制线程已退出";
         }
+    }
+    if (retryable_out) {
+        *retryable_out = retryable;
     }
     if (!ok) {
         impl_->stop_locked();
@@ -719,8 +778,11 @@ plane::algorithm::TerminalStatus OnboardTerminalController::latest_status() cons
     return impl_->read_cached_status();
 }
 
-OnboardTerminalController::Status OnboardTerminalController::poll(std::string& error) {
+OnboardTerminalController::Status OnboardTerminalController::poll(std::string& error, bool* retryable_out) {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    if (retryable_out) {
+        *retryable_out = impl_->failed && impl_->failure_retryable;
+    }
     if (impl_->failed) {
         error = impl_->failure_reason.empty() ? "机载末制导运行失败" : impl_->failure_reason;
         return Status::Failure;

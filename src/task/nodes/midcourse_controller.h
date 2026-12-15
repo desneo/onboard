@@ -32,7 +32,7 @@ class MidcourseController {
         std::function<void()> stop_prewarm;
     };
 
-    /// 中制导转机载 terminal_alg 末制导时的后台就绪监测与交班回调（仅 MidcourseTerminal 模式使用）。
+    /// 中制导转机载传统末制导时的后台就绪监测与交班回调（仅 MidcourseOnboardTerminal 模式使用）。
     struct OnboardTerminalHooks {
         std::function<bool(std::string& error)> begin_standby;
         std::function<bool(std::string& error)> poll_healthy;
@@ -49,8 +49,9 @@ class MidcourseController {
 
     void start();
     void shutdown();
-    bool begin(const std::string& requested_track_id, std::uint64_t target_history_start_revision,
-               std::string& error);
+    bool begin(const std::string& requested_track_id, std::uint64_t target_history_start_revision, std::string& error,
+               std::optional<plane::core::MidcourseHandoverSignal> handover_signal_override = std::nullopt,
+               int attack_attempt = 1);
     TickResult tick(std::string& error);
     void stop();
     std::optional<plane::common::MidcourseState> latest_state() const;

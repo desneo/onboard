@@ -59,7 +59,7 @@ class TaskExecutionEngine final : public plane::core::IModule,
         std::uint64_t execution_id = 0;
         bool is_task_tree = false;
         bool is_self_check = false;
-        plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::Midcourse;
+        plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal;
         std::string tree_name;
         std::string current_node;
     };
@@ -76,7 +76,10 @@ class TaskExecutionEngine final : public plane::core::IModule,
     bool stop_control_locked(bool acknowledge_takeover, bool restore_self_check);
     void halt_tree_locked(bool restore_self_check = false);
     void cleanup_control_for(bool is_task_tree, plane::core::AntiUavGuidanceMode guidance_mode);
+    bool stop_px4_terminal_and_wait(bool abort_on_interruption, std::string& error);
+    bool prepare_reattack_to_following(std::string& error);
     void cancel_target_requirement();
+    void restore_target_requirement(const std::string& track_id);
 
     plane::core::EventBus& event_bus_;
     const plane::core::AppConfig& config_;
@@ -97,7 +100,7 @@ class TaskExecutionEngine final : public plane::core::IModule,
     bool control_cleaned_ = true;
     bool is_task_tree_ = false;  ///< 当前树是否为任务树
     plane::core::AntiUavGuidanceMode active_guidance_mode_ =
-        plane::core::AntiUavGuidanceMode::Midcourse;  ///< 当前反无任务树生效的制导分支
+        plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal;  ///< 当前反无任务树生效的制导分支
     std::string current_node_;
     std::string current_tree_name_;
     // 上下文与 ticking_ 声明在 tree_ 之前，保证节点析构时仍有效。
