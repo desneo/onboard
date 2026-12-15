@@ -6,10 +6,21 @@ namespace plane::task {
 
 using plane::core::now_ms;
 
-bool ArmNode::dispatch(std::string& error) { return flight_control_->arm(error); }
+bool ArmNode::dispatch(std::string& error) {
+    armed_at_ms_ = 0;
+    return flight_control_->arm(error);
+}
 
 BT::NodeStatus ArmNode::checkFinish() {
-    if (!flight_control_->flight_status().armed) {
+    const auto status = flight_control_->flight_status();
+    if (const auto link_status = check_same_link(status, "解锁")) {
+        if (!status.connected) {
+            armed_at_ms_ = 0;
+        }
+        return *link_status;
+    }
+    if (!status.armed) {
+        armed_at_ms_ = 0;
         return BT::NodeStatus::RUNNING;
     }
     const std::int64_t now = now_ms();

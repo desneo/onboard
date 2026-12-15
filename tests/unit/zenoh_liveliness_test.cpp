@@ -2,6 +2,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -117,9 +119,11 @@ void test_static_tcp_mesh(const char* path) {
         require(transport.open(endpoints, error), error);
         Message message{info.agentId, info.agentId + "-info", MessageType::AgentInfo, {}};
         require(to_payload(info, message.payload, error), error);
+        std::string encoded_wire;
+        require(encode_envelope(message, encoded_wire, error), error);
         require(transport.declare_queryable(
                     agent_query_key(info.agentId),
-                    [wire = encode_envelope(message)](const std::string&, std::string& reply, std::string&) {
+                    [wire = std::move(encoded_wire)](const std::string&, std::string& reply, std::string&) {
                         reply = wire;
                         return true;
                     },
@@ -192,6 +196,38 @@ void test_static_tcp_mesh(const char* path) {
     verify_mesh("重新上线");
 }
 
+void test_concurrent_put_and_close(const char* path) {
+    using plane::communication::ZenohEndpoints;
+    using plane::communication::ZenohTransport;
+
+    ZenohTransport transport;
+    ZenohEndpoints endpoints;
+    endpoints.config_file = path;
+    endpoints.listen = "tcp/127.0.0.1:" + std::to_string(available_port());
+    std::string error;
+    require(transport.open(endpoints, error), error);
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> writers;
+    for (int i = 0; i < 4; ++i) {
+        writers.emplace_back([&, i]() {
+            std::string put_error;
+            for (int n = 0; n < 200 && !stop.load(std::memory_order_relaxed); ++n) {
+                transport.put("stress/concurrent/" + std::to_string(i), "payload-" + std::to_string(n), put_error);
+            }
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    transport.close();
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    // 关闭后再次 put 与 close 均应安全返回而不崩溃。
+    require(!transport.put("stress/after-close", "x", error), "关闭后的 put 应返回 false");
+    transport.close();
+}
+
 }  // namespace
 
 int main() {
@@ -211,5 +247,6 @@ int main() {
 
     test_existing_liveliness(path);
     test_static_tcp_mesh(path);
+    test_concurrent_put_and_close(path);
     return 0;
 }

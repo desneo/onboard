@@ -89,7 +89,7 @@ class TargetStore final : public plane::core::IModule, public TargetStoreApi {
     std::condition_variable monitor_cv_;
     std::thread monitor_thread_;
     bool running_ = false;
-    bool subscribed_ = false;
+    plane::core::EventBus::ScopedSubscription target_sub_;
 };
 
 }  // namespace plane::target

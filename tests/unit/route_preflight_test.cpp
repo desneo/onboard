@@ -364,6 +364,8 @@ void takeoff_waits_for_hold_after_in_air() {
     plane::task::CommandContext context;
     context.takeoffHeight_m = 20.0F;
     FakeFlightControl flight;
+    flight.status.connected = true;
+    flight.status.link_generation = 1;
     flight.status.flight_mode = "Hold";
     FakeStateStore states;
     states.state.geoPos.height = 19.5F;
@@ -397,6 +399,8 @@ void takeoff_uses_configured_timeout() {
     plane::task::CommandContext context;
     context.takeoffHeight_m = 20.0F;
     FakeFlightControl flight;
+    flight.status.connected = true;
+    flight.status.link_generation = 1;
     flight.status.flight_mode = "Takeoff";
     flight.status.in_air = true;
     flight.status.landed_in_air = false;

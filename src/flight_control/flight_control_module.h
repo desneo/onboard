@@ -22,6 +22,7 @@
 #include "core/config.h"
 #include "core/event_bus.h"
 #include "core/module.h"
+#include "flight_control/async_wait.h"
 #include "flight_control/flight_control_api.h"
 #include "flight_control/flight_control_diagnostics.h"
 #include "flight_control/flight_control_events.h"
@@ -124,12 +125,33 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
         std::string blocked_reason;
     };
 
+    /// 飞控接入后的不可变插件快照；外部调用拷贝一份 shared_ptr 后在锁外调用 MAVSDK。
+    struct PluginSet {
+        std::shared_ptr<mavsdk::Mavsdk> mavsdk;
+        std::shared_ptr<mavsdk::System> system;
+        std::shared_ptr<mavsdk::Action> action;
+        std::shared_ptr<mavsdk::Telemetry> telemetry;
+        std::shared_ptr<mavsdk::Mission> mission;
+        std::shared_ptr<mavsdk::Param> param;
+        std::shared_ptr<mavsdk::MavlinkPassthrough> passthrough;
+    };
+
+    /// 绑定 Mavsdk/System/Offboard 生命周期，按成员逆序确保 Offboard 先于 Mavsdk 析构。
+    struct OffboardHandle {
+        std::shared_ptr<mavsdk::Mavsdk> mavsdk;
+        std::shared_ptr<mavsdk::System> system;
+        std::shared_ptr<mavsdk::Offboard> offboard;
+    };
+
     std::string connection_url() const;
     void monitor_loop();
     void offboard_loop();
     void manual_takeover_loop();
     void attach_system(const std::shared_ptr<mavsdk::System>& system);
     void detach_system();
+    std::shared_ptr<const PluginSet> current_plugins() const;
+    void reset_offboard_state();
+    void clear_offboard_impl(bool during_stop);
     void request_landed_state_stream_if_needed();
     void request_motion_telemetry_rates_if_needed();
     void suppress_raw_unused_streams_if_needed();
@@ -138,7 +160,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     plane::common::VehicleState build_own_state_locked() const;
     OwnMotionState build_own_motion_state_locked() const;
     void notify_motion_state(const OwnMotionState& motion) const;
-    bool ensure_connected(std::string& error, const std::string& operation);
+    std::shared_ptr<const PluginSet> ensure_connected_plugins(std::string& error, const std::string& operation);
     FlightStatus flight_status_locked() const;
     std::optional<plane::common::Alert> update_link_state_locked(bool connected);
     bool allow_outgoing_message(const mavlink_message_t& message);
@@ -155,7 +177,15 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
                                   std::string& error);
     bool set_velocity_setpoint(mavsdk::Offboard::VelocityNedYaw velocity,
                               std::optional<mavsdk::Offboard::AccelerationNed> acceleration, std::string& error);
-    mavsdk::Offboard::Result send_velocity_setpoint_locked();
+    bool start_offboard_and_commit(const OffboardHandle& handle, std::uint64_t gen, bool restarting,
+                                   const std::function<void()>& commit_setpoint_locked, std::string& error);
+    mavsdk::Action::Result await_action_result(
+        const std::function<void(mavsdk::Action::ResultCallback)>& register_callback);
+    mavsdk::Mission::Result await_mission_result(
+        const std::function<void(mavsdk::Mission::ResultCallback)>& register_callback);
+    mavsdk::Offboard::Result await_offboard_result(
+        const std::function<void(mavsdk::Offboard::ResultCallback)>& register_callback,
+        std::chrono::milliseconds timeout, bool allow_when_stopping = false);
     void publish_diagnostic(const std::optional<plane::common::Alert>& alert) const;
     void report_command_started(const std::string& operation) const;
     void report_command_failed(const std::string& detail) const;
@@ -168,21 +198,15 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     plane::core::EventBus& event_bus_;
     const plane::core::AppConfig& config_;
     FlightControlDiagnostics diagnostics_;
+    AsyncWaitHub await_hub_;
 
-    std::unique_ptr<mavsdk::Mavsdk> mavsdk_;
-    std::shared_ptr<mavsdk::System> system_;
-    std::unique_ptr<mavsdk::Action> action_;
-    std::unique_ptr<mavsdk::Telemetry> telemetry_;
-    std::unique_ptr<mavsdk::Mission> mission_;
-    std::unique_ptr<mavsdk::Offboard> offboard_;
-    std::unique_ptr<mavsdk::Param> param_;
-
+    // 锁序：control_mutex_ -> cache_mutex_；其余互斥锁均为叶锁，禁止持任意锁调用 EventBus 或阻塞 MAVSDK。
     mutable std::shared_mutex cache_mutex_;
     TelemetryCache cache_;
-    std::shared_ptr<mavsdk::MavlinkPassthrough> self_check_link_;
     mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_message_handle_;
     std::optional<TerminalGuidanceStatus> terminal_guidance_status_;
     std::chrono::steady_clock::time_point last_terminal_guidance_invalid_log_{};
+    // link_generation_ 标记连通边沿代次（业务重连检测）；connection_generation_ 标记 System 挂载代次（回调生命周期）。
     std::uint64_t link_generation_ = 0;
     ManualTakeover::Clock::time_point last_landed_state_stream_request_{};
     ManualTakeover::Clock::time_point last_motion_rate_request_{};
@@ -209,6 +233,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     mutable std::mutex flight_control_params_mutex_;
     FlightControlParams flight_control_params_cache_;
     bool flight_control_params_ready_ = false;
+    std::uint64_t flight_control_params_link_generation_ = 0;
     std::string flight_control_params_error_ = "尚未连接飞控并读取 PX4 参数";
     std::int64_t last_flight_control_params_attempt_ms_ = 0;
 
@@ -220,16 +245,23 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     OffboardSetpointKind offboard_setpoint_kind_ = OffboardSetpointKind::None;
     bool offboard_active_ = false;
     bool offboard_handover_ = false;
+    std::uint64_t offboard_generation_ = 0;
     std::int64_t last_offboard_start_ms_ = 0;
 
     mutable std::mutex motion_listener_mutex_;
     std::function<void(const OwnMotionState&)> motion_state_listener_;
 
+    mutable std::mutex plugin_set_mutex_;
+    std::shared_ptr<mavsdk::Mavsdk> mavsdk_;
+    std::shared_ptr<const PluginSet> plugins_;
+    mavsdk::System::IsConnectedHandle is_connected_handle_{};
+    OffboardHandle offboard_handle_;
+
+    std::atomic<bool> running_{false};
+    std::int64_t last_wait_log_ms_ = 0;
     std::thread monitor_thread_;
     std::thread offboard_thread_;
     std::thread manual_takeover_thread_;
-    std::atomic<bool> running_{false};
-    std::int64_t last_wait_log_ms_ = 0;
 };
 
 }  // namespace plane::flight_control

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "communication/communication_api.h"
 #include "core/config.h"
@@ -82,6 +83,7 @@ class TaskScheduler final : public plane::core::IModule, public TaskStateProvide
     std::string current_tree_;
     std::string current_node_;
     plane::common::TaskState task_state_;
+    std::vector<plane::core::EventBus::ScopedSubscription> subscriptions_;
 };
 
 }  // namespace plane::task

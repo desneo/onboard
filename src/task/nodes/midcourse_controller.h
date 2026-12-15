@@ -28,6 +28,7 @@ class MidcourseController {
         std::function<bool(std::string& error)> poll_healthy;
         std::function<bool(std::int64_t* elapsed_ms_out)> prewarm_ready;
         std::function<void(bool auto_lock_requested)> handoff_auto_lock;
+        std::function<void()> stop_prewarm;
     };
 
     MidcourseController(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
@@ -37,6 +38,7 @@ class MidcourseController {
     ~MidcourseController();
 
     void start();
+    void shutdown();
     bool begin(const std::string& requested_track_id, std::uint64_t target_history_start_revision,
                std::string& error);
     TickResult tick(std::string& error);

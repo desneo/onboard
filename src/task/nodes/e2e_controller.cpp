@@ -237,17 +237,23 @@ plane::algorithm::E2eGimbalState build_gimbal_state(const plane::camera::PodOpti
         state.track_status = plane::algorithm::E2eTrackStatus::Searching;
     }
     state.receive_time_s = receive_time_s;
-    if (optical.frame_sequence > 0 && optical.sample_monotonic_s > 0.0) {
+    if (optical.frame_sequence > 0 && std::isfinite(optical.sample_monotonic_s) && optical.sample_monotonic_s > 0.0) {
         state.optical_stamp_valid = true;
         state.optical_stamp_s = optical.sample_monotonic_s;
         state.packet_sequence_valid = true;
         state.packet_sequence = optical.frame_sequence;
     }
     if (optical.tracking_valid) {
-        state.yaw_misalignment_rad = optical.yaw_misalignment_deg * kDegToRad;
-        state.pitch_misalignment_rad = optical.pitch_misalignment_deg * kDegToRad;
+        if (std::isfinite(optical.yaw_misalignment_deg) && std::isfinite(optical.pitch_misalignment_deg)) {
+            state.yaw_misalignment_rad = optical.yaw_misalignment_deg * kDegToRad;
+            state.pitch_misalignment_rad = optical.pitch_misalignment_deg * kDegToRad;
+        } else {
+            state.track_status = plane::algorithm::E2eTrackStatus::Searching;
+        }
     }
-    if (seeker_type == plane::common::SeekerType::TwoAxisGimbal && optical.gimbal) {
+    if (seeker_type == plane::common::SeekerType::TwoAxisGimbal && optical.gimbal &&
+        std::isfinite(optical.gimbal->yaw_deg) && std::isfinite(optical.gimbal->pitch_deg) &&
+        std::isfinite(optical.gimbal->yaw_rate_deg_s) && std::isfinite(optical.gimbal->pitch_rate_deg_s)) {
         state.frame_yaw_rad = optical.gimbal->yaw_deg * kDegToRad;
         state.frame_pitch_rad = optical.gimbal->pitch_deg * kDegToRad;
         state.frame_rate_valid = true;
@@ -283,6 +289,8 @@ plane::algorithm::E2eCueMeasurement build_cue_measurement(const plane::common::G
 struct E2eController::Impl {
     struct Session {
         plane::algorithm::E2eAlgorithm algorithm;
+        std::mutex algorithm_mutex;
+        bool listener_active = true;
         plane::common::SeekerType seeker_type = plane::common::SeekerType::Unknown;
         plane::common::GeoPoint ned_origin{};
         std::string locked_track_id;
@@ -305,6 +313,8 @@ struct E2eController::Impl {
         std::atomic<std::uint64_t> step_count{0};
         std::optional<std::int64_t> last_warmup_gimbal_ms;
         std::optional<std::int64_t> last_summary_log_ms;
+        std::optional<std::int64_t> last_cue_warn_ms;
+        std::optional<std::int64_t> last_optical_warn_ms;
         std::optional<Clock::time_point> optical_loss_since;
         plane::algorithm::E2eSafetyState last_safety_state = plane::algorithm::E2eSafetyState::Nominal;
     };
@@ -384,6 +394,7 @@ struct E2eController::Impl {
                 failure_reason = std::move(reason);
             }
         }
+        state_cv.notify_all();
         stop_requested.store(true, std::memory_order_release);
         notify_control_thread();
     }
@@ -397,16 +408,22 @@ struct E2eController::Impl {
         if (newest.timestamp_ms <= s.last_cue_timestamp_ms || !valid_geo_point(newest.geoPos)) {
             return;
         }
+        const std::uint32_t next_seq = s.cue_sequence + 1;
+        const auto cue = build_cue_measurement(newest, s.ned_origin, next_seq, now_s);
+        const auto err = s.algorithm.push_cue(cue);
+        if (err != plane::algorithm::E2eError::Ok) {
+            const std::int64_t now_ms = plane::core::now_ms();
+            if (!s.last_cue_warn_ms || now_ms - *s.last_cue_warn_ms >= kSummaryLogIntervalMs) {
+                s.last_cue_warn_ms = now_ms;
+                SPDLOG_WARN("E2E push_cue 失败: trackId={} error={}", newest.trackId,
+                            plane::algorithm::e2e_error_name(err));
+            }
+            return;
+        }
+        s.cue_sequence = next_seq;
         s.last_cue_timestamp_ms = newest.timestamp_ms;
         s.latest_target = newest;
         s.last_cue_received_ms = updates.last_received_ms;
-        ++s.cue_sequence;
-        const auto cue = build_cue_measurement(newest, s.ned_origin, s.cue_sequence, now_s);
-        const auto err = s.algorithm.push_cue(cue);
-        if (err != plane::algorithm::E2eError::Ok) {
-            SPDLOG_WARN("E2E push_cue 失败: trackId={} error={}", newest.trackId,
-                        plane::algorithm::e2e_error_name(err));
-        }
     }
 
     void check_auto_track_distance(Session& s, const plane::common::GeoPoint& own_geo, std::int64_t now_ms) {
@@ -437,17 +454,22 @@ struct E2eController::Impl {
         if (!new_frame && !link_changed) {
             return;
         }
+        const auto gim = build_gimbal_state(optical, s.seeker_type, now_s);
+        const auto err = s.algorithm.push_gimbal_state(gim);
+        if (err != plane::algorithm::E2eError::Ok) {
+            const std::int64_t now_ms = plane::core::now_ms();
+            if (!s.last_optical_warn_ms || now_ms - *s.last_optical_warn_ms >= kSummaryLogIntervalMs) {
+                s.last_optical_warn_ms = now_ms;
+                SPDLOG_WARN("E2E push_gimbal_state 失败: error={}", plane::algorithm::e2e_error_name(err));
+            }
+            return;
+        }
         if (new_frame) {
             s.last_optical_sequence = optical.frame_sequence;
         }
         s.last_optical_connected = optical.connected;
         if (optical.connected && optical.tracking_valid) {
             s.ever_tracked_optically = true;
-        }
-        const auto gim = build_gimbal_state(optical, s.seeker_type, now_s);
-        const auto err = s.algorithm.push_gimbal_state(gim);
-        if (err != plane::algorithm::E2eError::Ok) {
-            SPDLOG_WARN("E2E push_gimbal_state 失败: error={}", plane::algorithm::e2e_error_name(err));
         }
     }
 
@@ -474,12 +496,66 @@ struct E2eController::Impl {
     }
 
     void control_loop(std::shared_ptr<Session> s) {
+        struct LoopExitGuard {
+            Impl& self;
+            ~LoopExitGuard() {
+                {
+                    std::lock_guard<std::mutex> lock(self.state_mutex);
+                    self.loop_exited = true;
+                }
+                self.state_cv.notify_all();
+            }
+        } exit_guard{*this};
+
         auto next_tick = Clock::now();
         Clock::time_point last_step_time{};
         while (!stop_requested.load(std::memory_order_acquire)) {
             const auto tick_now = Clock::now();
             const std::int64_t now_ms = plane::core::now_ms();
             const double now_s = monotonic_seconds(tick_now);
+
+            // 单线程原子消费 Prewarm -> Active 切换请求（位于 control_can_advance 检查之前，避免交班阻塞）。
+            bool perform_activation = false;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                if (activate_requested && s->prewarm_only.load(std::memory_order_acquire)) {
+                    activate_requested = false;
+                    perform_activation = true;
+                }
+            }
+            if (perform_activation) {
+                const bool already_tracking =
+                    camera_control.tracking_valid() || camera_control.optical_state().tracking_valid;
+                {
+                    std::lock_guard<std::mutex> gimbal_lock(s->gimbal_mutex);
+                    if (s->seeker_type == plane::common::SeekerType::TwoAxisGimbal && config.e2e_gaze_assist_enable) {
+                        if (!s->task_gimbal_control_started) {
+                            camera_control.begin_task_gimbal_control();
+                            s->task_gimbal_control_started = true;
+                        }
+                        s->gimbal_yielded_to_tracker = already_tracking;
+                    }
+                }
+                s->optical_loss_since.reset();
+                s->session_start_ms.store(now_ms, std::memory_order_release);
+                s->active_entered.store(true, std::memory_order_release);
+                s->algorithm.set_mode(plane::algorithm::E2eMode::Active);
+                s->prewarm_only.store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex);
+                    activated = true;
+                }
+                state_cv.notify_all();
+                SPDLOG_INFO(
+                    "E2E 预热会话已接管末端打击: trackId={} prewarm_elapsed_ms={} prewarm_step_count={} "
+                    "timeout_ms={} optical_loss_timeout_ms={} v_max_m_s={:.2f} auto_lock_inherited={} "
+                    "tracking_valid={}",
+                    s->locked_track_id, now_ms - s->prewarm_start_ms, s->step_count.load(std::memory_order_relaxed),
+                    active_timeout_ms(), config.e2e_optical_loss_timeout_ms,
+                    plane::core::normalize_log_zero(config.e2e_v_max_m_s, 2),
+                    s->auto_lock_triggered.load(std::memory_order_acquire), already_tracking);
+            }
+
             const bool in_prewarm = s->prewarm_only.load(std::memory_order_acquire);
             const std::int64_t elapsed_ms = now_ms - s->session_start_ms.load(std::memory_order_acquire);
             const int timeout_ms = active_timeout_ms();
@@ -587,7 +663,7 @@ struct E2eController::Impl {
             plane::algorithm::E2eStepOutput out{};
             const auto err = s->algorithm.step(now_s, dt_s, &out);
             s->step_count.fetch_add(1, std::memory_order_relaxed);
-            const bool active_now = !s->prewarm_only.load(std::memory_order_acquire);
+            const bool active_now = !in_prewarm;
             if (err != plane::algorithm::E2eError::Ok || !out.valid || out.hold_fallback_requested) {
                 const char* err_name = plane::algorithm::e2e_error_name(err);
                 const char* safety_name = plane::algorithm::e2e_safety_state_name(out.safety_state);
@@ -646,7 +722,8 @@ struct E2eController::Impl {
                             s->gimbal_yielded_to_tracker = true;
                             SPDLOG_INFO("导引头已进入有效跟踪状态，E2E 暂停凝视角度下发并让权给导引头跟踪环");
                         }
-                    } else if (out.prelock_gaze_valid) {
+                    } else if (out.prelock_gaze_valid && std::isfinite(out.prelock_gaze_angles_rad[0]) &&
+                               std::isfinite(out.prelock_gaze_angles_rad[1])) {
                         const double yaw_deg = out.prelock_gaze_angles_rad[0] * kRadToDeg;
                         const double pitch_deg = out.prelock_gaze_angles_rad[1] * kRadToDeg;
                         if (!camera_control.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{yaw_deg, pitch_deg})) {
@@ -772,6 +849,9 @@ struct E2eController::Impl {
             std::lock_guard<std::mutex> state_lock(state_mutex);
             failed = false;
             failure_reason.clear();
+            activate_requested = false;
+            activated = false;
+            loop_exited = false;
         }
         {
             std::lock_guard<std::mutex> wake_lock(wakeup_mutex);
@@ -783,12 +863,24 @@ struct E2eController::Impl {
         // 注册高频飞控遥测回调，实时喂入姿态缓冲以支撑 Slerp 消旋。
         flight_control.set_motion_state_listener([s](const plane::flight_control::OwnMotionState& sample) {
             plane::algorithm::E2eOwnState pushed{};
-            if (build_own_state(sample, s->ned_origin, pushed)) {
-                static_cast<void>(s->algorithm.push_own_state(pushed));
+            if (!build_own_state(sample, s->ned_origin, pushed)) {
+                return;
             }
+            std::lock_guard<std::mutex> alg_lock(s->algorithm_mutex);
+            if (!s->listener_active) {
+                return;
+            }
+            static_cast<void>(s->algorithm.push_own_state(pushed));
         });
 
-        control_thread = std::thread([this, s]() { control_loop(s); });
+        try {
+            control_thread = std::thread([this, s]() { control_loop(s); });
+        } catch (...) {
+            flight_control.set_motion_state_listener({});
+            release_task_gimbal(*s);
+            session.reset();
+            throw;
+        }
         if (prewarm_only) {
             SPDLOG_INFO(
                 "E2E 后台预热会话已启动: trackId={} ned_origin={{latitude={:.6f} longitude={:.6f} altitude={:.1f}}} "
@@ -808,6 +900,37 @@ struct E2eController::Impl {
         return true;
     }
 
+    void stop_locked() {
+        if (session) {
+            flight_control.set_motion_state_listener({});
+        }
+        {
+            std::lock_guard<std::mutex> state_lock(state_mutex);
+            stop_requested.store(true, std::memory_order_release);
+            activate_requested = false;
+        }
+        state_cv.notify_all();
+        notify_control_thread();
+        if (control_thread.joinable()) {
+            control_thread.join();
+        }
+        if (session) {
+            auto s = std::move(session);
+            release_task_gimbal(*s);
+            {
+                std::lock_guard<std::mutex> alg_lock(s->algorithm_mutex);
+                s->listener_active = false;
+            }
+            // control_thread 已 join 且 listener_active 已在锁内关闭，此处无并发访问，锁外执行磁盘刷写。
+            s->algorithm.set_mode(plane::algorithm::E2eMode::Idle);
+            s->algorithm.flush_log();
+            SPDLOG_INFO(
+                "E2E 会话已结束: trackId={} step_count={} auto_lock_triggered={} ever_tracked_optically={}",
+                s->locked_track_id, s->step_count.load(std::memory_order_relaxed),
+                s->auto_lock_triggered.load(std::memory_order_acquire), s->ever_tracked_optically);
+        }
+    }
+
     const plane::core::AppConfig& config;
     plane::flight_control::FlightControlApi& flight_control;
     plane::state::StateStoreApi& state_store;
@@ -816,6 +939,7 @@ struct E2eController::Impl {
 
     mutable std::mutex lifecycle_mutex;
     mutable std::mutex state_mutex;
+    std::condition_variable state_cv;
     std::mutex wakeup_mutex;
     std::condition_variable wakeup_cv;
     bool wake_immediate = false;
@@ -824,6 +948,9 @@ struct E2eController::Impl {
     std::atomic<bool> stop_requested{false};
     bool failed = false;
     std::string failure_reason;
+    bool activate_requested = false;
+    bool activated = false;
+    bool loop_exited = false;
 };
 
 E2eController::E2eController(const plane::core::AppConfig& config,
@@ -835,59 +962,66 @@ E2eController::E2eController(const plane::core::AppConfig& config,
 E2eController::~E2eController() { stop(); }
 
 bool E2eController::begin(const std::string& target_track_id, std::uint64_t target_revision, std::string& error) {
-    stop();
     std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    impl_->stop_locked();
     return impl_->start_session_locked(target_track_id, target_revision, /*prewarm_only=*/false, error);
 }
 
 bool E2eController::begin_prewarm(const std::string& target_track_id, std::uint64_t target_revision,
                                   std::string& error) {
-    stop();
     std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    impl_->stop_locked();
     return impl_->start_session_locked(target_track_id, target_revision, /*prewarm_only=*/true, error);
 }
 
 bool E2eController::activate_or_begin(const std::string& target_track_id, std::uint64_t target_revision,
                                       std::string& error) {
+    bool wait_for_activation = false;
     {
         std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
         if (impl_->session && impl_->session->prewarm_only.load(std::memory_order_acquire)) {
-            {
-                std::lock_guard<std::mutex> state_lock(impl_->state_mutex);
-                if (impl_->failed) {
+            std::lock_guard<std::mutex> state_lock(impl_->state_mutex);
+            if (impl_->failed) {
+                error = impl_->failure_reason;
+                return false;
+            }
+            if (!impl_->loop_exited) {
+                impl_->activate_requested = true;
+                impl_->activated = false;
+                wait_for_activation = true;
+            }
+        }
+    }
+    if (wait_for_activation) {
+        impl_->notify_control_thread(/*immediate=*/true);
+        bool activated = false;
+        bool failed = false;
+        {
+            std::unique_lock<std::mutex> state_lock(impl_->state_mutex);
+            impl_->state_cv.wait_for(state_lock, std::chrono::milliseconds(500), [this]() {
+                return impl_->activated || impl_->failed || impl_->loop_exited ||
+                       impl_->stop_requested.load(std::memory_order_acquire);
+            });
+            activated = impl_->activated;
+            failed = impl_->failed;
+            if (!activated) {
+                impl_->activate_requested = false;
+                if (failed) {
                     error = impl_->failure_reason;
-                    return false;
                 }
             }
-            auto& s = *impl_->session;
-            const bool already_tracking =
-                impl_->camera_control.tracking_valid() || impl_->camera_control.optical_state().tracking_valid;
-            {
-                std::lock_guard<std::mutex> gimbal_lock(s.gimbal_mutex);
-                if (s.seeker_type == plane::common::SeekerType::TwoAxisGimbal && impl_->config.e2e_gaze_assist_enable) {
-                    if (!s.task_gimbal_control_started) {
-                        impl_->camera_control.begin_task_gimbal_control();
-                        s.task_gimbal_control_started = true;
-                    }
-                    s.gimbal_yielded_to_tracker = already_tracking;
-                }
-            }
-            const std::int64_t now_ms = plane::core::now_ms();
-            s.optical_loss_since.reset();
-            s.session_start_ms.store(now_ms, std::memory_order_release);
-            s.active_entered.store(true, std::memory_order_release);
-            s.algorithm.set_mode(plane::algorithm::E2eMode::Active);
-            s.prewarm_only.store(false, std::memory_order_release);
-            impl_->notify_control_thread(/*immediate=*/true);
-            SPDLOG_INFO(
-                "E2E 预热会话已接管末端打击: trackId={} prewarm_elapsed_ms={} prewarm_step_count={} "
-                "timeout_ms={} optical_loss_timeout_ms={} v_max_m_s={:.2f} auto_lock_inherited={} tracking_valid={}",
-                s.locked_track_id, now_ms - s.prewarm_start_ms, s.step_count.load(std::memory_order_relaxed),
-                impl_->active_timeout_ms(), impl_->config.e2e_optical_loss_timeout_ms,
-                plane::core::normalize_log_zero(impl_->config.e2e_v_max_m_s, 2),
-                s.auto_lock_triggered.load(std::memory_order_acquire), already_tracking);
+        }
+        if (activated) {
             return true;
         }
+        {
+            std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+            impl_->stop_locked();
+        }
+        if (!failed) {
+            error = "E2E 预热会话激活失败或控制线程已退出";
+        }
+        return false;
     }
     return begin(target_track_id, target_revision, error);
 }
@@ -930,22 +1064,7 @@ E2eController::Status E2eController::poll(std::string& error) {
 
 void E2eController::stop() {
     std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
-    impl_->flight_control.set_motion_state_listener({});
-    impl_->stop_requested.store(true, std::memory_order_release);
-    impl_->notify_control_thread();
-    if (impl_->control_thread.joinable()) {
-        impl_->control_thread.join();
-    }
-    if (impl_->session) {
-        auto s = std::move(impl_->session);
-        impl_->release_task_gimbal(*s);
-        s->algorithm.set_mode(plane::algorithm::E2eMode::Idle);
-        s->algorithm.flush_log();
-        SPDLOG_INFO(
-            "E2E 会话已结束: trackId={} step_count={} auto_lock_triggered={} ever_tracked_optically={}",
-            s->locked_track_id, s->step_count.load(std::memory_order_relaxed),
-            s->auto_lock_triggered.load(std::memory_order_acquire), s->ever_tracked_optically);
-    }
+    impl_->stop_locked();
 }
 
 }  // namespace plane::task

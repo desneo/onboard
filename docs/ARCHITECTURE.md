@@ -204,21 +204,25 @@ Radar UDP :7790 ── gcs_sim ──┘
 
 **契约 A：线程、锁、有界队列容量与停机顺序约束**
 
-1. **Core Runtime**：按模块注册正序执行 `init/start`、逆序执行 `stop/release`。通过 Linux `inotify`
+1. **Core Runtime**：按模块注册正序执行 `init/start`、逆序执行 `stop/release` 与逆序析构（`init`/`start` 半途失败精确回滚已初始化或已启动模块，`~Runtime()` 自动调用幂等 `shutdown()`）；主线程启动即通过 `sigaction`（不设 `SA_RESTART`）注册退出信号并忽略 `SIGPIPE`。通过 Linux `inotify`
    监控 `config/` 目录，仅在 `plane.ini` 完成直接写入或原子替换时原子切换文件与控制台 logger 级别
    （非法值保留原级别，不重建 logger、sink 或刷新线程，其他配置不热加载）。日志重初始化或正常退出前先停止并
    回收周期刷新线程、刷出剩余日志；任一模块请求 fatal 时由主线程有序关闭并返回非零退出码。
 2. **Flight Control & State**：`Flight Control` 维护本机状态唯一真源，使用 `std::shared_mutex`
    读共享／写独占，遥测回调原地更新缓存；`StateStore` 通过回调直读最新快照，无双份拷贝或同步线程。
+   `FlightControlModule` 将 `mavsdk` 与全部插件句柄封装为不可变 `PluginSet` 受叶子锁 `plugin_set_mutex_` 保护；
+   所有外部调用（MAVSDK 同步/异步操作、`EventBus::publish`、`AsyncWaitHub` 等待）必须在释放 `cache_mutex_`
+   与 `offboard_mutex_` 后执行（`AsyncWaitHub` 使用堆上共享状态与回调丢弃守卫，停机或断链立即唤醒）。
    飞控连接建立后后台读取并缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、
    `MPC_ACC_HOR_MAX` 四项 PX4 参数（断连立即失效，重连后台重读）。末制导 MAVLink `TUNNEL` 状态缓存
    同时绑定**飞控连接代次 + 本机单调时钟**，重连后旧代次状态立即失效。
 3. **Communication**：Zenoh 接收有界队列容量 `communication.rx_queue_max = 1024`（满淘汰最旧）；
-   `Alert` 发送有界队列容量 `kAlertQueueLimit = 256`（`init` 阶段即订阅飞控诊断事件，满淘汰最旧并记
-   中文告警；**通信工作线程在队列锁外调用底层发送**，避免递归入队与飞控回调阻塞网络 I/O；`stop` 时先关闭
-   入队入口并清空队列）。同一通信会话指令去重有界队列：飞行控制（`TaskInfo`／`Command`）保留最近 `1024`
-   条，离散 `PodCommand` 保留最近 `1024` 条。停机时在 `worker` 线程 `join` 后**先释放 `queryable`，
-   再关闭 Zenoh `Session`**。
+   `Alert` 发送有界队列容量 `kAlertQueueLimit = 256`（`init` 阶段即通过 `EventBus::ScopedSubscription` 订阅飞控诊断事件，满淘汰最旧并记
+   中文告警；**通信工作线程在队列锁外调用底层发送**，避免递归入队与飞控回调阻塞网络 I/O；`stop` 时先在锁外退订事件并关闭
+   入队入口、清空队列）；可靠发送在途等待表 `pending_` 上限 `kPendingLimit = 256`（超出淘汰最旧等待项）。
+   同一通信会话指令去重有界队列：飞行控制（`TaskInfo`／`Command`）保留最近 `1024`
+   条，离散 `PodCommand` 保留最近 `1024` 条。`ZenohTransport` 将 `Session` 封装为不可变共享快照并在所有 Rust FFI
+   回调入口设置异常防火墙；停机时在 `worker` 线程 `join` 后**先释放 `queryable`，再关闭 Zenoh `Session`**。
 4. **Camera Control & PodDriver**：每条吊舱传输链路由 `1` 条专用 Standalone Asio（`plane::asio`）I/O
    线程串行处理异步接收、超时发送与重连，收到字节经 `set_rx_notify` 立即唤醒 `CameraControlModule`
    工作线程解码，状态快照由独立 `std::shared_mutex` 保护。`CameraControlModule` 仅对 `SetRate`／`ZeroPitch`／`ZeroYaw`／`SetAngles`
@@ -238,7 +242,7 @@ Radar UDP :7790 ── gcs_sim ──┘
    独立可唤醒监测线程仅在存在目标需求时运行，不等待 BehaviorTree、MAVSDK 或算法锁。`Task Execution Engine` 在成功创建 `AntiUav` 树后、
    启动执行线程前通过 `TargetStoreApi::prepare_task_targets` 在单次锁内原子记录起始 `revision` 快照并导入 `TaskInfo(Start)` 随带的有效 `targetHistory`（对应航迹首帧有效预置历史重置该航迹任务前历史窗口并逐帧递增 `revision`），随后通过 `TargetStoreApi::set_required_gcs_target` 声明目标需求（`nullopt` 取消、空串自动、非空指定航迹；
    自动锁定后调用 `lock_required_gcs_target` 收敛航迹且不重开已取消需求），**停止、替换、接管、失败、完成或退出时取消目标需求必须先于执行线程
-   `join`**。`EventBus` 发布同步执行轻量回调：**结果与诊断回调不得获取用于派发或等待执行线程 `join` 的锁，
+   `join`**。`EventBus` 发布同步执行轻量回调，模块统一通过 `subscribe_scoped()` 持有 `EventBus::ScopedSubscription` 并在**释放自身业务锁后**执行退订（退订自动等待跨线程在途回调排空，并识别同线程自退订避免自死锁）；**结果与诊断回调不得获取用于派发或等待执行线程 `join` 的锁，
    也不反查飞控或执行阻塞 I/O**；任务开始事件在启动执行前生成，终态按 `execution_id` 唯一认领一次。
 
 **契约 B：`MidcourseController` 唯一 C++ 接口调用顺序契约**

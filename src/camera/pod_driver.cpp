@@ -111,8 +111,11 @@ constexpr int kAishengStopRateRepeats = 3;
 constexpr auto kAishengUnlockSettle = 250ms;
 constexpr auto kAishengUnlockRetry = 350ms;
 constexpr auto kAishengMotionQueueTimeout = 2s;
+constexpr auto kAishengAutoLockConfirmGrace = 500ms;
+constexpr auto kDriverWarnLogPeriod = 5s;
 constexpr double kAishengRateUnitDegPerSec = 0.1;
 constexpr long kAishengMaxRawRate = 100;
+constexpr double kAishengMaxRateDegPerSec = kAishengMaxRawRate * kAishengRateUnitDegPerSec;
 constexpr auto kJielianDiscreteSpacing = 250ms;
 
 enum class Variant { AishengGimbal, JielianA2416a };
@@ -222,6 +225,7 @@ constexpr std::uint8_t kSetRate = 0x24;
 constexpr std::uint8_t kSetAngles = 0x26;
 constexpr std::size_t kTelemetrySize = 32;
 constexpr std::array<std::uint8_t, 2> kTelemetryPrefix{0xEE, 0x16};
+constexpr double kZhongkeMaxRateDegPerSec = 3276.7;
 
 PodFrame encode(std::uint8_t command, long yaw = 0, long pitch = 0) {
     PodFrame frame(16, 0);
@@ -323,20 +327,16 @@ class FramePodDriver : public PodDriver {
     }
 
     std::optional<PodTelemetry> tick(Clock::time_point now, bool include_fields) override {
-        transport_->poll(now);
         if (transport_->consume_stream_reset()) {
             on_stream_reset();
         }
-        if (last_sample_ && !fresh(now)) {
+
+        // 若距上一有效帧已超限，先清理断流前陈旧控制队列，避免遥测恢复瞬间误执行延迟动作；
+        // 但仅在排空已到达的新遥测后仍无有效帧时才通知传输层断链重连。
+        const bool telemetry_timed_out = last_sample_ && !fresh(now);
+        if (telemetry_timed_out) {
             last_sample_.reset();
             on_telemetry_lost();
-            transport_->on_telemetry_timeout(now);
-        }
-
-        if (keepalive_ && now >= next_keepalive_) {
-            std::string error;
-            send(keepalive_->frame, error);
-            next_keepalive_ = now + keepalive_->period;
         }
 
         std::optional<PodTelemetry> latest;
@@ -363,6 +363,21 @@ class FramePodDriver : public PodDriver {
                 latest_raw_frame.assign(batch_latest_frame->begin(), batch_latest_frame->end());
             }
         }
+        if (telemetry_timed_out && !latest) {
+            transport_->on_telemetry_timeout(now);
+        }
+
+        if (keepalive_ && now >= next_keepalive_) {
+            std::string error;
+            if (!send(keepalive_->frame, error) &&
+                (error != last_keepalive_error_ || now >= next_keepalive_warn_)) {
+                SPDLOG_WARN("吊舱保活帧发送失败：{}", error.empty() ? std::string("未知错误") : error);
+                last_keepalive_error_ = error;
+                next_keepalive_warn_ = now + aisheng_frame::kDriverWarnLogPeriod;
+            }
+            next_keepalive_ = now + keepalive_->period;
+        }
+
         if (latest && !latest_raw_frame.empty()) {
             if (include_fields && latest->fields_decoder != nullptr) {
                 latest->fields_decoder(latest_raw_frame, latest->fields);
@@ -373,6 +388,12 @@ class FramePodDriver : public PodDriver {
         return latest;
     }
 
+    std::string consume_deferred_error() override {
+        std::string out = std::move(deferred_error_);
+        deferred_error_.clear();
+        return out;
+    }
+
     void set_rx_notify(std::function<void()> callback) override { transport_->set_rx_notify(std::move(callback)); }
 
     void stop() override {
@@ -381,6 +402,9 @@ class FramePodDriver : public PodDriver {
         }
         transport_->stop();
         next_keepalive_ = Clock::time_point::min();
+        next_keepalive_warn_ = Clock::time_point::min();
+        last_keepalive_error_.clear();
+        deferred_error_.clear();
         last_sample_.reset();
         on_stream_reset();
         on_telemetry_lost();
@@ -392,6 +416,12 @@ class FramePodDriver : public PodDriver {
     bool fresh(Clock::time_point now) const { return last_sample_ && now - *last_sample_ < kTelemetryTimeout; }
 
     bool send(const PodFrame& frame, std::string& error) { return transport_->send(frame, error); }
+
+    void record_deferred_error(std::string error) {
+        if (!error.empty()) {
+            deferred_error_ = std::move(error);
+        }
+    }
 
     bool apply_non_motion(const PodCommand& command, Clock::time_point now, std::string& error) {
         if (command.type == PodCommandType::LockClickTarget &&
@@ -457,6 +487,9 @@ class FramePodDriver : public PodDriver {
     std::optional<SessionKeepalive> keepalive_;
     std::unique_ptr<PodFrameForwarder> forwarder_;
     Clock::time_point next_keepalive_ = Clock::time_point::min();
+    Clock::time_point next_keepalive_warn_ = Clock::time_point::min();
+    std::string last_keepalive_error_;
+    std::string deferred_error_;
     std::optional<Clock::time_point> last_sample_;
     PodFrame rx_chunk_;
     std::vector<PodFrame> rx_frames_;
@@ -665,14 +698,19 @@ class AishengGimbalDriver final : public MovingPodDriver {
         if (telemetry.tracking_valid) {
             pending_task_angles_.reset();
         }
+        last_decoded_auto_lock_ = telemetry.auto_lock_enabled;
         telemetry.fields_decoder = &AishengGimbalDriver::decode_fields;
         return telemetry;
     }
 
     bool set_rate(double yaw, double pitch, Clock::time_point now, std::string& error) override {
-        const long raw_yaw = std::clamp(std::lround(yaw / aisheng_frame::kAishengRateUnitDegPerSec),
+        const double clamped_yaw =
+            std::clamp(yaw, -aisheng_frame::kAishengMaxRateDegPerSec, aisheng_frame::kAishengMaxRateDegPerSec);
+        const double clamped_pitch =
+            std::clamp(pitch, -aisheng_frame::kAishengMaxRateDegPerSec, aisheng_frame::kAishengMaxRateDegPerSec);
+        const long raw_yaw = std::clamp(std::lround(clamped_yaw / aisheng_frame::kAishengRateUnitDegPerSec),
                                         -aisheng_frame::kAishengMaxRawRate, aisheng_frame::kAishengMaxRawRate);
-        const long raw_pitch = std::clamp(std::lround(pitch / aisheng_frame::kAishengRateUnitDegPerSec),
+        const long raw_pitch = std::clamp(std::lround(clamped_pitch / aisheng_frame::kAishengRateUnitDegPerSec),
                                           -aisheng_frame::kAishengMaxRawRate, aisheng_frame::kAishengMaxRawRate);
         const bool is_stop = raw_yaw == 0 && raw_pitch == 0;
         if (!is_stop && servo_state_ == ServoState::Unknown) {
@@ -773,10 +811,16 @@ class AishengGimbalDriver final : public MovingPodDriver {
                                             /*stop_rate=*/false, Clock::time_point::max()});
             return pump_tx(now, error, /*from_apply=*/true);
         }
-        tx_queue_.push_back(QueuedFrame{aisheng_frame::encode_at(aisheng_frame::kDetectionOn, 0, 0, now),
-                                        /*requires_ready=*/false,
-                                        /*enters_auto_lock=*/false, /*exits_auto_lock=*/false,
-                                        /*stop_rate=*/false, Clock::time_point::max()});
+        const bool already_queued = std::any_of(
+            tx_queue_.begin(), tx_queue_.end(), [](const QueuedFrame& item) {
+                return item.frame.size() > 3 && item.frame[3] == aisheng_frame::kDetectionOn;
+            });
+        if (!already_queued) {
+            tx_queue_.push_back(QueuedFrame{aisheng_frame::encode_at(aisheng_frame::kDetectionOn, 0, 0, now),
+                                            /*requires_ready=*/false,
+                                            /*enters_auto_lock=*/false, /*exits_auto_lock=*/false,
+                                            /*stop_rate=*/false, Clock::time_point::max()});
+        }
         return pump_tx(now, error, /*from_apply=*/true);
     }
 
@@ -863,6 +907,7 @@ class AishengGimbalDriver final : public MovingPodDriver {
         if (!send(unlock_frame, error)) {
             if (!from_apply) {
                 SPDLOG_WARN("艾晟解除电锁控制帧发送失败，取消待发指令：{}", error);
+                record_deferred_error(error);
             }
             return false;
         }
@@ -873,8 +918,15 @@ class AishengGimbalDriver final : public MovingPodDriver {
     bool pump_tx(Clock::time_point now, std::string& error, bool from_apply) {
         while (!tx_queue_.empty()) {
             const auto& head = tx_queue_.front();
-            if (now >= head.deadline ||
-                (head.requires_ready && (!fresh(now) || servo_state_ == ServoState::Unknown))) {
+            const bool expired = now >= head.deadline;
+            const bool unready = head.requires_ready && (!fresh(now) || servo_state_ == ServoState::Unknown);
+            if (expired || unready) {
+                const unsigned cmd = head.frame.size() > 3 ? static_cast<unsigned>(head.frame[3]) : 0U;
+                if (now >= next_drop_warn_) {
+                    SPDLOG_WARN("艾晟待发控制帧已丢弃: cmd=0x{:02X} reason={}", cmd,
+                                expired ? "队列超时" : "伺服或遥测未就绪");
+                    next_drop_warn_ = now + aisheng_frame::kDriverWarnLogPeriod;
+                }
                 tx_queue_.pop_front();
                 continue;
             }
@@ -902,6 +954,7 @@ class AishengGimbalDriver final : public MovingPodDriver {
             if (!send(head.frame, error)) {
                 if (!from_apply) {
                     SPDLOG_WARN("艾晟待发控制帧发送失败，取消剩余发送：{}", error);
+                    record_deferred_error(error);
                 }
                 tx_queue_.clear();
                 pending_tx_completed_ = false;
@@ -910,9 +963,13 @@ class AishengGimbalDriver final : public MovingPodDriver {
             record_frame_sent(head.frame, now);
             if (head.enters_auto_lock) {
                 auto_lock_active_ = true;
+                auto_lock_entered_at_ = now;
+                auto_lock_exited_at_ = Clock::time_point::min();
             }
             if (head.exits_auto_lock) {
                 auto_lock_active_ = false;
+                auto_lock_entered_at_ = Clock::time_point::min();
+                auto_lock_exited_at_ = now;
             }
             tx_queue_.pop_front();
             if (tx_queue_.empty()) {
@@ -944,6 +1001,7 @@ class AishengGimbalDriver final : public MovingPodDriver {
         if (!send(*pending_task_angles_, error)) {
             if (!from_apply) {
                 SPDLOG_WARN("艾晟任务角度控制帧发送失败：{}", error);
+                record_deferred_error(error);
             }
             pending_task_angles_.reset();
             return false;
@@ -960,11 +1018,42 @@ class AishengGimbalDriver final : public MovingPodDriver {
         rate_motion_sent_ = false;
         last_tx_command_ = 0;
         clear_pending();
+        auto_lock_active_ = false;
+        auto_lock_entered_at_ = Clock::time_point::min();
+        auto_lock_exited_at_ = Clock::time_point::min();
+        last_decoded_auto_lock_.reset();
         next_unlock_ = Clock::time_point::min();
         unlock_ready_after_ = Clock::time_point::min();
     }
 
     void after_receive(Clock::time_point now) override {
+        if (last_decoded_auto_lock_.has_value()) {
+            const bool reported_enabled = *last_decoded_auto_lock_;
+            last_decoded_auto_lock_.reset();
+            if (!reported_enabled && auto_lock_active_) {
+                const bool has_enter_queued = std::any_of(
+                    tx_queue_.begin(), tx_queue_.end(),
+                    [](const QueuedFrame& item) { return item.enters_auto_lock; });
+                const bool past_confirm_grace =
+                    auto_lock_entered_at_ == Clock::time_point::min() ||
+                    now - auto_lock_entered_at_ >= aisheng_frame::kAishengAutoLockConfirmGrace;
+                if (!has_enter_queued && past_confirm_grace) {
+                    auto_lock_active_ = false;
+                    auto_lock_entered_at_ = Clock::time_point::min();
+                }
+            } else if (reported_enabled && !auto_lock_active_) {
+                const bool has_exit_queued = std::any_of(
+                    tx_queue_.begin(), tx_queue_.end(),
+                    [](const QueuedFrame& item) { return item.exits_auto_lock; });
+                const bool past_exit_grace =
+                    auto_lock_exited_at_ == Clock::time_point::min() ||
+                    now - auto_lock_exited_at_ >= aisheng_frame::kAishengAutoLockConfirmGrace;
+                if (!has_exit_queued && past_exit_grace) {
+                    auto_lock_active_ = true;
+                    auto_lock_exited_at_ = Clock::time_point::min();
+                }
+            }
+        }
         std::string error;
         pump_tx(now, error, /*from_apply=*/false);
     }
@@ -980,10 +1069,14 @@ class AishengGimbalDriver final : public MovingPodDriver {
     std::deque<QueuedFrame> tx_queue_;
     std::optional<PodFrame> pending_task_angles_;
     bool auto_lock_active_ = false;
+    Clock::time_point auto_lock_entered_at_ = Clock::time_point::min();
+    Clock::time_point auto_lock_exited_at_ = Clock::time_point::min();
+    std::optional<bool> last_decoded_auto_lock_;
     bool pending_tx_completed_ = false;
     std::optional<Clock::time_point> last_tx_;
     Clock::time_point next_unlock_ = Clock::time_point::min();
     Clock::time_point unlock_ready_after_ = Clock::time_point::min();
+    Clock::time_point next_drop_warn_ = Clock::time_point::min();
 };
 
 class JielianA2416aDriver final : public FramePodDriver {
@@ -1121,6 +1214,7 @@ class JielianA2416aDriver final : public FramePodDriver {
         if (!send(head.frame, error)) {
             if (!from_apply) {
                 SPDLOG_WARN("捷联待发控制帧发送失败，取消剩余发送：{}", error);
+                record_deferred_error(error);
             }
             clear_pending();
             return false;
@@ -1139,7 +1233,10 @@ class JielianA2416aDriver final : public FramePodDriver {
         return true;
     }
 
-    void on_telemetry_lost() override { clear_pending(); }
+    void on_telemetry_lost() override {
+        clear_pending();
+        auto_lock_active_ = false;
+    }
 
     void after_receive(Clock::time_point now) override {
         std::string error;
@@ -1216,7 +1313,12 @@ class ZhongkeD80Driver final : public MovingPodDriver {
         if (!exit_auto_lock(error)) {
             return false;
         }
-        return send(zhongke_frame::encode(zhongke_frame::kSetRate, std::lround(yaw * 10.0), std::lround(pitch * 10.0)),
+        const double clamped_yaw =
+            std::clamp(yaw, -zhongke_frame::kZhongkeMaxRateDegPerSec, zhongke_frame::kZhongkeMaxRateDegPerSec);
+        const double clamped_pitch =
+            std::clamp(pitch, -zhongke_frame::kZhongkeMaxRateDegPerSec, zhongke_frame::kZhongkeMaxRateDegPerSec);
+        return send(zhongke_frame::encode(zhongke_frame::kSetRate, std::lround(clamped_yaw * 10.0),
+                                          std::lround(clamped_pitch * 10.0)),
                     error);
     }
 
@@ -1284,6 +1386,8 @@ class ZhongkeD80Driver final : public MovingPodDriver {
         return true;
     }
 
+    void on_telemetry_lost() override { auto_lock_active_ = false; }
+
     FrameStreamParser stream_parser_{
         std::vector<std::uint8_t>(zhongke_frame::kTelemetryPrefix.begin(), zhongke_frame::kTelemetryPrefix.end()),
         zhongke_frame::kTelemetrySize, &zhongke_frame::valid};
@@ -1311,9 +1415,11 @@ bool validate_pod_motion_limits(const PodMotionLimits& limits, std::string& erro
         error = "云台俯仰角限位须在 [-90, 90] 度内";
         return false;
     }
+    constexpr double kMaxValidPodRateDegPerSec = 3600.0;
     if (!std::isfinite(limits.max_yaw_rate_deg_s) || limits.max_yaw_rate_deg_s <= 0.0 ||
-        !std::isfinite(limits.max_pitch_rate_deg_s) || limits.max_pitch_rate_deg_s <= 0.0) {
-        error = "云台最大角速度必须为有限正数";
+        limits.max_yaw_rate_deg_s > kMaxValidPodRateDegPerSec || !std::isfinite(limits.max_pitch_rate_deg_s) ||
+        limits.max_pitch_rate_deg_s <= 0.0 || limits.max_pitch_rate_deg_s > kMaxValidPodRateDegPerSec) {
+        error = "云台最大角速度必须为 (0, 3600] 范围内的有限正数";
         return false;
     }
     error.clear();

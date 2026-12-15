@@ -20,8 +20,10 @@ bool StateMonitor::init() {
 }
 
 bool StateMonitor::start() {
-    event_bus_.subscribe<plane::common::VehicleState>(
-        events::kOwnStateChanged, [this](const plane::common::VehicleState& state) { on_own_state(state); });
+    if (!own_state_sub_) {
+        own_state_sub_ = event_bus_.subscribe_scoped<plane::common::VehicleState>(
+            events::kOwnStateChanged, [this](const plane::common::VehicleState& state) { on_own_state(state); });
+    }
     if (config_.is_sim) {
         SPDLOG_INFO("仿真飞机：低电压告警已禁用");
     }
@@ -30,6 +32,7 @@ bool StateMonitor::start() {
 }
 
 void StateMonitor::stop() {
+    own_state_sub_.reset();
     std::lock_guard<std::mutex> lock(mutex_);
     low_voltage_latched_ = false;
 }

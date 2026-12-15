@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -450,6 +451,10 @@ void test_aisheng_discrete_commands() {
                 std::get<bool>(locked_telemetry->fields.at("自主识别已启用")) &&
                 locked_telemetry->auto_lock_enabled == true,
             "艾晟自动锁定模式解码错误");
+
+    // 切回非自动锁定电锁遥测，进入电锁状态下点选锁定（0x9E -> 0xB7）验证。
+    transport.incoming.push_back(aisheng_telemetry(true));
+    require(driver.tick(now + 15ms).has_value(), "艾晟切回电锁非自动锁定遥测解码失败");
 
     auto begin = transport.outgoing.size();
     require(driver.apply(point_command(0.5, 0.5), now + 20ms, fixture.error), "艾晟电锁状态下拒绝点选锁定");
@@ -1844,23 +1849,29 @@ void test_motion_limits_from_ini() {
         require(telemetry.has_value() && telemetry->auto_lock_enabled == true && d65.forwarder->frames.size() == 1 &&
                     d65.forwarder->frames.front() == sample,
                 "艾晟 D65 遥测解码与原始帧转发异常");
+        // 遥测已报告硬件处于自动锁定（mode=3），双向同步后人工 SetAngles 应先补发 0xF5 退出自动锁定，再发 0x90。
         require(d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, -40.0, 95.0}, d65.now + 60ms,
                                   d65.error) &&
-                    d65.transport->outgoing.size() == 1 && d65.transport->outgoing.back()[3] == 0x90,
+                    d65.transport->outgoing.size() == 1 && d65.transport->outgoing.back()[3] == 0xF5,
+                "艾晟 D65 遥测同步自动锁定态后，人工 SetAngles 未先发送 0xF5 退出自动锁定");
+        d65.transport->incoming.push_back(aisheng_telemetry(/*locked=*/false, /*mode=*/0, /*target_count=*/0,
+                                                            /*lens=*/1));
+        require(d65.driver->tick(d65.now + 120ms).has_value() && d65.transport->outgoing.size() == 2 &&
+                    d65.transport->outgoing.back()[3] == 0x90,
                 "艾晟 D65 拒绝了超出 D75 但在 D65 限位内的合法大角度 (yaw=95, pitch=-40)");
         require(decode_i16(d65.transport->outgoing.back(), 4) == 9500 &&
                     decode_i16(d65.transport->outgoing.back(), 6) == -4000,
                 "艾晟 D65 0x90 大角度编码不正确");
-        require(d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, -85.0, -110.0}, d65.now + 120ms,
+        require(d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, -85.0, -110.0}, d65.now + 180ms,
                                   d65.error) &&
-                    d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 25.0, 110.0}, d65.now + 180ms,
+                    d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 25.0, 110.0}, d65.now + 240ms,
                                       d65.error),
                 "艾晟 D65 边界角度 [-110, 110] / [-85, 25] 下发失败");
-        require(!d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 0.0, 111.0}, d65.now + 240ms,
+        require(!d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 0.0, 111.0}, d65.now + 300ms,
                                    d65.error) &&
-                    !d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, -86.0, 0.0}, d65.now + 300ms,
+                    !d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, -86.0, 0.0}, d65.now + 360ms,
                                        d65.error) &&
-                    !d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 26.0, 0.0}, d65.now + 360ms,
+                    !d65.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 26.0, 0.0}, d65.now + 420ms,
                                        d65.error),
                 "艾晟 D65 未拦截超出 [-110, 110] / [-85, 25] 机械限位的角度");
     }
@@ -1902,12 +1913,90 @@ void test_motion_limits_from_ini() {
               "el_min_deg = -80\nel_max_deg = 100\naz_rate_max_deg_s = 60\nel_rate_max_deg_s = 60\n");
     require(!load_pod_motion_limits_from_ini(guard.path, loaded, error) && loaded.max_pitch_deg == saved.max_pitch_deg,
             "俯仰越界时应失败且保留原值");
+    write_ini("[seeker]\naz_min_deg = -60\naz_max_deg = 60\n"
+              "el_min_deg = -80\nel_max_deg = 30\naz_rate_max_deg_s = 4000\nel_rate_max_deg_s = 60\n");
+    require(!load_pod_motion_limits_from_ini(guard.path, loaded, error), "超过 3600 °/s 的最大角速度应被拒绝");
+}
+
+void test_driver_hardening_and_transport_concurrency() {
+    // 1. 艾晟 set_detection(true) 去重，且遥测超时后自动复位 auto_lock_active_。
+    {
+        DriverFixture fixture("aisheng-d75");
+        fixture.transport->incoming.push_back(aisheng_telemetry(/*tracking=*/false, /*servo=*/4, /*mode=*/0));
+        require(fixture.driver->tick(fixture.now).has_value(), "初始遥测未就绪");
+        require(fixture.driver->apply(PodCommand{PodCommandType::AutoLockTarget}, fixture.now + 10ms, fixture.error),
+                "自动锁定排队失败");
+        fixture.now += 70ms;
+        fixture.transport->incoming.push_back(aisheng_telemetry(/*tracking=*/false, /*servo=*/4, /*mode=*/0));
+        require(fixture.driver->tick(fixture.now).has_value(), "0x5F 下发后遥测刷新失败");
+        // 连续多次触发开启检测，不得导致 tx_queue_ 无限堆积重复 0x3F。
+        for (int i = 0; i < 8; ++i) {
+            require(fixture.driver->apply(PodCommand{PodCommandType::EnableDetection}, fixture.now + 10ms,
+                                          fixture.error),
+                    "重复 EnableDetection 失败");
+        }
+        int det_on_count = 0;
+        for (int step = 0; step < 5; ++step) {
+            fixture.now += 60ms;
+            fixture.transport->incoming.push_back(aisheng_telemetry(/*tracking=*/false, /*servo=*/4, /*mode=*/0));
+            fixture.driver->tick(fixture.now);
+        }
+        for (const auto& sent : fixture.transport->outgoing) {
+            if (sent.size() > 3 && sent[3] == 0x3F) {
+                ++det_on_count;
+            }
+        }
+        // AutoLockTarget 1 帧 + EnableDetection 去重后最多 1~2 帧，绝不会发送 9 帧。
+        require(det_on_count <= 3, "重复 EnableDetection 未去重导致队列堆积");
+
+        // 遥测超时超过 1s 后，auto_lock_active_ 应自动复位，后续 SetAngles 不再错误前置 0xF5。
+        fixture.now += 1500ms;
+        fixture.driver->tick(fixture.now);
+        fixture.transport->outgoing.clear();
+        fixture.now += 100ms;
+        fixture.transport->incoming.push_back(aisheng_telemetry(/*tracking=*/false, /*servo=*/4, /*mode=*/0));
+        require(fixture.driver->tick(fixture.now).has_value(), "断链恢复后应收到新遥测");
+        require(fixture.driver->apply(PodCommand{PodCommandType::SetAngles, 0, 0, 5.0, 10.0}, fixture.now + 10ms,
+                                      fixture.error),
+                "恢复后 SetAngles 失败");
+        require(!fixture.transport->outgoing.empty() && fixture.transport->outgoing.front()[3] == 0x90,
+                "遥测超时后 auto_lock_active_ 未复位，错误前置了 0xF5");
+    }
+
+    // 2. UDP 传输并发 send() 与 stop() 压力测试：不得挂死、double-set promise 或崩溃。
+    {
+        const auto local = local_ipv4();
+        LocalSocket gateway(local.address);
+        std::string error;
+        auto transport = make_pod_transport(
+            "udp://" + local.text + ":" + std::to_string(ntohs(gateway.address.sin_port)), local.text, error);
+        require(transport && transport->start(error), "并发压测 UDP 启动失败");
+        std::atomic<bool> stop_flag{false};
+        std::vector<std::thread> senders;
+        for (int i = 0; i < 4; ++i) {
+            senders.emplace_back([&, i]() {
+                std::string send_err;
+                for (int n = 0; n < 100 && !stop_flag.load(std::memory_order_relaxed); ++n) {
+                    transport->send(PodFrame{static_cast<std::uint8_t>(i), static_cast<std::uint8_t>(n)}, send_err);
+                }
+            });
+        }
+        std::this_thread::sleep_for(5ms);
+        transport->stop();
+        stop_flag.store(true, std::memory_order_relaxed);
+        for (auto& t : senders) {
+            t.join();
+        }
+        require(!transport->send({0x01}, error), "stop 后 UDP send 应立即返回 false");
+        transport->stop();
+    }
 }
 
 }  // namespace
 
 int main() {
     test_motion_limits_from_ini();
+    test_driver_hardening_and_transport_concurrency();
     test_aisheng();
     test_aisheng_discrete_commands();
     test_aisheng_auto_lock();

@@ -35,7 +35,7 @@ bool from_payload(const std::string& payload, plane::common::Ack& out, std::stri
 bool from_payload(const std::string& payload, plane::common::AgentInfo& out, std::string& error);
 bool from_payload(const std::string& payload, plane::common::VehicleState& out, std::string& error);
 
-std::string encode_envelope(const plane::common::Message& message);
+bool encode_envelope(const plane::common::Message& message, std::string& out, std::string& error);
 bool decode_envelope(const std::string& wire, plane::common::Message& out, std::string& error);
 
 std::string message_type_to_string(plane::common::MessageType type);

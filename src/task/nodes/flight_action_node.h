@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "core/config.h"
@@ -31,6 +32,7 @@ class FlightActionNode : public BT::StatefulActionNode {
     BT::NodeStatus onStart() override {
         tick_count_ = 1;
         dispatched_ = false;
+        pending_dispatch_failure_.reset();
         failure_detail_.clear();
         if (config().blackboard) config().blackboard->set(kFailureDetail, std::string{});
         return start_action();
@@ -40,6 +42,13 @@ class FlightActionNode : public BT::StatefulActionNode {
         ++tick_count_;
         if (!flight_control_->control_can_advance()) {
             return BT::NodeStatus::RUNNING;
+        }
+        if (pending_dispatch_failure_) {
+            const std::string detail = std::move(*pending_dispatch_failure_);
+            pending_dispatch_failure_.reset();
+            record_failure(detail);
+            SPDLOG_ERROR("{}", failure_detail_);
+            return BT::NodeStatus::FAILURE;
         }
         if (!dispatched_) {
             return start_action();
@@ -84,6 +93,20 @@ class FlightActionNode : public BT::StatefulActionNode {
         }
     }
 
+    /// 检查飞控连接状态与下发代次一致性：断链期间保持 RUNNING，确认断链重连后判败。
+    std::optional<BT::NodeStatus> check_same_link(const plane::flight_control::FlightStatus& status,
+                                                  const char* action_label) {
+        if (!status.connected) {
+            return BT::NodeStatus::RUNNING;
+        }
+        if (dispatch_link_generation_ != 0 && status.link_generation != dispatch_link_generation_) {
+            record_failure(std::string(action_label) + "执行期间飞控已断链重连（link_generation=" +
+                           std::to_string(status.link_generation) + "）");
+            return BT::NodeStatus::FAILURE;
+        }
+        return std::nullopt;
+    }
+
     /// 保存业务根因，供执行引擎在失败时上报；日志不承担跨模块传递详情。
     void record_failure(const std::string& detail) {
         failure_detail_ = detail;
@@ -100,12 +123,18 @@ class FlightActionNode : public BT::StatefulActionNode {
             return BT::NodeStatus::RUNNING;
         }
         start_ms_ = plane::core::now_ms();
+        dispatch_link_generation_ = flight_control_->flight_status().link_generation;
         if (config().blackboard) {
             config().blackboard->set("current_node", std::string(name()));
         }
         std::string error;
         dispatched_ = dispatch(error);
         if (!flight_control_->control_can_advance()) {
+            if (!dispatched_) {
+                // 若核对窗口结束后恢复执行权，不静默重复派发已失败的动作。
+                pending_dispatch_failure_ =
+                    "节点 " + name() + " 分发失败：" + (error.empty() ? "未提供原因" : error);
+            }
             return BT::NodeStatus::RUNNING;
         }
         if (!dispatched_) {
@@ -142,7 +171,9 @@ class FlightActionNode : public BT::StatefulActionNode {
     static constexpr std::uint64_t kRunningLogIntervalSeconds = 5;
     std::int64_t start_ms_ = 0;
     std::uint64_t tick_count_ = 0;
+    std::uint64_t dispatch_link_generation_ = 0;
     bool dispatched_ = false;
+    std::optional<std::string> pending_dispatch_failure_;
     std::string failure_detail_;
 };
 

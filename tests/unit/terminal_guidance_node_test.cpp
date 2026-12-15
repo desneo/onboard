@@ -18,6 +18,13 @@ void require(bool condition, const std::string& message) {
 class FakeFlightControl final : public plane::flight_control::FlightControlApi {
    public:
     std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_status;
+    plane::flight_control::FlightStatus status = []() {
+        plane::flight_control::FlightStatus s;
+        s.connected = true;
+        s.flight_mode = "Offboard";
+        s.link_generation = 1;
+        return s;
+    }();
     int start_calls = 0;
     std::uint64_t last_start_link_generation = 0;
 
@@ -46,8 +53,8 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
         return true;
     }
     void clear_offboard() override {}
-    std::string link_state() const override { return "connected"; }
-    plane::flight_control::FlightStatus flight_status() const override { return {}; }
+    std::string link_state() const override { return status.connected ? "connected" : "disconnected"; }
+    plane::flight_control::FlightStatus flight_status() const override { return status; }
 };
 
 class FakeStateStore final : public plane::state::StateStoreApi {
@@ -163,6 +170,32 @@ void test_status_must_belong_to_current_link() {
             "断链重连后不得接受旧连接代次的状态");
 }
 
+void test_disconnect_or_link_generation_change_fails() {
+    plane::core::AppConfig config;
+    config.bt_update_rate_hz = 20;
+    FakeStateStore states;
+
+    {
+        FakeFlightControl flight;
+        flight.terminal_status = status(plane::flight_control::TerminalGuidanceState::Striking);
+        auto bt_config = node_config();
+        plane::task::TerminalGuidanceNode node("TerminalGuidance", bt_config, &flight, &states, &config);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "Striking 应进入运行");
+        flight.status.connected = false;
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "飞控断链后末制导节点必须立即失败");
+    }
+    {
+        FakeFlightControl flight;
+        flight.terminal_status = status(plane::flight_control::TerminalGuidanceState::Striking);
+        auto bt_config = node_config();
+        plane::task::TerminalGuidanceNode node("TerminalGuidance", bt_config, &flight, &states, &config);
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "Striking 应进入运行");
+        flight.status.link_generation = 2;
+        flight.terminal_status->link_generation = 2;
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "飞控连接代次变化后末制导节点必须立即失败");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -171,5 +204,6 @@ int main() {
     test_start_and_status_timeouts();
     test_stop_confirmation_requires_new_status();
     test_status_must_belong_to_current_link();
+    test_disconnect_or_link_generation_change_fails();
     return 0;
 }

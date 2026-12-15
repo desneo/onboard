@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -256,25 +257,34 @@ bool write_all_with_timeout(asio::io_context& io, AsyncWriteStream& stream, asio
     if (io.stopped()) {
         io.restart();
     }
-    bool write_done = false;
-    bool timer_done = false;
+    struct CompletionState {
+        bool write_done = false;
+        bool timer_done = false;
+        bool timed_out = false;
+        asio::error_code write_ec;
+    };
+    auto state = std::make_shared<CompletionState>();
 
     timer.expires_after(timeout);
-    timer.async_wait([&](const asio::error_code& ec) {
-        timer_done = true;
-        if (!ec && !write_done) {
-            timed_out = true;
-            asio::error_code ignored;
-            stream.cancel(ignored);
+    timer.async_wait([&stream, state](const asio::error_code& ec) {
+        state->timer_done = true;
+        if (!ec && !state->write_done) {
+            state->timed_out = true;
+            asio::error_code cancel_ec;
+            stream.cancel(cancel_ec);
+            if (cancel_ec) {
+                asio::error_code close_ec;
+                stream.close(close_ec);
+            }
         }
     });
-    asio::async_write(stream, asio::buffer(frame), [&](const asio::error_code& ec, std::size_t) {
-        write_ec = ec;
-        write_done = true;
+    asio::async_write(stream, asio::buffer(frame), [&timer, state](const asio::error_code& ec, std::size_t) {
+        state->write_ec = ec;
+        state->write_done = true;
         timer.cancel();
     });
 
-    while (!write_done || !timer_done) {
+    while (!state->write_done || !state->timer_done) {
         if (io.stopped()) {
             io.restart();
         }
@@ -282,7 +292,9 @@ bool write_all_with_timeout(asio::io_context& io, AsyncWriteStream& stream, asio
             break;
         }
     }
-    return write_done && !write_ec && !timed_out;
+    timed_out = state->timed_out;
+    write_ec = state->write_ec;
+    return state->write_done && !state->write_ec && !state->timed_out;
 }
 
 }  // namespace plane::camera::detail

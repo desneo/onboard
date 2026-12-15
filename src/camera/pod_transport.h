@@ -22,8 +22,6 @@ class PodTransport {
     /// 是否为字节流传输（如 TCP、串口）；字节流模式下由驱动完成拆帧、粘包与坏字节重同步。
     virtual bool is_stream() const { return false; }
     virtual bool start(std::string& error) = 0;
-    /// 推进非阻塞建连或断线重连状态机（无独立 I/O 线程的假传输可按需使用）。
-    virtual void poll(Clock::time_point /*now*/) {}
     /// 消费流重置标记（如 TCP 断开或重连后清空协议拆帧缓存）。
     virtual bool consume_stream_reset() { return false; }
     /// 上层遥测超时通知，供流式传输回收僵死连接并重连。

@@ -140,17 +140,16 @@ class AsyncPodFrameForwarder final : public PodFrameForwarder {
     }
 
     void stop() override {
+        std::thread worker;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!running_) {
-                return;
-            }
             running_ = false;
             queue_.clear();
+            worker = std::move(worker_);
         }
         wake_.notify_one();
-        if (worker_.joinable()) {
-            worker_.join();
+        if (worker.joinable()) {
+            worker.join();
         }
     }
 
@@ -225,11 +224,11 @@ class AsyncPodFrameForwarder final : public PodFrameForwarder {
     std::condition_variable wake_;
     std::deque<PodFrame> queue_;
     bool running_ = false;
-    std::thread worker_;
     std::size_t dropped_since_log_ = 0;
     Clock::time_point next_queue_log_{};
     std::string last_error_;
     Clock::time_point next_failure_log_{};
+    std::thread worker_;
 };
 
 }  // namespace

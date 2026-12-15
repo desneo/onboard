@@ -36,6 +36,8 @@ std::string fatal_reason() {
     return g_fatal_reason;
 }
 
+Runtime::~Runtime() { shutdown(); }
+
 void Runtime::add_module(std::unique_ptr<IModule> module) { modules_.push_back(std::move(module)); }
 
 bool Runtime::run() {
@@ -45,25 +47,37 @@ bool Runtime::run() {
             shutdown();
             return false;
         }
+        initialized_count_ = i + 1;
     }
-    for (auto& module : modules_) {
-        if (!module->start()) {
-            SPDLOG_ERROR("模块启动失败: {}", module->name());
+    for (std::size_t i = 0; i < modules_.size(); ++i) {
+        if (!modules_[i]->start()) {
+            SPDLOG_ERROR("模块启动失败: {}", modules_[i]->name());
             shutdown();
             return false;
         }
+        started_count_ = i + 1;
     }
     SPDLOG_INFO("系统就绪");
     return true;
 }
 
 void Runtime::shutdown() {
-    for (auto it = modules_.rbegin(); it != modules_.rend(); ++it) {
-        (*it)->stop();
-        (*it)->release();
-        SPDLOG_INFO("模块停止: {}", (*it)->name());
+    for (std::size_t i = started_count_; i > 0; --i) {
+        auto& module = modules_[i - 1];
+        module->stop();
+        SPDLOG_INFO("模块停止: {}", module->name());
     }
-    modules_.clear();
+    started_count_ = 0;
+
+    for (std::size_t i = initialized_count_; i > 0; --i) {
+        modules_[i - 1]->release();
+    }
+    initialized_count_ = 0;
+
+    // 按注册逆序销毁模块，保证依赖方先于被依赖方析构。
+    while (!modules_.empty()) {
+        modules_.pop_back();
+    }
 }
 
 }  // namespace plane::core

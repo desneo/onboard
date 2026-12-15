@@ -2,19 +2,34 @@
 
 #include <spdlog/spdlog.h>
 
+#include <cmath>
+
 namespace plane::task {
 
 bool TakeoffNode::dispatch(std::string& error) {
     takeoff_mode_seen_ = false;
     target_relative_height_m_ = static_cast<float>(system_param_->current().safeHeight_m);
-    if (command_context_ != nullptr && command_context_->takeoffHeight_m > 0.0F) {
-        target_relative_height_m_ = command_context_->takeoffHeight_m;
+    if (command_context_ != nullptr) {
+        if (!std::isfinite(command_context_->takeoffHeight_m) || command_context_->takeoffHeight_m < 0.0F) {
+            error = "起飞高度必须为有限正数";
+            return false;
+        }
+        if (command_context_->takeoffHeight_m > 0.0F) {
+            target_relative_height_m_ = command_context_->takeoffHeight_m;
+        }
+    }
+    if (!std::isfinite(target_relative_height_m_) || target_relative_height_m_ <= 0.0F) {
+        error = "起飞高度必须为有限正数";
+        return false;
     }
     return flight_control_->takeoff(target_relative_height_m_, error);
 }
 
 BT::NodeStatus TakeoffNode::checkFinish() {
     const auto status = flight_control_->flight_status();
+    if (const auto link_status = check_same_link(status, "起飞")) {
+        return *link_status;
+    }
     if (status.flight_mode == "Takeoff") {
         takeoff_mode_seen_ = true;
     }

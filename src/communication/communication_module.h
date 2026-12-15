@@ -54,6 +54,7 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
         std::string wire;
         std::string topic;
         std::int64_t deadline_ms = 0;
+        std::uint64_t created_seq = 0;
         int attempts = 0;
     };
 
@@ -63,11 +64,13 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
         std::chrono::steady_clock::time_point received_at;
     };
 
+    void ensure_diagnostic_subscribed();
     void enqueue_wire(std::string raw, bool unicast);
     bool enqueue_alert(const plane::common::Alert& alert);
     plane::common::AgentInfo agent_info() const;
     void on_peer_liveliness(const std::string& key_expr, bool online);
     void on_station_liveliness(const std::string& key_expr, bool online);
+    void sync_station_link_state();
     void worker_loop();
     void on_wire_message(const IncomingMessage& incoming);
     void handle_envelope(const plane::common::Message& envelope, const IncomingMessage& incoming);
@@ -92,20 +95,22 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
     bool presence_active_ = false;
     std::unordered_set<std::string> online_planes_;
     std::unordered_set<std::string> online_stations_;
-    std::atomic<bool> agent_info_pending_{false};
     std::mutex rx_mutex_;
     std::condition_variable rx_cv_;
+    bool agent_info_pending_ = false;
+    bool station_link_sync_pending_ = false;
     std::deque<IncomingMessage> rx_queue_;
     // 与接收队列共用唤醒机制；初始化后接收启动早期诊断，停止后拒绝入队。
     std::deque<plane::common::Alert> alert_queue_;
     bool accepting_alerts_ = false;
-    bool diagnostic_subscribed_ = false;
     std::deque<std::pair<std::string, std::string>> recent_pod_commands_;
     std::deque<std::pair<std::string, std::string>> recent_flight_controls_;
     std::mutex pending_mutex_;
+    std::uint64_t next_pending_seq_ = 0;
     std::unordered_map<std::string, PendingMessage> pending_;
-    std::thread worker_;
     std::atomic<bool> running_{false};
+    std::thread worker_;
+    plane::core::EventBus::ScopedSubscription diagnostic_sub_;
 };
 
 }  // namespace plane::communication

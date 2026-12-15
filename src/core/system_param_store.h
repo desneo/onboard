@@ -30,6 +30,7 @@ class SystemParamStore final : public IModule, public SystemParamApi {
     EventBus& event_bus_;
     mutable std::mutex mutex_;
     plane::common::SystemParam param_;
+    EventBus::ScopedSubscription system_param_sub_;
 };
 
 }  // namespace plane::core

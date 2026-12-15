@@ -20,15 +20,17 @@ bool SystemParamStore::init() {
 }
 
 bool SystemParamStore::start() {
-    event_bus_.subscribe<plane::common::SystemParam>(
-        plane::communication::events::kSystemParamReceived,
-        [this](const plane::common::SystemParam& param) { on_system_param(param); });
+    if (!system_param_sub_) {
+        system_param_sub_ = event_bus_.subscribe_scoped<plane::common::SystemParam>(
+            plane::communication::events::kSystemParamReceived,
+            [this](const plane::common::SystemParam& param) { on_system_param(param); });
+    }
     SPDLOG_INFO("系统参数就绪: safeHeight_m={:.1f}", current().safeHeight_m);
     SPDLOG_INFO("模块启动完成: {}", name());
     return true;
 }
 
-void SystemParamStore::stop() {}
+void SystemParamStore::stop() { system_param_sub_.reset(); }
 
 void SystemParamStore::release() {}
 

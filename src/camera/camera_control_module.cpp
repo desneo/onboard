@@ -125,7 +125,7 @@ CameraControlModule::~CameraControlModule() { stop(); }
 std::string CameraControlModule::name() const { return "相机控制"; }
 
 bool CameraControlModule::init() {
-    if (config_.pod_model.empty()) {
+    if (config_.pod_model.empty() && !driver_) {
         return true;
     }
     std::string error;
@@ -174,40 +174,59 @@ bool CameraControlModule::init() {
             }
         }
     }
-    if (driver_) {
-        driver_->set_rx_notify([this]() {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                rx_ready_ = true;
-            }
-            wake_.notify_one();
-        });
-    }
-    {
-        std::unique_lock<std::shared_mutex> lock(state_mutex_);
-        state_.emplace();
-        state_->planeId = config_.plane_id;
-        state_->model = config_.pod_model;
-        state_->seekerType =
-            driver_ ? driver_->seeker_type() : plane::core::seeker_type_for_pod_model(config_.pod_model);
-    }
+    ensure_state_initialized();
     if (!driver_) {
         set_control_error("吊舱控制无法使用：" + (error.empty() ? std::string("初始化失败") : std::move(error)));
     }
     return true;
 }
 
+void CameraControlModule::ensure_state_initialized() {
+    std::unique_lock<std::shared_mutex> lock(state_mutex_);
+    if (!state_) {
+        state_.emplace();
+        state_->planeId = config_.plane_id;
+        state_->model = config_.pod_model;
+        state_->seekerType =
+            driver_ ? driver_->seeker_type() : plane::core::seeker_type_for_pod_model(config_.pod_model);
+    }
+}
+
 bool CameraControlModule::start() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (driver_ && !running_) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!driver_) {
+        return true;
+    }
+    ensure_state_initialized();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (running_) {
+            return true;
+        }
         rx_ready_ = false;
         running_ = true;
+    }
+    driver_->set_rx_notify([this]() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            rx_ready_ = true;
+        }
+        wake_.notify_one();
+    });
+    try {
         worker_ = std::thread(&CameraControlModule::worker_loop, this);
+    } catch (...) {
+        driver_->set_rx_notify({});
+        std::lock_guard<std::mutex> lock(mutex_);
+        running_ = false;
+        throw;
     }
     return true;
 }
 
 void CameraControlModule::stop() {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    std::thread worker;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
@@ -216,12 +235,14 @@ void CameraControlModule::stop() {
         task_gimbal_active_ = false;
         task_gimbal_manual_override_ = false;
         ++task_gimbal_generation_;
+        worker = std::move(worker_);
     }
     wake_.notify_one();
-    if (worker_.joinable()) {
-        worker_.join();
+    if (worker.joinable()) {
+        worker.join();
     }
     if (driver_) {
+        driver_->stop();
         driver_->set_rx_notify({});
     }
     {
@@ -446,7 +467,7 @@ void CameraControlModule::worker_loop() {
             rx_ready_ = false;
             commands.swap(commands_);
         }
-        const auto now = Clock::now();
+        auto now = Clock::now();
         if (!opened && now >= next_open) {
             std::string error;
             opened = driver_->start(error);
@@ -454,29 +475,8 @@ void CameraControlModule::worker_loop() {
                 error = "吊舱控制无法使用：" + (error.empty() ? std::string("打开链路失败") : std::move(error));
             }
             set_control_error(std::move(error));
+            now = Clock::now();
             next_open = now + kOpenRetryPeriod;
-        }
-        if (last_telemetry && now - *last_telemetry >= kLinkTimeout) {
-            if (active_rate) {
-                send_stop(now);
-            }
-            last_telemetry.reset();
-            task_auto_lock_feedback_valid = false;
-            {
-                std::unique_lock<std::shared_mutex> state_lock(state_mutex_);
-                state_->connected = false;
-                state_->fields.clear();
-                latest_raw_frame_.clear();
-                fields_decoder_ = nullptr;
-                gimbal_state_.reset();
-                optical_state_.connected = false;
-                optical_state_.tracking_valid = false;
-                optical_state_.yaw_misalignment_deg = 0.0;
-                optical_state_.pitch_misalignment_deg = 0.0;
-                optical_state_.gimbal.reset();
-                tracking_valid_ = false;
-            }
-            SPDLOG_WARN("吊舱遥测超时: pod_model={}", config_.pod_model);
         }
         if (active_rate && now - active_rate->received_at >= kRateTimeout) {
             send_stop(now);
@@ -552,6 +552,7 @@ void CameraControlModule::worker_loop() {
             last_rate_sent = now;
         }
         if (opened) {
+            now = Clock::now();
             if (auto telemetry = driver_->tick(now, /*include_fields=*/false)) {
                 if (!last_telemetry) {
                     SPDLOG_INFO("收到有效吊舱遥测: pod_model={}", config_.pod_model);
@@ -601,6 +602,31 @@ void CameraControlModule::worker_loop() {
                                     commands_.end());
                 }
             }
+            if (auto deferred_error = driver_->consume_deferred_error(); !deferred_error.empty()) {
+                set_control_error(std::move(deferred_error));
+            }
+        }
+        if (last_telemetry && now - *last_telemetry >= kLinkTimeout) {
+            if (active_rate) {
+                send_stop(now);
+            }
+            last_telemetry.reset();
+            task_auto_lock_feedback_valid = false;
+            {
+                std::unique_lock<std::shared_mutex> state_lock(state_mutex_);
+                state_->connected = false;
+                state_->fields.clear();
+                latest_raw_frame_.clear();
+                fields_decoder_ = nullptr;
+                gimbal_state_.reset();
+                optical_state_.connected = false;
+                optical_state_.tracking_valid = false;
+                optical_state_.yaw_misalignment_deg = 0.0;
+                optical_state_.pitch_misalignment_deg = 0.0;
+                optical_state_.gimbal.reset();
+                tracking_valid_ = false;
+            }
+            SPDLOG_WARN("吊舱遥测超时: pod_model={}", config_.pod_model);
         }
         const bool has_pending_commands = opened && driver_->has_pending_commands();
         const bool completed_pending_tx =

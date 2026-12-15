@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <magic_enum/magic_enum.hpp>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -75,9 +77,17 @@ TaskExecutionEngine::TaskExecutionEngine(plane::core::EventBus& event_bus, const
               /*handoff_auto_lock=*/[this](bool auto_lock_requested) {
                   e2e_controller_.handoff_auto_lock(auto_lock_requested);
               },
+              /*stop_prewarm=*/[this]() { e2e_controller_.stop(); },
           }) {}
 
-TaskExecutionEngine::~TaskExecutionEngine() { halt_tree(); }
+TaskExecutionEngine::~TaskExecutionEngine() {
+    {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+        halt_tree_locked();
+    }
+    midcourse_controller_.shutdown();
+    e2e_controller_.stop();
+}
 
 std::string TaskExecutionEngine::name() const { return "任务执行引擎"; }
 
@@ -92,7 +102,14 @@ bool TaskExecutionEngine::start() {
     return true;
 }
 
-void TaskExecutionEngine::stop() { stop_control(true, true); }
+void TaskExecutionEngine::stop() {
+    {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+        stop_control_locked(true, true);
+    }
+    midcourse_controller_.shutdown();
+    e2e_controller_.stop();
+}
 
 void TaskExecutionEngine::release() {}
 
@@ -100,11 +117,12 @@ std::optional<plane::common::MidcourseState> TaskExecutionEngine::midcourse_stat
     return midcourse_controller_.latest_state();
 }
 
-void TaskExecutionEngine::launch_tree(std::uint64_t execution_id, BT::Tree tree, const std::string& tree_name,
-                                      const std::string& tree_structure) {
+void TaskExecutionEngine::launch_tree_locked(std::uint64_t execution_id, BT::Tree tree, const std::string& tree_name,
+                                             const std::string& tree_structure) {
     tree_ = std::move(tree);
     current_tree_name_ = tree_name;
     tree_ready_ = true;
+    control_cleaned_ = false;
     current_node_.clear();
     SPDLOG_INFO("行为树结构: currentBehaviorTree={} tree_structure={}", current_tree_name_, tree_structure);
     execution_id_ = execution_id;
@@ -118,10 +136,14 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
         error = "不支持的任务类型";
         return false;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     const plane::flight_control::FlightStatus flight_status = flight_control_.flight_status();
     const auto guidance_mode = config_.anti_uav_guidance_mode;
     const std::vector<std::string> node_names = anti_uav_node_names(flight_status, guidance_mode);
+    if (node_names.empty()) {
+        error = "AntiUav 行为树节点列表为空";
+        return false;
+    }
 
     BT::Tree tree;
     try {
@@ -129,7 +151,15 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
     } catch (const std::exception& e) {
         error = std::string("AntiUav 行为树创建失败: ") + e.what();
         return false;
+    } catch (...) {
+        error = "AntiUav 行为树创建失败: 未知异常";
+        return false;
     }
+
+    if (tick_thread_.joinable()) {
+        halt_tree_locked();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
     SPDLOG_INFO("AntiUav 任务已创建: taskId={} guidance_mode={} targetTrackId={} targetHistory.size={}", task.taskId,
                 plane::core::anti_uav_guidance_mode_name(guidance_mode),
                 task.targetTrackId.empty() ? "<自动>" : task.targetTrackId, task.targetHistory.size());
@@ -141,39 +171,68 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
     active_guidance_mode_ = guidance_mode;
     target_store_.set_required_gcs_target(task.targetTrackId);
     target_requirement_active_ = true;
-    launch_tree(execution_id, std::move(tree), "AntiUav", sequence_structure(node_names));
+    launch_tree_locked(execution_id, std::move(tree), "AntiUav", sequence_structure(node_names));
     return true;
 }
 
 bool TaskExecutionEngine::start_command(std::uint64_t execution_id, const plane::common::Command& command,
                                         std::string& error) {
-    cancel_target_requirement();
-    std::lock_guard<std::mutex> lock(mutex_);
-    command_context_.commandId = command.commandId;
-    command_context_.type = command.type;
-    command_context_.waypoints = command.waypoints;
-    float height = command.type == plane::common::CommandType::Takeoff ? command.takeoffHeight_m : 0.0F;
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    const std::string_view type_name = magic_enum::enum_name(command.type);
+    if (type_name.empty()) {
+        error = "不支持的指令类型";
+        return false;
+    }
+    float height = 0.0F;
+    if (command.type == plane::common::CommandType::Takeoff) {
+        if (!std::isfinite(command.takeoffHeight_m)) {
+            error = "起飞高度必须为有限数";
+            return false;
+        }
+        height = command.takeoffHeight_m;
+    }
     if (height <= 0.0F) {
         height = static_cast<float>(system_param_.current().safeHeight_m);
         if (command.type == plane::common::CommandType::Takeoff) {
+            if (!std::isfinite(height) || height <= 0.0F) {
+                error = "安全起飞高度配置非法";
+                return false;
+            }
             SPDLOG_INFO("起飞指令未指定高度，使用安全高度: {:.1f} 米", height);
         }
     }
-    command_context_.takeoffHeight_m = height;
 
     const plane::flight_control::FlightStatus flight_status = flight_control_.flight_status();
-    const std::vector<std::string> node_names = command_node_names(command_context_.type, flight_status);
+    const std::vector<std::string> node_names = command_node_names(command.type, flight_status);
+    if (node_names.empty()) {
+        error = "不支持的指令类型";
+        return false;
+    }
+
     BT::Tree tree;
     try {
         tree = build_command_tree(node_names);
     } catch (const std::exception& e) {
         error = std::string("指令行为树创建失败: ") + e.what();
         return false;
+    } catch (...) {
+        error = "指令行为树创建失败: 未知异常";
+        return false;
     }
+
+    if (tick_thread_.joinable()) {
+        halt_tree_locked();
+    }
+    cancel_target_requirement();
+    std::lock_guard<std::mutex> lock(mutex_);
+    command_context_.commandId = command.commandId;
+    command_context_.type = command.type;
+    command_context_.waypoints = command.waypoints;
+    command_context_.takeoffHeight_m = height;
     is_task_tree_ = false;
     active_guidance_mode_ = plane::core::AntiUavGuidanceMode::Midcourse;
-    launch_tree(execution_id, std::move(tree), std::string("cmd-") + std::string(magic_enum::enum_name(command.type)),
-                sequence_structure(node_names));
+    launch_tree_locked(execution_id, std::move(tree), std::string("cmd-") + std::string(type_name),
+                       sequence_structure(node_names));
     SPDLOG_INFO("指令行为树已创建: currentBehaviorTree={} commandId={}", current_tree_name_, command.commandId);
     return true;
 }
@@ -205,6 +264,9 @@ BT::Tree TaskExecutionEngine::build_command_tree(const std::vector<std::string>&
     auto make_sequence = [&](const std::vector<std::string>& node_names) {
         auto root = factory.instantiateTreeNode("Sequence", "Sequence", node_config);
         auto* control = dynamic_cast<BT::ControlNode*>(root.get());
+        if (control == nullptr) {
+            throw std::runtime_error("无法创建 Sequence 根节点");
+        }
         subtree->nodes.push_back(std::move(root));
         for (const std::string& node_name : node_names) {
             auto node = factory.instantiateTreeNode(node_name, node_name, node_config);
@@ -243,6 +305,9 @@ BT::Tree TaskExecutionEngine::build_task_tree(const std::vector<std::string>& no
     node_config.blackboard = subtree->blackboard;
     auto root = factory.instantiateTreeNode("Sequence", "Sequence", node_config);
     auto* control = dynamic_cast<BT::ControlNode*>(root.get());
+    if (control == nullptr) {
+        throw std::runtime_error("无法创建 Sequence 根节点");
+    }
     subtree->nodes.push_back(std::move(root));
     for (const std::string& node_name : node_names) {
         auto node = factory.instantiateTreeNode(node_name, node_name, node_config);
@@ -257,47 +322,75 @@ BT::Tree TaskExecutionEngine::build_task_tree(const std::vector<std::string>& no
 }
 
 bool TaskExecutionEngine::abort(bool acknowledge_takeover) {
-    return stop_control(acknowledge_takeover, false);
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    return stop_control_locked(acknowledge_takeover, false);
 }
 
-bool TaskExecutionEngine::stop_control(bool acknowledge_takeover, bool restore_self_check) {
-    halt_tree(restore_self_check);
-    if (!is_self_check_tree()) {
-        cleanup_control();
+bool TaskExecutionEngine::stop_control_locked(bool acknowledge_takeover, bool restore_self_check) {
+    halt_tree_locked(restore_self_check);
+    bool need_cleanup = false;
+    bool is_task_tree = false;
+    plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::Midcourse;
+    std::uint64_t exec_id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        need_cleanup = !control_cleaned_ && !is_self_check_tree_locked();
+        control_cleaned_ = true;
+        is_task_tree = is_task_tree_;
+        guidance_mode = active_guidance_mode_;
+        exec_id = execution_id_;
     }
-    if (execution_id_ != 0 && !flight_control_.end_control(execution_id_, acknowledge_takeover)) {
+    if (need_cleanup) {
+        cleanup_control_for(is_task_tree, guidance_mode);
+    }
+    if (exec_id != 0 && !flight_control_.end_control(exec_id, acknowledge_takeover)) {
         return false;
     }
-    execution_id_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (execution_id_ == exec_id) {
+            execution_id_ = 0;
+        }
+    }
     return true;
 }
 
 bool TaskExecutionEngine::control_can_advance() const { return flight_control_.control_can_advance(); }
 
-bool TaskExecutionEngine::is_self_check_tree() const {
+bool TaskExecutionEngine::is_self_check_tree_locked() const {
     return !is_task_tree_ && command_context_.type == plane::common::CommandType::SelfCheck;
 }
 
-void TaskExecutionEngine::halt_tree(bool restore_self_check) {
+void TaskExecutionEngine::halt_tree_locked(bool restore_self_check) {
     const bool was_ticking = ticking_.exchange(false);
     // 飞控回执可能仍在等待，先取消目标需求，避免等待线程退出期间继续提示。
     cancel_target_requirement();
     if (tick_thread_.joinable()) {
         tick_thread_.join();
     }
+    // 此时 tick_thread_ 已退出，可先在锁外执行可能耗时 3 秒的自检恢复上锁。
+    SelfCheckNode* self_check_to_restore = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (tree_ready_ && restore_self_check && was_ticking && is_self_check_tree_locked() &&
+            !tree_.subtrees.empty() && tree_.subtrees.front()) {
+            for (const auto& node : tree_.subtrees.front()->nodes) {
+                if (auto* self_check = dynamic_cast<SelfCheckNode*>(node.get())) {
+                    self_check_to_restore = self_check;
+                    break;
+                }
+            }
+        }
+    }
+    if (self_check_to_restore != nullptr) {
+        self_check_to_restore->restore_on_shutdown();
+    }
+
     bool had_tree = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         had_tree = tree_ready_;
         if (tree_ready_) {
-            if (restore_self_check && was_ticking && is_self_check_tree()) {
-                for (const auto& node : tree_.subtrees.front()->nodes) {
-                    if (auto* self_check = dynamic_cast<SelfCheckNode*>(node.get())) {
-                        self_check->restore_on_shutdown();
-                        break;
-                    }
-                }
-            }
             tree_.haltTree();
         }
         tree_ready_ = false;
@@ -318,31 +411,44 @@ void TaskExecutionEngine::tick_loop() {
         BT::NodeStatus status = BT::NodeStatus::IDLE;
         bool changed = false;
         bool exception_thrown = false;
-        bool is_self_check = false;
         std::string exception_text;
         std::string result_detail;
         std::string node;
+        ExecutionSnapshot snapshot;
+        SelfCheckNode* self_check_on_exception = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!tree_ready_) {
                 break;
             }
-            is_self_check = is_self_check_tree();
+            snapshot.execution_id = execution_id_;
+            snapshot.is_task_tree = is_task_tree_;
+            snapshot.is_self_check = is_self_check_tree_locked();
+            snapshot.guidance_mode = active_guidance_mode_;
+            snapshot.tree_name = current_tree_name_;
             try {
                 status = tree_.tickOnce();
             } catch (const std::exception& e) {
                 exception_thrown = true;
                 exception_text = e.what();
+                SPDLOG_ERROR("行为树执行抛出异常: currentBehaviorTree={} 原因={}", current_tree_name_, exception_text);
             }
-            if (!tree_.subtrees.empty() && tree_.subtrees.front()->blackboard) {
+            if (!tree_.subtrees.empty() && tree_.subtrees.front() && tree_.subtrees.front()->blackboard) {
                 const auto& blackboard = tree_.subtrees.front()->blackboard;
                 const bool has_node = blackboard->get("current_node", node);
                 if (has_node && !node.empty() && node != current_node_) {
                     current_node_ = node;
                     changed = true;
                 }
-                if (!exception_thrown && is_self_check &&
-                    (status == BT::NodeStatus::SUCCESS || status == BT::NodeStatus::FAILURE)) {
+                if (exception_thrown && snapshot.is_self_check) {
+                    for (const auto& bt_node : tree_.subtrees.front()->nodes) {
+                        if (auto* self_check = dynamic_cast<SelfCheckNode*>(bt_node.get())) {
+                            self_check_on_exception = self_check;
+                            break;
+                        }
+                    }
+                } else if (!exception_thrown && snapshot.is_self_check &&
+                           (status == BT::NodeStatus::SUCCESS || status == BT::NodeStatus::FAILURE)) {
                     if (!blackboard->get(SelfCheckNode::kResultDetail, result_detail)) {
                         status = BT::NodeStatus::FAILURE;
                         result_detail = "未获得自检结果详情，未确认恢复上锁";
@@ -351,24 +457,28 @@ void TaskExecutionEngine::tick_loop() {
                     static_cast<void>(blackboard->get(FlightActionNode::kFailureDetail, result_detail));
                 }
             }
+            snapshot.current_node = current_node_;
+        }
+        if (exception_thrown && self_check_on_exception != nullptr) {
+            self_check_on_exception->restore_on_shutdown();
         }
         if (!ticking_) {
             return;
         }
-        if (changed) publish_progress(node);
+        if (changed) publish_progress(snapshot, node);
         if (exception_thrown) {
-            if (is_self_check) {
-                exception_text += "，未确认恢复上锁";
+            if (snapshot.is_self_check) {
+                exception_text += "，已尝试恢复上锁";
             }
-            finish(plane::common::TaskStatus::Failed, "行为树异常: " + exception_text);
+            finish(snapshot, plane::common::TaskStatus::Failed, "行为树异常: " + exception_text);
             return;
         }
         if (status == BT::NodeStatus::SUCCESS) {
-            finish(plane::common::TaskStatus::Completed, result_detail);
+            finish(snapshot, plane::common::TaskStatus::Completed, result_detail);
             return;
         }
         if (status == BT::NodeStatus::FAILURE) {
-            finish(plane::common::TaskStatus::Failed,
+            finish(snapshot, plane::common::TaskStatus::Failed,
                    result_detail.empty() ? "节点执行失败: " + node : result_detail);
             return;
         }
@@ -376,42 +486,61 @@ void TaskExecutionEngine::tick_loop() {
     }
 }
 
-void TaskExecutionEngine::publish_progress(const std::string& node) {
-    if (plane::core::anti_uav_uses_e2e(active_guidance_mode_) && node == "E2e") {
+void TaskExecutionEngine::publish_progress(const ExecutionSnapshot& snapshot, const std::string& node) {
+    if (snapshot.is_task_tree && plane::core::anti_uav_uses_e2e(snapshot.guidance_mode) && node == "E2e") {
         // 进入 E2e 阶段后允许雷达断更由光学与内部世界模型接续，不再输出 2 秒缺目标刷屏提示。
         cancel_target_requirement();
     }
     TaskProgress progress;
-    progress.execution_id = execution_id_;
-    progress.currentBehaviorTree = current_tree_name_;
+    progress.execution_id = snapshot.execution_id;
+    progress.currentBehaviorTree = snapshot.tree_name;
     progress.currentNode = node;
     event_bus_.publish(events::kExecutionProgress, progress);
-    SPDLOG_INFO("任务执行进度: currentBehaviorTree={} currentNode={}", current_tree_name_, node);
+    SPDLOG_INFO("任务执行进度: currentBehaviorTree={} currentNode={}", snapshot.tree_name, node);
 }
 
-void TaskExecutionEngine::finish(plane::common::TaskStatus status, const std::string& detail) {
+void TaskExecutionEngine::finish(const ExecutionSnapshot& snapshot, plane::common::TaskStatus status,
+                                 const std::string& detail) {
     ticking_ = false;
     cancel_target_requirement();
-    if (!is_self_check_tree()) {
-        cleanup_control();
+    bool need_cleanup = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (tree_ready_) {
+            tree_.haltTree();
+            tree_ready_ = false;
+        }
+        current_node_.clear();
+        need_cleanup = !control_cleaned_ && !snapshot.is_self_check;
+        control_cleaned_ = true;
     }
-    if (!flight_control_.end_control(execution_id_)) {
+    if (need_cleanup) {
+        cleanup_control_for(snapshot.is_task_tree, snapshot.guidance_mode);
+    }
+    // 若并发发生人工接管，end_control 返回 false，必须保留 execution_id_ 给后续 abort(true) 确认释放接管门禁。
+    if (!flight_control_.end_control(snapshot.execution_id)) {
         return;
     }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (execution_id_ == snapshot.execution_id) {
+            execution_id_ = 0;
+        }
+    }
     TaskEngineResult result;
-    result.execution_id = execution_id_;
+    result.execution_id = snapshot.execution_id;
     result.status = status;
     result.detail = detail;
-    result.currentBehaviorTree = current_tree_name_;
-    result.currentNode = current_node_;
+    result.currentBehaviorTree = snapshot.tree_name;
+    result.currentNode = snapshot.current_node;
     event_bus_.publish(events::kEngineResult, result);
-    SPDLOG_INFO("行为树结束: currentBehaviorTree={} status={} detail={}", current_tree_name_,
+    SPDLOG_INFO("行为树结束: currentBehaviorTree={} status={} detail={}", snapshot.tree_name,
                 std::string(magic_enum::enum_name(status)), detail);
 }
 
-void TaskExecutionEngine::cleanup_control() {
-    if (is_task_tree_ && plane::core::anti_uav_uses_e2e(active_guidance_mode_)) {
-        if (active_guidance_mode_ == plane::core::AntiUavGuidanceMode::MidcourseE2e) {
+void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::AntiUavGuidanceMode guidance_mode) {
+    if (is_task_tree && plane::core::anti_uav_uses_e2e(guidance_mode)) {
+        if (guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseE2e) {
             midcourse_controller_.stop();
         }
         e2e_controller_.stop();
@@ -419,7 +548,7 @@ void TaskExecutionEngine::cleanup_control() {
         flight_control_.clear_offboard();
         return;
     }
-    if (is_task_tree_) {
+    if (is_task_tree) {
         std::string error;
         const auto status_before_stop = flight_control_.terminal_guidance_status();
         const bool initial_state_was_not_started =

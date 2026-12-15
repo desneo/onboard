@@ -6,6 +6,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+set(PLANE_ENABLE_SANITIZER "OFF" CACHE STRING "可选 Sanitizer 开关: OFF|address|undefined|thread")
+set_property(CACHE PLANE_ENABLE_SANITIZER PROPERTY STRINGS OFF address undefined thread)
+if(NOT PLANE_ENABLE_SANITIZER STREQUAL "OFF")
+  if(NOT PLANE_ENABLE_SANITIZER MATCHES "^(address|undefined|thread)$")
+    message(FATAL_ERROR "不支持的 PLANE_ENABLE_SANITIZER=${PLANE_ENABLE_SANITIZER}，仅允许 OFF|address|undefined|thread")
+  endif()
+  add_compile_options(-fsanitize=${PLANE_ENABLE_SANITIZER} -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=${PLANE_ENABLE_SANITIZER})
+endif()
+
+set(PLANE_WARNING_FLAGS -Wall -Wextra -Wreorder)
+
 add_compile_definitions(SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_TRACE)
 
 execute_process(
@@ -24,7 +36,7 @@ add_library(plane_protocol STATIC
   src/communication/zenoh_transport.cpp
 )
 target_include_directories(plane_protocol PUBLIC src)
-target_compile_options(plane_protocol PRIVATE -Wall -Wextra)
+target_compile_options(plane_protocol PRIVATE ${PLANE_WARNING_FLAGS})
 target_link_libraries(plane_protocol
   PUBLIC plane::common_include
   PRIVATE plane::magic_enum plane::nlohmann_json spdlog::spdlog zenohc::lib zenohcxx::zenohc
@@ -37,7 +49,7 @@ add_library(plane_camera STATIC
   src/camera/pod_transport.cpp
 )
 target_include_directories(plane_camera PUBLIC src)
-target_compile_options(plane_camera PRIVATE -Wall -Wextra)
+target_compile_options(plane_camera PRIVATE ${PLANE_WARNING_FLAGS})
 target_link_libraries(plane_camera PUBLIC plane::common_include PRIVATE plane::asio spdlog::spdlog)
 
 add_executable(plane
@@ -79,7 +91,7 @@ add_executable(plane
   src/target/target_store.cpp
 )
 target_include_directories(plane PRIVATE src)
-target_compile_options(plane PRIVATE -Wall -Wextra)
+target_compile_options(plane PRIVATE ${PLANE_WARNING_FLAGS})
 target_compile_definitions(plane PRIVATE
   PLANE_VERSION="0.1.0"
   PLANE_GIT_HASH="${PLANE_GIT_HASH}"
@@ -319,6 +331,39 @@ if(BUILD_TESTING)
     spdlog::spdlog
   )
   add_test(NAME route_preflight COMMAND route_preflight_test)
+
+  add_executable(runtime_event_bus_lifecycle_test
+    tests/unit/runtime_event_bus_lifecycle_test.cpp
+    src/core/runtime.cpp
+  )
+  target_include_directories(runtime_event_bus_lifecycle_test PRIVATE src)
+  target_compile_options(runtime_event_bus_lifecycle_test PRIVATE ${PLANE_WARNING_FLAGS})
+  target_link_libraries(runtime_event_bus_lifecycle_test PRIVATE plane::eventpp spdlog::spdlog)
+  add_test(NAME runtime_event_bus_lifecycle COMMAND runtime_event_bus_lifecycle_test)
+  set_tests_properties(runtime_event_bus_lifecycle PROPERTIES TIMEOUT 20)
+
+  add_executable(flight_control_async_wait_test
+    tests/unit/flight_control_async_wait_test.cpp
+  )
+  target_include_directories(flight_control_async_wait_test PRIVATE src)
+  target_compile_options(flight_control_async_wait_test PRIVATE ${PLANE_WARNING_FLAGS})
+  add_test(NAME flight_control_async_wait COMMAND flight_control_async_wait_test)
+  set_tests_properties(flight_control_async_wait PROPERTIES TIMEOUT 15)
+
+  add_executable(flight_action_nodes_test
+    tests/unit/flight_action_nodes_test.cpp
+    src/task/nodes/arm_node.cpp
+    src/task/nodes/disarm_node.cpp
+    src/task/nodes/land_node.cpp
+    src/task/nodes/rtl_node.cpp
+    src/task/nodes/takeoff_node.cpp
+    src/task/nodes/mission_node.cpp
+  )
+  target_include_directories(flight_action_nodes_test PRIVATE src)
+  target_compile_options(flight_action_nodes_test PRIVATE ${PLANE_WARNING_FLAGS})
+  target_link_libraries(flight_action_nodes_test PRIVATE plane::common_include plane::behaviortree spdlog::spdlog)
+  add_test(NAME flight_action_nodes COMMAND flight_action_nodes_test)
+  set_tests_properties(flight_action_nodes PROPERTIES TIMEOUT 15)
 
   add_executable(e2e_controller_test
     tests/unit/e2e_controller_test.cpp

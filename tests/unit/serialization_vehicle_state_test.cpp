@@ -191,5 +191,51 @@ int main() {
         R"({"planeId":"uav1","model":"aisheng-d75","seekerType":"InvalidSeeker","connected":true,"timestamp_ms":1,"fields":{}})";
     assert(!plane::communication::from_payload(invalid_seeker_type, bad_pod, error));
 
+    // SystemParam 严格校验：缺失/非有限/非正数均拒绝，且失败时不破坏输出。
+    plane::common::SystemParam param{15.0};
+    assert(plane::communication::from_payload(R"({"safeHeight_m":25.5})", param, error));
+    assert(std::fabs(param.safeHeight_m - 25.5) < 1e-6);
+    for (const char* bad_param : {R"({})", R"({"safeHeight_m":0})", R"({"safeHeight_m":-5})",
+                                  R"({"safeHeight_m":true})", R"({"safeHeight_m":null})", R"({"safeHeight_m":"10"})"}) {
+        assert(!plane::communication::from_payload(bad_param, param, error));
+        assert(std::fabs(param.safeHeight_m - 25.5) < 1e-6);
+    }
+
+    // Command 严格校验：waypoints 非数组、缺经纬度、越界或非有限坐标/起飞高度均拒绝。
+    plane::common::Command cmd;
+    assert(!plane::communication::from_payload(R"({"commandId":"c1","type":"Takeoff","takeoffHeight_m":true})", cmd,
+                                               error));
+    assert(!plane::communication::from_payload(R"({"commandId":"c2","type":"Waypoint","waypoints":{}})", cmd, error));
+    assert(!plane::communication::from_payload(
+        R"({"commandId":"c3","type":"Waypoint","waypoints":[{"latitude":true,"longitude":120}]})", cmd, error));
+    assert(!plane::communication::from_payload(
+        R"({"commandId":"c4","type":"Waypoint","waypoints":[{"height":20}]})", cmd, error));
+    assert(!plane::communication::from_payload(
+        R"({"commandId":"c5","type":"Waypoint","waypoints":[{"latitude":95.0,"longitude":120.0}]})", cmd, error));
+
+    // MidcourseState 超过 64 点上限必须拒绝。
+    plane::common::MidcourseState too_many_points;
+    too_many_points.trajectory_point_count = 65;
+    too_many_points.trajectory_points.resize(65);
+    std::string too_many_payload;
+    assert(!plane::communication::to_payload(too_many_points, too_many_payload, error));
+    plane::common::MidcourseState decoded_mid;
+    assert(!plane::communication::from_payload(
+        R"({"seq":1,"ned_origin":{},"target_age_s":0,"phase":"Unknown","handover_feasible":false,"handover_geo":{},"handover_vel_ned_m_s":[0,0,0],"handover_t_h_s":0,"eta_s":-1,"handover_ready":false,"trajectory_kind":"None","trajectory_id":0,"trajectory_t_s":0,"trajectory_duration_s":0,"trajectory_point_count":65,"trajectory_points":[]})",
+        decoded_mid, error));
+
+    // VehicleState 拒绝布尔字段伪装数字，保留 null 容忍。
+    assert(!plane::communication::from_payload(
+        R"({"planeId":"uav-bool","geoPos":{"latitude":true,"longitude":120}})", decoded, error));
+    assert(!plane::communication::from_payload(R"({"planeId":"uav-geo-arr","geoPos":[]})", decoded, error));
+
+    // encode_envelope 返回 bool：合法消息成功，非法枚举返回 false 不抛异常。
+    plane::common::Message valid_env{"uav1", "msg-1", plane::common::MessageType::Ack, R"({"ackMessageId":"x"})"};
+    std::string wire;
+    assert(plane::communication::encode_envelope(valid_env, wire, error));
+    plane::common::Message invalid_env = valid_env;
+    invalid_env.type = static_cast<plane::common::MessageType>(999);
+    assert(!plane::communication::encode_envelope(invalid_env, wire, error));
+
     return 0;
 }

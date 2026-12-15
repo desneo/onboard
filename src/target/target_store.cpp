@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <ctime>
 #include <string>
@@ -16,6 +17,12 @@ namespace plane::target {
 namespace {
 
 constexpr std::int64_t kMissingTargetIntervalMs = 2000;
+
+bool valid_geo_point(const plane::common::GeoPoint& value) {
+    return std::isfinite(value.latitude) && std::isfinite(value.longitude) && std::isfinite(value.height) &&
+           std::isfinite(value.altitude) && value.latitude >= -90.0 && value.latitude <= 90.0 &&
+           value.longitude >= -180.0 && value.longitude <= 180.0;
+}
 
 std::string geo_text(const plane::common::GeoPoint& value) {
     return fmt::format("{{latitude={:.6f} longitude={:.6f} height={:.1f} altitude={:.1f}}}", value.latitude,
@@ -49,29 +56,33 @@ bool TargetStore::init() {
 }
 
 bool TargetStore::start() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (running_) return true;
-    if (!subscribed_) {
-        event_bus_.subscribe<plane::common::GcsTarget>(
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (running_) return true;
+        running_ = true;
+        monitor_thread_ = std::thread([this]() { monitor_loop(); });
+    }
+    if (!target_sub_) {
+        target_sub_ = event_bus_.subscribe_scoped<plane::common::GcsTarget>(
             plane::communication::events::kGcsTargetReceived,
             [this](const plane::common::GcsTarget& target) { on_gcs_target(target); });
-        subscribed_ = true;
     }
-    running_ = true;
-    monitor_thread_ = std::thread([this]() { monitor_loop(); });
     SPDLOG_INFO("模块启动完成: {}", name());
     return true;
 }
 
 void TargetStore::stop() {
+    target_sub_.reset();
+    std::thread monitor_thread;
     {
         std::lock_guard<std::mutex> notice_lock(notice_mutex_);
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
         required_target_.reset();
+        monitor_thread = std::move(monitor_thread_);
     }
     monitor_cv_.notify_all();
-    if (monitor_thread_.joinable()) monitor_thread_.join();
+    if (monitor_thread.joinable()) monitor_thread.join();
     std::lock_guard<std::mutex> lock(mutex_);
     gcs_latest_.clear();
     gcs_history_.clear();
@@ -167,7 +178,7 @@ std::uint64_t TargetStore::prepare_task_targets(const std::string& requested_tra
         std::unordered_map<std::string, std::int64_t> batch_latest_timestamp;
         accepted.reserve(target_history.size());
         for (const auto& target : target_history) {
-            if (target.trackId.empty() || target.timestamp_ms <= 0) {
+            if (target.trackId.empty() || target.timestamp_ms <= 0 || !valid_geo_point(target.geoPos)) {
                 warnings.push_back(fmt::format("忽略非法 GCS 目标: trackId={} timestamp_ms={} geoPos={}",
                                                target.trackId, target.timestamp_ms, geo_text(target.geoPos)));
                 continue;
@@ -197,7 +208,11 @@ std::uint64_t TargetStore::prepare_task_targets(const std::string& requested_tra
             gcs_latest_[target.trackId] = target;
             const std::uint64_t revision = ++gcs_target_revision_;
             history.push_back(TargetHistoryItem{target, revision, now});
-            if (history.size() > static_cast<std::size_t>(config_.midcourse_target_history_size)) {
+            const std::size_t max_history =
+                config_.midcourse_target_history_size > 0
+                    ? static_cast<std::size_t>(config_.midcourse_target_history_size)
+                    : 1;
+            if (history.size() > max_history) {
                 history.pop_front();
             }
             accepted.push_back(AcceptedTargetLog{target, history.size(), revision});
@@ -311,7 +326,7 @@ void TargetStore::monitor_loop() {
 }
 
 void TargetStore::on_gcs_target(const plane::common::GcsTarget& target) {
-    if (target.trackId.empty() || target.timestamp_ms <= 0) {
+    if (target.trackId.empty() || target.timestamp_ms <= 0 || !valid_geo_point(target.geoPos)) {
         SPDLOG_WARN("忽略非法 GCS 目标: trackId={} timestamp_ms={} geoPos={}", target.trackId,
                     target.timestamp_ms, geo_text(target.geoPos));
         return;
@@ -336,7 +351,11 @@ void TargetStore::on_gcs_target(const plane::common::GcsTarget& target) {
         auto& history = gcs_history_[target.trackId];
         revision = ++gcs_target_revision_;
         history.push_back(TargetHistoryItem{target, revision, now});
-        if (history.size() > static_cast<std::size_t>(config_.midcourse_target_history_size)) {
+        const std::size_t max_history =
+            config_.midcourse_target_history_size > 0
+                ? static_cast<std::size_t>(config_.midcourse_target_history_size)
+                : 1;
+        if (history.size() > max_history) {
             history.pop_front();
         }
         history_size = history.size();

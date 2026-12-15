@@ -23,11 +23,23 @@ bool AdjustHeightNode::dispatch(std::string& error) {
         return false;
     }
     target_relative_height_m_ = command_context_->waypoints.front().height;
-    if (target_relative_height_m_ <= 0.0F) {
-        error = "首航点相对高度必须大于 0";
+    if (!std::isfinite(target_relative_height_m_) || target_relative_height_m_ <= 0.0F) {
+        error = "首航点相对高度必须为有限正数";
         return false;
     }
+
+    const plane::flight_control::FlightStatus status = flight_control_->flight_status();
+    if (const std::string preflight_error = mission_preflight_error(status, "调整高度"); !preflight_error.empty()) {
+        error = preflight_error;
+        return false;
+    }
+
     const auto state = state_store_->own_state();
+    if (!std::isfinite(state.geoPos.latitude) || !std::isfinite(state.geoPos.longitude) ||
+        !std::isfinite(state.geoPos.height)) {
+        error = "本机位置遥测不可用";
+        return false;
+    }
     const float error_m = target_relative_height_m_ - state.geoPos.height;
     const float tolerance_m = static_cast<float>(app_config_->bt_height_adjust_tolerance_m);
     if (std::fabs(error_m) <= tolerance_m) {
@@ -35,12 +47,6 @@ bool AdjustHeightNode::dispatch(std::string& error) {
         SPDLOG_INFO("相对高度已在容差内: geoPos.height={:.1f} target_relative_height_m_={:.1f}", state.geoPos.height,
                     target_relative_height_m_);
         return true;
-    }
-
-    const plane::flight_control::FlightStatus status = flight_control_->flight_status();
-    if (const std::string preflight_error = mission_preflight_error(status, "调整高度"); !preflight_error.empty()) {
-        error = preflight_error;
-        return false;
     }
 
     plane::common::GeoPoint temporary_waypoint = state.geoPos;

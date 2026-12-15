@@ -40,7 +40,7 @@
 - **身份匹配与致命校验**：预置以飞机 ID 为节名，每架飞机配置唯一 `board_ip` 与 `fc_url`，可选配置 `pod_model`、
   视频流地址、吊舱控制地址、`pod_local_ip` 及导引头状态转发项。启动时按本机已启用非回环网卡 IPv4 与 `board_ip`
   唯一匹配飞机身份（`pod_local_ip` 不参与飞机身份匹配）。主配置或预置不可读、`profile` 缺失/为空、飞机 ID 或
-  `board_ip` 重复、必填项非法、未匹配到飞机或匹配多架飞机时，记录原因并在启动飞控与通信前致命退出。
+  `board_ip` 重复、必填项或数值项非法（所有周期/超时/队列容量/默认安全高度/航线速度/高度容差须为有限正数，`ack_max_retries` 须为非负整数，`voltage_threshold_v` 须为非负有限数）、未匹配到飞机或匹配多架飞机时，记录原因并在启动飞控与通信前致命退出。
 - **通信拓扑生成**：预置 `[groundstation].ip` 可配置一个与所有 `board_ip` 不同的地面站单播 IPv4。机载监听本机
   `board_ip:7447`（TCP），按“地面站优先、其余友机按 IPv4 数值升序（跳过本机）”自动生成主动连接列表；仅单机且未配
   地面站 IP 时交由 Zenoh 原生配置处理。
@@ -105,7 +105,7 @@
 
 - **内部控制边界**：NED 速度控制、姿态/推力与机体角速率/推力 Offboard 仅作为机载内部控制能力，不允许地面站直接下发；Offboard 设定值经校验缓存后
   以 `50` ms 周期重发保活（端到端 `E2e` 激活期间另以 `60` Hz 实时刷新角速率推力设定值）。`StopMotor` 仅允许地面站人工触发，机载任务与其他模块不得自主触发。
-- **实际状态判成与超时**：指令完成均依据飞控实际遥测判断。`Takeoff` 未指定起飞高度时使用当前默认安全高度，须观测到飞控进入过
+- **实际状态判成与超时**：指令完成均依据飞控实际遥测判断。`Arm`、`Disarm`、`Takeoff`、`Land`、`RTL` 在飞控断链期间保持运行（不得凭清零状态误判成功），若飞控连接代次变化（确认断链重连）或超过超时上限则判败。`Takeoff` 未指定起飞高度时使用当前默认安全高度，须观测到飞控进入过
   `Takeoff` 模式、确认在空中（`in_air`）并自动切回 `Hold` 后才判定完成。普通动作统一受 `[behavior_tree].node_timeout_ms`
   （默认 `600000` ms 即 `600` 秒）超时约束；`Route` 航线巡航阶段与末制导阶段不受此上限限制，端到端 `E2e` 阶段受专属 `[e2e].timeout_ms` 约束。
 - **`Route` 前置高度调整**：执行 `Route` 前若未在空中，先自动解锁并起飞至默认安全高度；随后校验首航点相对起飞点高度必须 `> 0`
@@ -266,8 +266,8 @@
 
 ### 7.1 地面站
 
-- 地面站可下发飞行指令、任务、任务中止、系统参数、吊舱控制与目标信息，机载收到合法 `TaskInfo`、`Command` 或除连续 `SetRate` 外的单次 `PodCommand` 后向 `sendToStation` 返回 `Ack`（`senderId`
-  标识发送方，`SystemParam` 不回发 `Ack`），并上报 `VehicleState`、`TaskState`、`PodState`、`MidcourseState`、`SelfCheckResult` 与 `Alert`；视频流不由机载采集、处理或转发。
+- 地面站可下发飞行指令、任务、任务中止、系统参数、吊舱控制与目标信息，机载收到合法 `TaskInfo`、`Command`（均要求 `messageId` 非空且载荷坐标/高度为有限数值）或除连续 `SetRate` 外的单次 `PodCommand` 后向 `sendToStation` 返回 `Ack`（`senderId`
+  标识发送方，`SystemParam` 要求 `safeHeight_m` 为有限正数且不回发 `Ack`），并上报 `VehicleState`、`TaskState`、`PodState`、`MidcourseState`、`SelfCheckResult` 与 `Alert`；机间接收 `VehicleState` 时校验 `planeId` 与信封 `senderId` 一致且非本机 `plane_id`；视频流不由机载采集、处理或转发。
 - `VehicleState.inair` 为布尔值（默认 `false`），直接取飞控 `in_air` 遥测缓存；接收时缺少该字段按 `false` 处理，字段存在但非布尔值时解码失败，
   飞控链路可用性仍由 `fcLinkState` 表示。
 - **雷达航迹接入与友机过滤（`gcs_sim`）**：由配套地面站仿真/雷达适配进程 `gcs_sim`（非机载 `plane` 进程）默认监听 UDP `0.0.0.0:7790`，只处理

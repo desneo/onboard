@@ -44,6 +44,17 @@ int parse_positive_int(std::string_view value) {
     return result.ec == std::errc{} && result.ptr == end && number > 0 ? number : 0;
 }
 
+bool parse_non_negative_int(std::string_view value, int& out) {
+    int number = 0;
+    const auto end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, number);
+    if (result.ec != std::errc{} || result.ptr != end || number < 0) {
+        return false;
+    }
+    out = number;
+    return true;
+}
+
 bool parse_finite_double(const std::string& value, double& out) {
     if (value.empty()) {
         return false;
@@ -56,12 +67,18 @@ bool parse_finite_double(const std::string& value, double& out) {
         }
         out = parsed;
         return true;
-    } catch (...) {
+    } catch (const std::invalid_argument&) {
+        return false;
+    } catch (const std::out_of_range&) {
         return false;
     }
 }
 
 void require_readable_file(const std::string& path, std::string_view label) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        throw std::runtime_error("读取" + std::string(label) + "失败: path=" + path + " 不是有效常规文件");
+    }
     std::ifstream file(path);
     if (!file.is_open()) {
         throw std::runtime_error("读取" + std::string(label) + "失败: path=" + path + " 无法打开文件");
@@ -476,7 +493,11 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
         }
         const std::string key = canonical_key(section, raw_key);
         if (key == "safe_height_m") {
-            out.system_param.safeHeight_m = std::stod(value);
+            double safe_height_m = 0.0;
+            if (!parse_finite_double(value, safe_height_m) || safe_height_m <= 0.0) {
+                throw std::invalid_argument("system.safe_height_m 必须为有限正数");
+            }
+            out.system_param.safeHeight_m = safe_height_m;
         } else if (key == "log_dir") {
             out.log_dir = value;
         } else if (key == "log_flush_interval_ms") {
@@ -496,7 +517,11 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             out.log_level = level;
             log_level_configured = true;
         } else if (key == "state_report_period_ms") {
-            out.state_report_period_ms = std::stoi(value);
+            const int period_ms = parse_positive_int(value);
+            if (period_ms == 0) {
+                throw std::invalid_argument("system.state_report_period_ms 必须为正整数");
+            }
+            out.state_report_period_ms = period_ms;
         } else if (key == "pod_state_report_hz") {
             const int rate_hz = parse_positive_int(value);
             if (rate_hz == 0) {
@@ -508,13 +533,29 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
         } else if (key == "debug_zenoh_log") {
             out.debug_zenoh_log = parse_bool(value);
         } else if (key == "comm_ack_timeout_ms") {
-            out.comm_ack_timeout_ms = std::stoi(value);
+            const int timeout_ms = parse_positive_int(value);
+            if (timeout_ms == 0) {
+                throw std::invalid_argument("communication.ack_timeout_ms 必须为正整数");
+            }
+            out.comm_ack_timeout_ms = timeout_ms;
         } else if (key == "comm_ack_max_retries") {
-            out.comm_ack_max_retries = std::stoi(value);
+            int retries = 0;
+            if (!parse_non_negative_int(value, retries)) {
+                throw std::invalid_argument("communication.ack_max_retries 必须为非负整数");
+            }
+            out.comm_ack_max_retries = retries;
         } else if (key == "comm_rx_queue_max") {
-            out.comm_rx_queue_max = std::stoi(value);
+            const int queue_max = parse_positive_int(value);
+            if (queue_max == 0) {
+                throw std::invalid_argument("communication.rx_queue_max 必须为正整数");
+            }
+            out.comm_rx_queue_max = queue_max;
         } else if (key == "fc_heartbeat_timeout_ms") {
-            out.fc_heartbeat_timeout_ms = std::stoi(value);
+            const int timeout_ms = parse_positive_int(value);
+            if (timeout_ms == 0) {
+                throw std::invalid_argument("flight_control.heartbeat_timeout_ms 必须为正整数");
+            }
+            out.fc_heartbeat_timeout_ms = timeout_ms;
         } else if (key == "fc_telemetry_rate_hz") {
             const int rate_hz = parse_positive_int(value);
             if (rate_hz == 0) {
@@ -522,7 +563,11 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             }
             out.fc_telemetry_rate_hz = rate_hz;
         } else if (key == "fc_route_speed_m_s") {
-            out.fc_route_speed_m_s = std::stod(value);
+            double speed = 0.0;
+            if (!parse_finite_double(value, speed) || speed <= 0.0) {
+                throw std::invalid_argument("flight_control.route_speed_m_s 必须为有限正数");
+            }
+            out.fc_route_speed_m_s = speed;
         } else if (key == "bt_update_rate_hz") {
             const int rate_hz = parse_positive_int(value);
             if (rate_hz == 0) {
@@ -530,7 +575,11 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             }
             out.bt_update_rate_hz = rate_hz;
         } else if (key == "bt_node_timeout_ms") {
-            out.bt_node_timeout_ms = std::stoi(value);
+            const int timeout_ms = parse_positive_int(value);
+            if (timeout_ms == 0) {
+                throw std::invalid_argument("behavior_tree.node_timeout_ms 必须为正整数");
+            }
+            out.bt_node_timeout_ms = timeout_ms;
         } else if (key == "bt_mission_start_timeout_ms") {
             const int timeout_ms = parse_positive_int(value);
             if (timeout_ms == 0) {
@@ -538,9 +587,17 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             }
             out.bt_mission_start_timeout_ms = timeout_ms;
         } else if (key == "bt_height_adjust_tolerance_m") {
-            out.bt_height_adjust_tolerance_m = std::stod(value);
+            double tolerance = 0.0;
+            if (!parse_finite_double(value, tolerance) || tolerance <= 0.0) {
+                throw std::invalid_argument("behavior_tree.height_adjust_tolerance_m 必须为有限正数");
+            }
+            out.bt_height_adjust_tolerance_m = tolerance;
         } else if (key == "alert_voltage_threshold_v") {
-            out.alert_voltage_threshold_v = std::stod(value);
+            double threshold = 0.0;
+            if (!parse_finite_double(value, threshold) || threshold < 0.0) {
+                throw std::invalid_argument("safety.alert_voltage_threshold_v 必须为非负有限数");
+            }
+            out.alert_voltage_threshold_v = threshold;
         } else if (key == "anti_uav_guidance_mode") {
             if (value == "midcourse") {
                 out.anti_uav_guidance_mode = AntiUavGuidanceMode::Midcourse;
@@ -552,7 +609,11 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
                 throw std::invalid_argument("anti-uav.guidance_mode 必须为 midcourse、midcourse_e2e 或 e2e");
             }
         } else if (key == "midcourse_init_timeout_ms") {
-            out.midcourse_init_timeout_ms = std::stoi(value);
+            const int timeout_ms = parse_positive_int(value);
+            if (timeout_ms == 0) {
+                throw std::invalid_argument("midcourse.init_timeout_ms 必须为正整数");
+            }
+            out.midcourse_init_timeout_ms = timeout_ms;
         } else if (key == "midcourse_target_history_size") {
             const int history_size = parse_positive_int(value);
             if (history_size < kMinMidcourseTargetHistorySize || history_size > kMaxMidcourseTargetHistorySize) {
@@ -618,7 +679,6 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             if (value.empty()) {
                 throw std::invalid_argument("e2e.config_file 不能为空");
             }
-            require_readable_file(value, "E2E 算法配置文件");
             out.e2e_config_file = value;
             e2e_config_configured = true;
         } else if (key == "e2e_auto_track_distance_m") {
@@ -689,7 +749,7 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
             throw std::invalid_argument(std::string("缺少必填配置项 ") + key);
         }
     }
-    if (anti_uav_uses_e2e(out.anti_uav_guidance_mode) && !e2e_config_configured) {
+    if (anti_uav_uses_e2e(out.anti_uav_guidance_mode)) {
         if (out.e2e_config_file.empty()) {
             throw std::invalid_argument("e2e.config_file 不能为空");
         }
@@ -701,30 +761,7 @@ std::string read_main_config(const std::string& path, AppConfig& out) {
 }  // namespace
 
 bool load_config(const std::string& path, AppConfig& out, const std::vector<std::string>* local_ipv4_addresses) {
-    AppConfig loaded = out;
-    loaded.log_flush_interval_ms = kDefaultLogFlushIntervalMs;
-    loaded.log_level = spdlog::level::info;
-    loaded.pod_state_report_hz = 0;
-    loaded.seeker_config_dir.clear();
-    loaded.seeker_config_file.clear();
-    loaded.bt_update_rate_hz = 0;
-    loaded.bt_mission_start_timeout_ms = 3000;
-    loaded.fc_telemetry_rate_hz = 30;
-    loaded.anti_uav_guidance_mode = AntiUavGuidanceMode::Midcourse;
-    loaded.midcourse_target_history_size = 0;
-    loaded.midcourse_target_timeout_ms = 0;
-    loaded.midcourse_handover_signal = MidcourseHandoverSignal::HandoverReady;
-    loaded.midcourse_config_file = "lib/midcourse_algorithm.ini";
-    loaded.terminal_guidance_enter_on_handover = true;
-    loaded.e2e_config_file = "config/e2e/config/e2e.json";
-    loaded.e2e_auto_track_distance_m = kDefaultE2eAutoTrackDistanceM;
-    loaded.e2e_timeout_ms = kDefaultE2eTimeoutMs;
-    loaded.e2e_terminal_timeout_ms = kDefaultE2eTerminalTimeoutMs;
-    loaded.e2e_optical_loss_timeout_ms = kDefaultE2eOpticalLossTimeoutMs;
-    loaded.e2e_warmup_duration_ms = kDefaultE2eWarmupDurationMs;
-    loaded.e2e_v_max_m_s = kDefaultE2eVMaxMS;
-    loaded.e2e_gaze_assist_enable = true;
-    loaded.e2e_caged_pitch_deg = kDefaultE2eCagedPitchDeg;
+    AppConfig loaded;
     std::string profile;
     try {
         profile = read_main_config(path, loaded);

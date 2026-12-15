@@ -49,10 +49,11 @@ class CameraControlModule final : public plane::core::IModule, public CameraCont
     };
 
     void worker_loop();
+    void ensure_state_initialized();
     void set_control_error(std::string error);
 
     const core::AppConfig& config_;
-    std::unique_ptr<PodDriver> driver_;
+    std::mutex lifecycle_mutex_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     bool rx_ready_ = false;
@@ -71,6 +72,7 @@ class CameraControlModule final : public plane::core::IModule, public CameraCont
     std::optional<bool> task_auto_lock_desired_;
     std::uint64_t task_auto_lock_generation_ = 0;
     bool running_ = false;
+    std::unique_ptr<PodDriver> driver_;
     std::thread worker_;
 };
 

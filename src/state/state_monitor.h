@@ -31,6 +31,7 @@ class StateMonitor final : public plane::core::IModule {
     plane::communication::CommunicationApi& communication_;
     std::mutex mutex_;
     bool low_voltage_latched_ = false;
+    plane::core::EventBus::ScopedSubscription own_state_sub_;
 };
 
 }  // namespace plane::state

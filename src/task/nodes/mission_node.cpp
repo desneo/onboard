@@ -34,7 +34,7 @@ bool MissionNode::dispatch(std::string& error) {
 
     dispatch_start_ms_ = plane::core::now_ms();
     dispatch_link_generation_ = status.link_generation;
-    expected_mission_total_ = static_cast<int>(command_context_->waypoints.size());
+    expected_mission_total_ = is_route() ? static_cast<int>(command_context_->waypoints.size()) : 1;
 
     const bool ok = is_route() ? flight_control_->execute_route(command_context_->waypoints, error)
                                : flight_control_->goto_waypoint(command_context_->waypoints.front(), error);

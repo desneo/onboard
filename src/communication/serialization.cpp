@@ -19,12 +19,23 @@ Number finite_or_default(Number value, Number fallback = Number{}) {
 }
 
 template <typename Number>
-Number number_or_default(const json& in, const char* key, Number fallback = Number{}) {
+bool number_or_default(const json& in, const char* key, Number& out, std::string& error, Number fallback = Number{}) {
     const auto item = in.find(key);
     if (item == in.end() || item->is_null()) {
-        return fallback;
+        out = fallback;
+        return true;
     }
-    return item->get<Number>();
+    if (!item->is_number()) {
+        error = std::string(key) + " 必须为数值";
+        return false;
+    }
+    const Number parsed = item->get<Number>();
+    if (!std::isfinite(parsed)) {
+        error = std::string(key) + " 必须为有限数值";
+        return false;
+    }
+    out = parsed;
+    return true;
 }
 
 json to_json(const plane::common::GeoPoint& value) {
@@ -34,11 +45,52 @@ json to_json(const plane::common::GeoPoint& value) {
                 {"altitude", finite_or_default(value.altitude)}};
 }
 
-void geo_point_from_json(const json& in, plane::common::GeoPoint& out) {
-    out.latitude = number_or_default<double>(in, "latitude");
-    out.longitude = number_or_default<double>(in, "longitude");
-    out.height = number_or_default<float>(in, "height");
-    out.altitude = number_or_default<float>(in, "altitude");
+bool geo_point_from_json(const json& in, plane::common::GeoPoint& out, std::string& error) {
+    if (!in.is_object()) {
+        error = "GeoPoint 必须为 JSON 对象";
+        return false;
+    }
+    plane::common::GeoPoint parsed;
+    if (!number_or_default<double>(in, "latitude", parsed.latitude, error) ||
+        !number_or_default<double>(in, "longitude", parsed.longitude, error) ||
+        !number_or_default<float>(in, "height", parsed.height, error) ||
+        !number_or_default<float>(in, "altitude", parsed.altitude, error)) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+bool strict_waypoint_from_json(const json& in, plane::common::GeoPoint& out, std::string& error) {
+    if (!in.is_object()) {
+        error = "Command.waypoints 元素必须为 JSON 对象";
+        return false;
+    }
+    const auto lat_it = in.find("latitude");
+    const auto lon_it = in.find("longitude");
+    if (lat_it == in.end() || !lat_it->is_number() || lon_it == in.end() || !lon_it->is_number()) {
+        error = "Command.waypoints 缺少有效 latitude 或 longitude";
+        return false;
+    }
+    plane::common::GeoPoint parsed;
+    parsed.latitude = lat_it->get<double>();
+    parsed.longitude = lon_it->get<double>();
+    if (!std::isfinite(parsed.latitude) || !std::isfinite(parsed.longitude) || parsed.latitude < -90.0 ||
+        parsed.latitude > 90.0 || parsed.longitude < -180.0 || parsed.longitude > 180.0) {
+        error = "Command.waypoints 经纬度超出有效范围";
+        return false;
+    }
+    if (!number_or_default<float>(in, "height", parsed.height, error) ||
+        !number_or_default<float>(in, "altitude", parsed.altitude, error)) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+bool is_finite_geo_point(const plane::common::GeoPoint& point) {
+    return std::isfinite(point.latitude) && std::isfinite(point.longitude) && std::isfinite(point.height) &&
+           std::isfinite(point.altitude);
 }
 
 bool is_valid_gcs_target(const plane::common::GcsTarget& value) {
@@ -307,8 +359,13 @@ bool from_payload(const std::string& payload, plane::common::PodState& out, std:
 
 bool to_payload(const plane::common::AgentInfo& value, std::string& out, std::string& error) {
     try {
+        const std::string_view type_name = magic_enum::enum_name(value.agentType);
+        if (type_name.empty()) {
+            error = "未知 AgentType";
+            return false;
+        }
         out = json{{"agentId", value.agentId},
-                   {"agentType", std::string(magic_enum::enum_name(value.agentType))},
+                   {"agentType", std::string(type_name)},
                    {"boardIp", value.boardIp},
                    {"videoUrl", value.videoUrl},
                    {"isSim", value.isSim}}
@@ -350,6 +407,12 @@ bool from_payload(const std::string& payload, plane::common::AgentInfo& out, std
 
 bool to_payload(const plane::common::TaskInfo& value, std::string& out, std::string& error) {
     try {
+        const std::string_view code_name = magic_enum::enum_name(value.taskCode);
+        const std::string_view action_name = magic_enum::enum_name(value.taskAction);
+        if (code_name.empty() || action_name.empty()) {
+            error = "未知 TaskCode 或 TaskAction";
+            return false;
+        }
         if (value.targetHistory.size() > plane::common::kTaskTargetHistoryMaxFrames) {
             error = "TaskInfo.targetHistory 帧数超过上限 " +
                     std::to_string(plane::common::kTaskTargetHistoryMaxFrames);
@@ -364,9 +427,9 @@ bool to_payload(const plane::common::TaskInfo& value, std::string& out, std::str
             target_history.push_back(to_json(target));
         }
         out = json{{"taskId", value.taskId},
-                   {"taskCode", std::string(magic_enum::enum_name(value.taskCode))},
+                   {"taskCode", std::string(code_name)},
                    {"targetTrackId", value.targetTrackId},
-                   {"taskAction", std::string(magic_enum::enum_name(value.taskAction))},
+                   {"taskAction", std::string(action_name)},
                    {"targetHistory", std::move(target_history)}}
                   .dump();
         return true;
@@ -425,12 +488,25 @@ bool from_payload(const std::string& payload, plane::common::TaskInfo& out, std:
 
 bool to_payload(const plane::common::Command& value, std::string& out, std::string& error) {
     try {
+        const std::string_view type_name = magic_enum::enum_name(value.type);
+        if (type_name.empty()) {
+            error = "未知 CommandType";
+            return false;
+        }
+        if (!std::isfinite(value.takeoffHeight_m)) {
+            error = "Command.takeoffHeight_m 必须为有限数";
+            return false;
+        }
         json waypoints = json::array();
         for (const auto& point : value.waypoints) {
+            if (!is_finite_geo_point(point)) {
+                error = "Command.waypoints 存在非有限坐标";
+                return false;
+            }
             waypoints.push_back(to_json(point));
         }
         out = json{{"commandId", value.commandId},
-                   {"type", std::string(magic_enum::enum_name(value.type))},
+                   {"type", std::string(type_name)},
                    {"takeoffHeight_m", value.takeoffHeight_m},
                    {"waypoints", std::move(waypoints)}}
                   .dump();
@@ -444,22 +520,38 @@ bool to_payload(const plane::common::Command& value, std::string& out, std::stri
 bool from_payload(const std::string& payload, plane::common::Command& out, std::string& error) {
     try {
         const json in = json::parse(payload);
-        out.commandId = in.at("commandId").get<std::string>();
-        if (!enum_from_string(in.at("type").get<std::string>(), out.type)) {
+        if (!in.is_object()) {
+            error = "Command 载荷必须为 JSON 对象";
+            return false;
+        }
+        plane::common::Command parsed;
+        parsed.commandId = in.at("commandId").get<std::string>();
+        if (!enum_from_string(in.at("type").get<std::string>(), parsed.type)) {
             error = "未知 CommandType";
             return false;
         }
-        if (out.type == plane::common::CommandType::SelfCheck && out.commandId.empty()) {
+        if (parsed.type == plane::common::CommandType::SelfCheck && parsed.commandId.empty()) {
             error = "SelfCheck 缺少 commandId";
             return false;
         }
-        out.takeoffHeight_m = in.value("takeoffHeight_m", 0.0F);
-        out.waypoints.clear();
-        for (const auto& item : in.value("waypoints", json::array())) {
-            plane::common::GeoPoint point;
-            geo_point_from_json(item, point);
-            out.waypoints.push_back(point);
+        if (!number_or_default<float>(in, "takeoffHeight_m", parsed.takeoffHeight_m, error, 0.0F)) {
+            return false;
         }
+        if (const auto wp_it = in.find("waypoints"); wp_it != in.end() && !wp_it->is_null()) {
+            if (!wp_it->is_array()) {
+                error = "Command.waypoints 必须为数组";
+                return false;
+            }
+            parsed.waypoints.reserve(wp_it->size());
+            for (const auto& item : *wp_it) {
+                plane::common::GeoPoint point;
+                if (!strict_waypoint_from_json(item, point, error)) {
+                    return false;
+                }
+                parsed.waypoints.push_back(point);
+            }
+        }
+        out = std::move(parsed);
         return true;
     } catch (const json::exception& e) {
         error = e.what();
@@ -495,6 +587,10 @@ bool from_payload(const std::string& payload, plane::common::SelfCheckResult& ou
 
 bool to_payload(const plane::common::SystemParam& value, std::string& out, std::string& error) {
     try {
+        if (!std::isfinite(value.safeHeight_m) || value.safeHeight_m <= 0.0) {
+            error = "SystemParam.safeHeight_m 必须为有限正数";
+            return false;
+        }
         out = json{{"safeHeight_m", value.safeHeight_m}}.dump();
         return true;
     } catch (const json::exception& e) {
@@ -506,7 +602,21 @@ bool to_payload(const plane::common::SystemParam& value, std::string& out, std::
 bool from_payload(const std::string& payload, plane::common::SystemParam& out, std::string& error) {
     try {
         const json in = json::parse(payload);
-        out.safeHeight_m = in.value("safeHeight_m", 0.0);
+        if (!in.is_object()) {
+            error = "SystemParam 载荷必须为 JSON 对象";
+            return false;
+        }
+        const auto item = in.find("safeHeight_m");
+        if (item == in.end() || !item->is_number()) {
+            error = "SystemParam 缺少有效 safeHeight_m";
+            return false;
+        }
+        const double safe_height_m = item->get<double>();
+        if (!std::isfinite(safe_height_m) || safe_height_m <= 0.0) {
+            error = "SystemParam.safeHeight_m 必须为有限正数";
+            return false;
+        }
+        out.safeHeight_m = safe_height_m;
         return true;
     } catch (const json::exception& e) {
         error = e.what();
@@ -598,24 +708,36 @@ bool to_payload(const plane::common::VehicleState& value, std::string& out, std:
 bool from_payload(const std::string& payload, plane::common::VehicleState& out, std::string& error) {
     try {
         const json in = json::parse(payload);
-        out.planeId = in.at("planeId").get<std::string>();
-        geo_point_from_json(in.at("geoPos"), out.geoPos);
-        if (in.contains("startPos")) {
-            geo_point_from_json(in.at("startPos"), out.startPos);
+        if (!in.is_object()) {
+            error = "VehicleState 载荷必须为 JSON 对象";
+            return false;
         }
-        out.roll_deg = number_or_default<float>(in, "roll_deg");
-        out.pitch_deg = number_or_default<float>(in, "pitch_deg");
-        out.yaw_deg = number_or_default<float>(in, "yaw_deg");
-        out.vn_m_s = number_or_default<float>(in, "vn_m_s");
-        out.ve_m_s = number_or_default<float>(in, "ve_m_s");
-        out.vd_m_s = number_or_default<float>(in, "vd_m_s");
-        out.airspeed_m_s = number_or_default<float>(in, "airspeed_m_s");
-        out.voltage_v = number_or_default<float>(in, "voltage_v");
-        out.flightMode = in.value("flightMode", std::string{});
-        out.fcLinkState = in.value("fcLinkState", std::string{});
-        out.inair = in.value("inair", false);
-        out.currentBehaviorTree = in.value("currentBehaviorTree", std::string{});
-        out.currentNode = in.value("currentNode", std::string{});
+        plane::common::VehicleState parsed;
+        parsed.planeId = in.at("planeId").get<std::string>();
+        if (!geo_point_from_json(in.at("geoPos"), parsed.geoPos, error)) {
+            return false;
+        }
+        if (const auto start_it = in.find("startPos"); start_it != in.end() && !start_it->is_null()) {
+            if (!geo_point_from_json(*start_it, parsed.startPos, error)) {
+                return false;
+            }
+        }
+        if (!number_or_default<float>(in, "roll_deg", parsed.roll_deg, error) ||
+            !number_or_default<float>(in, "pitch_deg", parsed.pitch_deg, error) ||
+            !number_or_default<float>(in, "yaw_deg", parsed.yaw_deg, error) ||
+            !number_or_default<float>(in, "vn_m_s", parsed.vn_m_s, error) ||
+            !number_or_default<float>(in, "ve_m_s", parsed.ve_m_s, error) ||
+            !number_or_default<float>(in, "vd_m_s", parsed.vd_m_s, error) ||
+            !number_or_default<float>(in, "airspeed_m_s", parsed.airspeed_m_s, error) ||
+            !number_or_default<float>(in, "voltage_v", parsed.voltage_v, error)) {
+            return false;
+        }
+        parsed.flightMode = in.value("flightMode", std::string{});
+        parsed.fcLinkState = in.value("fcLinkState", std::string{});
+        parsed.inair = in.value("inair", false);
+        parsed.currentBehaviorTree = in.value("currentBehaviorTree", std::string{});
+        parsed.currentNode = in.value("currentNode", std::string{});
+        out = std::move(parsed);
         return true;
     } catch (const json::exception& e) {
         error = e.what();
@@ -625,8 +747,13 @@ bool from_payload(const std::string& payload, plane::common::VehicleState& out, 
 
 bool to_payload(const plane::common::TaskState& value, std::string& out, std::string& error) {
     try {
+        const std::string_view status_name = magic_enum::enum_name(value.status);
+        if (status_name.empty()) {
+            error = "未知 TaskStatus";
+            return false;
+        }
         out = json{{"taskId", value.taskId},
-                   {"status", std::string(magic_enum::enum_name(value.status))},
+                   {"status", std::string(status_name)},
                    {"currentBehaviorTree", value.currentBehaviorTree},
                    {"currentNode", value.currentNode}}
                   .dump();
@@ -639,8 +766,13 @@ bool to_payload(const plane::common::TaskState& value, std::string& out, std::st
 
 bool to_payload(const plane::common::MidcourseState& value, std::string& out, std::string& error) {
     try {
+        constexpr std::size_t kMaxMidcourseTrajectoryPoints = 64;
         if (value.trajectory_point_count != value.trajectory_points.size()) {
             error = "MidcourseState.trajectory_point_count 与 trajectory_points 数量不一致";
+            return false;
+        }
+        if (value.trajectory_points.size() > kMaxMidcourseTrajectoryPoints) {
+            error = "MidcourseState.trajectory_points 数量超过上限 64";
             return false;
         }
         json points = json::array();
@@ -745,9 +877,10 @@ bool from_payload(const std::string& payload, plane::common::MidcourseState& out
         std::uint64_t seq = 0;
         std::uint64_t trajectory_id = 0;
         std::uint64_t point_count = 0;
+        constexpr std::uint64_t kMaxMidcourseTrajectoryPoints = 64;
         if (!read_uint("seq", std::numeric_limits<std::uint32_t>::max(), seq) ||
             !read_uint("trajectory_id", std::numeric_limits<std::uint32_t>::max(), trajectory_id) ||
-            !read_uint("trajectory_point_count", std::numeric_limits<std::uint16_t>::max(), point_count)) {
+            !read_uint("trajectory_point_count", kMaxMidcourseTrajectoryPoints, point_count)) {
             return false;
         }
         value.seq = static_cast<std::uint32_t>(seq);
@@ -760,8 +893,10 @@ bool from_payload(const std::string& payload, plane::common::MidcourseState& out
             error = "MidcourseState.ned_origin 与 handover_geo 必须为对象";
             return false;
         }
-        geo_point_from_json(ned_origin, value.ned_origin);
-        geo_point_from_json(handover_geo, value.handover_geo);
+        if (!geo_point_from_json(ned_origin, value.ned_origin, error) ||
+            !geo_point_from_json(handover_geo, value.handover_geo, error)) {
+            return false;
+        }
 
         if (!read_finite(in, "target_age_s", value.target_age_s) ||
             !read_vec3(in.at("handover_vel_ned_m_s"), "handover_vel_ned_m_s", value.handover_vel_ned_m_s) ||
@@ -802,9 +937,15 @@ bool from_payload(const std::string& payload, plane::common::MidcourseState& out
             if (!read_finite(item, "t_s", t_s) || !read_vec3(item.at("pos_ned_m"), "pos_ned_m", pos)) {
                 return false;
             }
-            value.trajectory_points.push_back(plane::common::TrajectoryPoint{
-                static_cast<float>(t_s),
-                {static_cast<float>(pos[0]), static_cast<float>(pos[1]), static_cast<float>(pos[2])}});
+            const float tf = static_cast<float>(t_s);
+            const float px = static_cast<float>(pos[0]);
+            const float py = static_cast<float>(pos[1]);
+            const float pz = static_cast<float>(pos[2]);
+            if (!std::isfinite(tf) || !std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
+                error = "MidcourseState.trajectory_points 窄化后超出有限浮点范围";
+                return false;
+            }
+            value.trajectory_points.push_back(plane::common::TrajectoryPoint{tf, {px, py, pz}});
         }
         out = std::move(value);
         return true;
@@ -814,25 +955,42 @@ bool from_payload(const std::string& payload, plane::common::MidcourseState& out
     }
 }
 
-std::string encode_envelope(const plane::common::Message& message) {
-    const json envelope{{"senderId", message.senderId},
-                        {"messageId", message.messageId},
-                        {"type", message_type_to_string(message.type)},
-                        {"payload", message.payload}};
-    return envelope.dump();
+bool encode_envelope(const plane::common::Message& message, std::string& out, std::string& error) {
+    const std::string type_name = message_type_to_string(message.type);
+    if (type_name.empty()) {
+        error = "未知 MessageType";
+        return false;
+    }
+    try {
+        const json envelope{{"senderId", message.senderId},
+                            {"messageId", message.messageId},
+                            {"type", type_name},
+                            {"payload", message.payload}};
+        out = envelope.dump();
+        return true;
+    } catch (const json::exception& e) {
+        error = e.what();
+        return false;
+    }
 }
 
 bool decode_envelope(const std::string& wire, plane::common::Message& out, std::string& error) {
     try {
         const json envelope = json::parse(wire);
-        out.senderId = envelope.at("senderId").get<std::string>();
-        out.messageId = envelope.at("messageId").get<std::string>();
+        if (!envelope.is_object()) {
+            error = "信封必须为 JSON 对象";
+            return false;
+        }
+        plane::common::Message parsed;
+        parsed.senderId = envelope.at("senderId").get<std::string>();
+        parsed.messageId = envelope.at("messageId").get<std::string>();
         const std::string type_name = envelope.at("type").get<std::string>();
-        if (!message_type_from_string(type_name, out.type)) {
+        if (!message_type_from_string(type_name, parsed.type)) {
             error = "未知 MessageType: " + type_name;
             return false;
         }
-        out.payload = envelope.at("payload").get<std::string>();
+        parsed.payload = envelope.at("payload").get<std::string>();
+        out = std::move(parsed);
         return true;
     } catch (const json::exception& e) {
         error = e.what();

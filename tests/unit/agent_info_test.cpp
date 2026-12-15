@@ -287,6 +287,12 @@ int main() {
     wait_count(1);  // 没有 GCS token 时，启动仍主动上报。
     quiet(1);
 
+    auto encode_wire = [&](const Message& message) {
+        std::string wire;
+        std::string encode_error;
+        require(encode_envelope(message, wire, encode_error), "编码信封失败: " + encode_error);
+        return wire;
+    };
     const std::string command_topic = "sendToPlane/" + config.plane_id;
     auto send_and_wait_for_ack = [&](const plane::common::Message& message) {
         std::size_t previous_count;
@@ -294,7 +300,7 @@ int main() {
             std::lock_guard<std::mutex> lock(mutex);
             previous_count = ack_ids.size();
         }
-        require(observer.put(command_topic, encode_envelope(message), error), error);
+        require(observer.put(command_topic, encode_wire(message), error), error);
         std::unique_lock<std::mutex> lock(mutex);
         require(changed.wait_for(lock, std::chrono::seconds(4), [&]() {
                     return ack_ids.size() > previous_count && ack_ids.back() == message.messageId;
@@ -342,10 +348,10 @@ int main() {
 
     const Message self_check{"check-station", "self-check", MessageType::Command,
                              R"({"commandId":"check-1","type":"SelfCheck"})"};
-    require(observer.put("sendToAll", encode_envelope(self_check), error), error);
+    require(observer.put("sendToAll", encode_wire(self_check), error), error);
     require(observer.put(command_topic,
-                         encode_envelope({"check-station", "bad-self-check", MessageType::Command,
-                                          R"({"commandId":"","type":"SelfCheck"})"}), error),
+                         encode_wire({"check-station", "bad-self-check", MessageType::Command,
+                                      R"({"commandId":"","type":"SelfCheck"})"}), error),
             error);
     send_and_wait_for_ack(self_check);
     send_and_wait_for_ack(self_check);
@@ -430,15 +436,15 @@ int main() {
 
     const Message zero_pitch{"pod-station", "zero-pitch", MessageType::PodCommand, R"({"type":"ZeroPitch"})"};
     const Message zero_yaw{"pod-station", "zero-yaw", MessageType::PodCommand, R"({"type":"ZeroYaw"})"};
-    require(observer.put("sendToAll", encode_envelope(zero_pitch), error), error);
-    require(observer.put("sendToPlane/other-plane", encode_envelope(zero_yaw), error), error);
+    require(observer.put("sendToAll", encode_wire(zero_pitch), error), error);
+    require(observer.put("sendToPlane/other-plane", encode_wire(zero_yaw), error), error);
     require(observer.put(command_topic,
-                         encode_envelope({"pod-station", "bad-angle", MessageType::PodCommand,
-                                          R"({"type":"SetAngles","pitch_deg":3})"}), error),
+                         encode_wire({"pod-station", "bad-angle", MessageType::PodCommand,
+                                      R"({"type":"SetAngles","pitch_deg":3})"}), error),
             error);
     require(observer.put(command_topic,
-                         encode_envelope({"pod-station", "bad-target", MessageType::PodCommand,
-                                          R"({"type":"LockClickTarget","targetX":0.5,"targetY":false})"}),
+                         encode_wire({"pod-station", "bad-target", MessageType::PodCommand,
+                                      R"({"type":"LockClickTarget","targetX":0.5,"targetY":false})"}),
                          error),
             error);
     send_and_wait_for_ack(zero_pitch);
@@ -464,7 +470,7 @@ int main() {
     auto publish_rate = [&](const std::string& id, double pitch, double yaw) {
         Message message{"pod-station", id, MessageType::PodCommand, {}};
         require(to_payload(PodCommand{PodCommandType::SetRate, pitch, yaw}, message.payload, error), error);
-        require(observer.put(command_topic, encode_envelope(message), error), error);
+        require(observer.put(command_topic, encode_wire(message), error), error);
     };
     const auto before_rate = std::chrono::steady_clock::now();
     publish_rate("rate", 2.5, -3.5);
@@ -551,9 +557,8 @@ int main() {
     auto declare_reply = [&](ZenohTransport& transport, const std::string& agent_id, const Message& message) {
         require(transport.declare_queryable(
                     agent_query_key(agent_id),
-                    [message](const std::string&, std::string& wire, std::string&) {
-                        wire = encode_envelope(message);
-                        return true;
+                    [message](const std::string&, std::string& wire, std::string& query_error) {
+                        return encode_envelope(message, wire, query_error);
                     },
                     error),
                 error);
@@ -589,7 +594,7 @@ int main() {
                     }),
                     "地面站未收到机载 AgentInfo");
         }
-        require(station.put("sendToAll", encode_envelope(message), error), error);
+        require(station.put("sendToAll", encode_wire(message), error), error);
     };
     auto wait_received = [&](std::size_t count, const AgentInfo& expected) {
         std::unique_lock<std::mutex> lock(mutex);
@@ -616,7 +621,7 @@ int main() {
             "机载查询地面站信息失败");
     Message invalid = agent_message(b_info, "wrong-sender");
     invalid.senderId = "unknown-station";
-    require(station_b.put("sendToAll", encode_envelope(invalid), error), error);
+    require(station_b.put("sendToAll", encode_wire(invalid), error), error);
     quiet(3);
     {
         std::lock_guard<std::mutex> lock(mutex);

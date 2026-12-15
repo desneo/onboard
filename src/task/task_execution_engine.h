@@ -54,18 +54,27 @@ class TaskExecutionEngine final : public plane::core::IModule,
     std::optional<plane::common::MidcourseState> midcourse_state() const override;
 
    private:
+    struct ExecutionSnapshot {
+        std::uint64_t execution_id = 0;
+        bool is_task_tree = false;
+        bool is_self_check = false;
+        plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::Midcourse;
+        std::string tree_name;
+        std::string current_node;
+    };
+
     BT::Tree build_command_tree(const std::vector<std::string>& node_names);
     BT::Tree build_task_tree(const std::vector<std::string>& node_names);
-    /// 在持锁状态下装载并启动一棵树（供任务/指令共用）。
-    void launch_tree(std::uint64_t execution_id, BT::Tree tree, const std::string& tree_name,
-                     const std::string& tree_structure);
+    /// 在持有 lifecycle_mutex_ 与 mutex_ 的状态下装载并启动一棵树（供任务/指令共用）。
+    void launch_tree_locked(std::uint64_t execution_id, BT::Tree tree, const std::string& tree_name,
+                            const std::string& tree_structure);
     void tick_loop();
-    void publish_progress(const std::string& node);
-    void finish(plane::common::TaskStatus status, const std::string& detail);
-    bool is_self_check_tree() const;
-    bool stop_control(bool acknowledge_takeover, bool restore_self_check);
-    void halt_tree(bool restore_self_check = false);
-    void cleanup_control();
+    void publish_progress(const ExecutionSnapshot& snapshot, const std::string& node);
+    void finish(const ExecutionSnapshot& snapshot, plane::common::TaskStatus status, const std::string& detail);
+    bool is_self_check_tree_locked() const;
+    bool stop_control_locked(bool acknowledge_takeover, bool restore_self_check);
+    void halt_tree_locked(bool restore_self_check = false);
+    void cleanup_control_for(bool is_task_tree, plane::core::AntiUavGuidanceMode guidance_mode);
     void cancel_target_requirement();
 
     plane::core::EventBus& event_bus_;
@@ -78,20 +87,24 @@ class TaskExecutionEngine final : public plane::core::IModule,
     E2eController e2e_controller_;
     MidcourseController midcourse_controller_;
 
+    // lifecycle_mutex_ 仅串行化 start/start_command/abort/stop，tick_loop 绝不获取该锁。
+    std::mutex lifecycle_mutex_;
     std::mutex mutex_;
-    BT::Tree tree_;
     std::uint64_t execution_id_ = 0;
     bool tree_ready_ = false;
+    bool control_cleaned_ = true;
     bool is_task_tree_ = false;  ///< 当前树是否为任务树
     plane::core::AntiUavGuidanceMode active_guidance_mode_ =
         plane::core::AntiUavGuidanceMode::Midcourse;  ///< 当前反无任务树生效的制导分支
     std::string current_node_;
     std::string current_tree_name_;
+    // 上下文与 ticking_ 声明在 tree_ 之前，保证节点析构时仍有效。
     CommandContext command_context_;
     SuicideTaskContext task_context_;
-    std::thread tick_thread_;
     std::atomic<bool> ticking_{false};
     std::atomic<bool> target_requirement_active_{false};
+    BT::Tree tree_;
+    std::thread tick_thread_;
 };
 
 }  // namespace plane::task

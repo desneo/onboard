@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <csignal>
+#include <cstdio>
+#include <exception>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -34,9 +36,30 @@ volatile std::sig_atomic_t g_stop_requested = 0;
 
 void handle_stop_signal(int) { g_stop_requested = 1; }
 
+void install_signal_handlers() {
+    std::signal(SIGPIPE, SIG_IGN);
+    struct sigaction action {};
+    action.sa_handler = handle_stop_signal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    sigaction(SIGINT, &action, nullptr);
+    sigaction(SIGTERM, &action, nullptr);
+}
+
+bool init_logging_safe(const plane::core::LogOptions& options) {
+    try {
+        plane::core::init_logging(options);
+        return true;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "初始化日志系统失败: log_dir=%s 原因=%s\n", options.log_dir.c_str(), error.what());
+        return false;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    install_signal_handlers();
     const std::string config_path = "config/plane.ini";
     plane::core::set_project_log_pattern();
     plane::core::LogOptions log_options;
@@ -51,7 +74,9 @@ int main(int argc, char** argv) {
     }
 
     plane::core::AppConfig config;
-    plane::core::init_logging(log_options);
+    if (!init_logging_safe(log_options)) {
+        return 1;
+    }
 
     if (!plane::core::load_config(config_path, config)) {
         plane::core::shutdown_logging();
@@ -64,7 +89,9 @@ int main(int argc, char** argv) {
         log_options.flush_interval_ms = config.log_flush_interval_ms;
         log_options.level = config.log_level;
         plane::core::shutdown_logging();
-        plane::core::init_logging(log_options);
+        if (!init_logging_safe(log_options)) {
+            return 1;
+        }
     }
 
     const plane::core::BuildInfo build_info = plane::core::current_build_info();
@@ -116,8 +143,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::signal(SIGINT, handle_stop_signal);
-    std::signal(SIGTERM, handle_stop_signal);
     SPDLOG_INFO("系统运行中，Ctrl+C 退出");
     while (g_stop_requested == 0 && !plane::core::fatal_requested()) {
         log_level_watcher.wait_for_change(std::chrono::milliseconds(100));

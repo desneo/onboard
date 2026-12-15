@@ -198,7 +198,8 @@ cd /home/firefly/plane
 
 ### 4.1 核心回归
 
-- `zenoh_liveliness`：在本机关闭组播和 gossip，使用两个互相拨号的机载 peer 和一个地面站 peer 验证 TCP 单播收发、`AgentInfo` 查询、退出下线和重连上线。
+- `runtime_event_bus_lifecycle`、`flight_control_async_wait` 与 `flight_action_nodes`：验证 `Runtime` 逆序停机/释放/析构与 `init`/`start` 半失败精确回滚、`EventBus::ScopedSubscription` 跨线程并发退订排空与同线程自退订无死锁、`AsyncWaitHub` 重复回调幂等/回调丢弃唤醒/`notify_all` 中断唤醒与超时、以及 `Arm`/`Disarm`/`Takeoff`/`Land`/`RTL` 断链保持运行与重连判败、多航点 `Waypoint` 正常完成。构建支持可选 `-DPLANE_ENABLE_SANITIZER=OFF|address|undefined|thread`（默认 `OFF`），开启后可对并发与生命周期单测做内存/未定义行为/数据竞争回归。
+- `zenoh_liveliness`：在本机关闭组播和 gossip，使用两个互相拨号的机载 peer 和一个地面站 peer 验证 TCP 单播收发、`AgentInfo` 查询、退出下线、重连上线以及并发 `put`/`close` 安全性。
   默认运行包包含 `config/zenoh.json5`（由 `plane.ini` 的 `zenoh_config_file` 加载），`transport/unicast/open_timeout` 为 `2000` 毫秒；机群预置生成 `zenoh_connect`，原生配置默认开启组播发现和 gossip。
   在一号机验证 `AgentInfo` 上报与查询、正常停止耗时，确认未触发停止脚本的强制结束；部署工具按最新运行中的上下线事件验证在线状态。
 - `state_store_quiet` 与 `serialization_vehicle_state`：连续状态更新发布内部事件并更新缓存但不产生日志；`inair` 默认为 `false`、`true`/`false` 往返一致、缺字段时覆盖旧值为 `false`，拒绝数字、字符串、`null`、数组和对象值。

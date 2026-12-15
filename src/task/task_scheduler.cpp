@@ -28,30 +28,44 @@ bool TaskScheduler::start() {
     using ReceivedCommand = ReceivedControl<plane::common::Command>;
     {
         std::lock_guard<std::mutex> lock(dispatch_mutex_);
+        if (running_) {
+            return true;
+        }
         running_ = true;
     }
-    event_bus_.subscribe<ReceivedTask>(
-        plane::communication::events::kTaskInfoReceived,
-        [this](const ReceivedTask& request) { on_task_info(request.value, request.received_at); });
-    event_bus_.subscribe<ReceivedCommand>(
-        plane::communication::events::kCommandReceived,
-        [this](const ReceivedCommand& request) { on_command(request.value, request.received_at); });
-    event_bus_.subscribe<plane::flight_control::ManualTakeoverEvent>(
-        plane::flight_control::events::kManualTakeover,
-        [this](const plane::flight_control::ManualTakeoverEvent& event) { on_manual_takeover(event); });
-    event_bus_.subscribe<TaskEngineResult>(events::kEngineResult,
-                                           [this](const TaskEngineResult& result) { on_engine_result(result); });
-    event_bus_.subscribe<TaskProgress>(events::kExecutionProgress,
-                                       [this](const TaskProgress& progress) { on_execution_progress(progress); });
+    if (subscriptions_.empty()) {
+        subscriptions_.push_back(event_bus_.subscribe_scoped<ReceivedTask>(
+            plane::communication::events::kTaskInfoReceived,
+            [this](const ReceivedTask& request) { on_task_info(request.value, request.received_at); }));
+        subscriptions_.push_back(event_bus_.subscribe_scoped<ReceivedCommand>(
+            plane::communication::events::kCommandReceived,
+            [this](const ReceivedCommand& request) { on_command(request.value, request.received_at); }));
+        subscriptions_.push_back(event_bus_.subscribe_scoped<plane::flight_control::ManualTakeoverEvent>(
+            plane::flight_control::events::kManualTakeover,
+            [this](const plane::flight_control::ManualTakeoverEvent& event) { on_manual_takeover(event); }));
+        subscriptions_.push_back(event_bus_.subscribe_scoped<TaskEngineResult>(
+            events::kEngineResult, [this](const TaskEngineResult& result) { on_engine_result(result); }));
+        subscriptions_.push_back(event_bus_.subscribe_scoped<TaskProgress>(
+            events::kExecutionProgress, [this](const TaskProgress& progress) { on_execution_progress(progress); }));
+    }
     SPDLOG_INFO("模块启动完成: {}", name());
     return true;
 }
 
 void TaskScheduler::stop() {
-    std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
-    running_ = false;
-    std::lock_guard<std::mutex> lock(mutex_);
-    clear_control_locked();
+    {
+        std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+        running_ = false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        clear_control_locked();
+    }
+    // 必须在释放内部互斥锁后退订，排空在途 EventBus 回调并防止 AB-BA 死锁。
+    subscriptions_.clear();
+    {
+        std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
+        communication_ = nullptr;
+    }
 }
 
 void TaskScheduler::release() {}
@@ -137,7 +151,9 @@ void TaskScheduler::report_finished(ControlSnapshot snapshot, plane::common::Tas
     detail += "，" + reason;
     SPDLOG_INFO("{}", detail);
     // 结束摘要需要立即可见，不等待普通日志的定时刷新。
-    spdlog::default_logger()->flush();
+    if (auto logger = spdlog::default_logger()) {
+        logger->flush();
+    }
     send_alert(detail, task ? "task_finished" : "command_finished");
     if (task) {
         snapshot.task_state.status = status;
@@ -165,6 +181,9 @@ void TaskScheduler::report_rejected_command(const plane::common::Command& comman
 
 void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTime received_at) {
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+    if (!running_) {
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (control_ == ControlKind::SelfCheck) {
@@ -183,6 +202,10 @@ void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTim
         if (prepare_control(received_at, "收到任务停止请求")) {
             SPDLOG_INFO("任务中止: taskId={}", task.taskId);
         }
+        return;
+    }
+    if (task.taskAction != plane::common::TaskAction::Start) {
+        SPDLOG_WARN("忽略未知任务动作: taskId={}", task.taskId);
         return;
     }
 

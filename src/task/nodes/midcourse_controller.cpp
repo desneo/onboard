@@ -198,19 +198,50 @@ struct MidcourseController::Impl {
         return config.anti_uav_guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseE2e;
     }
 
+    void sync_target_filter(bool accepting, const std::string& track_id, std::int64_t last_ts_ms,
+                            bool clear_queue = false) {
+        std::lock_guard<std::mutex> lock(target_mutex);
+        target_accepting = accepting;
+        target_track_id = track_id;
+        target_last_ts_ms = last_ts_ms;
+        if (clear_queue) {
+            pending_targets.clear();
+        }
+    }
+
+    void set_latest_state(std::optional<plane::common::MidcourseState> value) {
+        std::lock_guard<std::mutex> lock(telemetry_mutex);
+        latest_state = std::move(value);
+    }
+
+    static bool valid_geo_point(const plane::common::GeoPoint& point) {
+        return std::isfinite(point.latitude) && std::isfinite(point.longitude) && std::isfinite(point.height) &&
+               std::isfinite(point.altitude) && point.latitude >= -90.0 && point.latitude <= 90.0 &&
+               point.longitude >= -180.0 && point.longitude <= 180.0;
+    }
+
     void on_target(const plane::common::GcsTarget& target) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!session || locked_track_id.empty() || target.trackId != locked_track_id ||
-            target.timestamp_ms <= last_measurement_timestamp_ms) {
+        std::lock_guard<std::mutex> lock(target_mutex);
+        if (!target_accepting || target_track_id.empty() || target.trackId != target_track_id ||
+            target.timestamp_ms <= target_last_ts_ms) {
             return;
+        }
+        constexpr std::size_t kMaxPendingTargets = 256;
+        if (pending_targets.size() >= kMaxPendingTargets) {
+            pending_targets.erase(pending_targets.begin());
         }
         pending_targets.push_back(target);
     }
 
     bool flush_pending_targets_locked(std::string& error) {
-        std::sort(pending_targets.begin(), pending_targets.end(),
+        std::vector<plane::common::GcsTarget> batch;
+        {
+            std::lock_guard<std::mutex> lock(target_mutex);
+            batch.swap(pending_targets);
+        }
+        std::sort(batch.begin(), batch.end(),
                   [](const auto& first, const auto& second) { return first.timestamp_ms < second.timestamp_ms; });
-        for (const auto& target : pending_targets) {
+        for (const auto& target : batch) {
             if (target.timestamp_ms <= last_measurement_timestamp_ms) continue;
             const plane::common::TargetMeasurement measurement{target.geoPos, target.timestamp_ms};
             SPDLOG_INFO("中制导算法 MidcourseAlgorithm::updateTarget 输入: measurement={}",
@@ -220,17 +251,17 @@ struct MidcourseController::Impl {
             SPDLOG_INFO("中制导算法 MidcourseAlgorithm::updateTarget 输出: 返回值={} error={}", updated, error);
             if (!updated) {
                 error = "中制导 updateTarget 失败: " + error;
-                pending_targets.clear();
+                sync_target_filter(false, {}, 0, /*clear_queue=*/true);
                 return false;
             }
             last_measurement_timestamp_ms = target.timestamp_ms;
+            sync_target_filter(true, locked_track_id, last_measurement_timestamp_ms);
             if (!target_update_logged) {
                 target_update_logged = true;
                 SPDLOG_INFO("中制导算法首次增量量测更新: trackId={} timestamp_ms={}", target.trackId,
                             target.timestamp_ms);
             }
         }
-        pending_targets.clear();
         return true;
     }
 
@@ -376,6 +407,10 @@ struct MidcourseController::Impl {
             measurements.push_back({target.geoPos, target.timestamp_ms});
         }
         const plane::common::VehicleState own = state_store.own_state();
+        if (!valid_geo_point(own.startPos)) {
+            error = "中制导初始化参考原点 startPos 非法";
+            return false;
+        }
         if (!check_target_timeout_locked(error)) {
             return false;
         }
@@ -394,6 +429,7 @@ struct MidcourseController::Impl {
             return false;
         }
         last_measurement_timestamp_ms = init_history.back().timestamp_ms;
+        sync_target_filter(true, locked_track_id, last_measurement_timestamp_ms);
         initialized = true;
         if (*seeker_type == plane::common::SeekerType::TwoAxisGimbal) {
             camera_control.begin_task_gimbal_control();
@@ -444,12 +480,15 @@ struct MidcourseController::Impl {
         }
         plane::common::TwoAxisGimbalState state;
         if (const auto raw = camera_control.gimbal_state()) {
-            state.az_rad = raw->yaw_deg * kDegToRad;
-            state.el_rad = raw->pitch_deg * kDegToRad;
-            state.az_rate_rad_s = raw->yaw_rate_deg_s * kDegToRad;
-            state.el_rate_rad_s = raw->pitch_rate_deg_s * kDegToRad;
-            state.timestamp_ms = raw->timestamp_ms;
-            state.valid = true;
+            if (std::isfinite(raw->yaw_deg) && std::isfinite(raw->pitch_deg) &&
+                std::isfinite(raw->yaw_rate_deg_s) && std::isfinite(raw->pitch_rate_deg_s)) {
+                state.az_rad = raw->yaw_deg * kDegToRad;
+                state.el_rad = raw->pitch_deg * kDegToRad;
+                state.az_rate_rad_s = raw->yaw_rate_deg_s * kDegToRad;
+                state.el_rate_rad_s = raw->pitch_rate_deg_s * kDegToRad;
+                state.timestamp_ms = raw->timestamp_ms;
+                state.valid = true;
+            }
         }
 
         plane::common::TwoAxisGimbalCommand output;
@@ -529,7 +568,7 @@ struct MidcourseController::Impl {
         plane::algorithm::MidcourseTelemetry telemetry;
         std::string telemetry_error;
         if (session->algorithm.getTelemetry(telemetry, telemetry_error)) {
-            latest_state = to_midcourse_state(telemetry);
+            set_latest_state(to_midcourse_state(telemetry));
             return;
         }
         auto& last_warn_ms = session->last_telemetry_warn_ms;
@@ -547,9 +586,11 @@ struct MidcourseController::Impl {
     plane::camera::CameraControlApi& camera_control;
     E2eHandoverHooks e2e_hooks;
     mutable std::mutex mutex;
-    bool subscribed = false;
+    mutable std::mutex target_mutex;
+    mutable std::mutex telemetry_mutex;
     bool initialized = false;
     bool e2e_prewarm_started = false;
+    bool handed_over_to_e2e = false;
     bool target_update_logged = false;
     bool task_auto_lock_requested = false;
     bool task_gimbal_control_started = false;
@@ -560,11 +601,15 @@ struct MidcourseController::Impl {
     std::uint64_t target_revision = 0;
     std::int64_t last_progress_log_ms = 0;
     std::int64_t last_measurement_timestamp_ms = 0;
+    bool target_accepting = false;
+    std::string target_track_id;
+    std::int64_t target_last_ts_ms = 0;
     std::vector<plane::common::GcsTarget> pending_targets;
     std::optional<plane::common::SeekerType> seeker_type;
     bool seeker_initialized = false;
     std::optional<AlgorithmSession> session;
     std::optional<plane::common::MidcourseState> latest_state;
+    plane::core::EventBus::ScopedSubscription target_sub;
 };
 
 MidcourseController::MidcourseController(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
@@ -575,17 +620,23 @@ MidcourseController::MidcourseController(plane::core::EventBus& event_bus, const
     : impl_(std::make_unique<Impl>(event_bus, config, flight_control, state_store, target_store, camera_control,
                                    std::move(e2e_hooks))) {}
 
-MidcourseController::~MidcourseController() { stop(); }
+MidcourseController::~MidcourseController() { shutdown(); }
 
 void MidcourseController::start() {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (impl_->subscribed) {
+    if (!impl_ || impl_->target_sub) {
         return;
     }
-    impl_->event_bus.subscribe<plane::common::GcsTarget>(
+    impl_->target_sub = impl_->event_bus.subscribe_scoped<plane::common::GcsTarget>(
         plane::communication::events::kGcsTargetReceived,
         [impl = impl_.get()](const plane::common::GcsTarget& target) { impl->on_target(target); });
-    impl_->subscribed = true;
+}
+
+void MidcourseController::shutdown() {
+    if (!impl_) {
+        return;
+    }
+    impl_->target_sub.reset();
+    stop();
 }
 
 bool MidcourseController::begin(const std::string& requested_track_id,
@@ -607,19 +658,20 @@ bool MidcourseController::begin(const std::string& requested_track_id,
     impl_->end_task_gimbal_control_locked();
     impl_->initialized = false;
     impl_->e2e_prewarm_started = false;
+    impl_->handed_over_to_e2e = false;
     impl_->target_update_logged = false;
     impl_->task_auto_lock_requested = false;
     impl_->task_gimbal_manual_override = false;
     impl_->requested_track_id = requested_track_id;
     impl_->locked_track_id.clear();
-    impl_->pending_targets.clear();
     impl_->target_revision = target_history_start_revision;
     impl_->start_ms = plane::core::now_ms();
     impl_->last_progress_log_ms = impl_->start_ms - kProgressLogIntervalMs;
     impl_->last_measurement_timestamp_ms = 0;
+    impl_->sync_target_filter(false, {}, 0, /*clear_queue=*/true);
     impl_->seeker_type.reset();
     impl_->seeker_initialized = false;
-    impl_->latest_state.reset();
+    impl_->set_latest_state(std::nullopt);
     impl_->session.emplace();
     SPDLOG_INFO(
         "中制导会话启动: requested_track_id={} target_history_start_revision={} target_history_size={} "
@@ -639,7 +691,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     if (impl_->uses_e2e_terminal() && impl_->e2e_prewarm_started && impl_->e2e_hooks.poll_healthy) {
         std::string prewarm_error;
         if (!impl_->e2e_hooks.poll_healthy(prewarm_error)) {
-            impl_->latest_state.reset();
+            impl_->set_latest_state(std::nullopt);
             error = prewarm_error.empty() ? "E2E 后台预热会话异常失败" : prewarm_error;
             return TickResult::Failure;
         }
@@ -684,8 +736,15 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
 
     const plane::common::VehicleState own = impl_->state_store.own_state();
     if (!std::isfinite(static_cast<double>(own.yaw_deg))) {
-        impl_->latest_state.reset();
+        impl_->set_latest_state(std::nullopt);
         error = "中制导本机实际航向 yaw_deg 必须为有限数";
+        return TickResult::Failure;
+    }
+    if (!Impl::valid_geo_point(own.geoPos) || !Impl::valid_geo_point(own.startPos) ||
+        !std::isfinite(static_cast<double>(own.vn_m_s)) || !std::isfinite(static_cast<double>(own.ve_m_s)) ||
+        !std::isfinite(static_cast<double>(own.vd_m_s))) {
+        impl_->set_latest_state(std::nullopt);
+        error = "中制导本机遥测位置或速度必须为有限数";
         return TickResult::Failure;
     }
     const bool uses_two_axis_gimbal =
@@ -695,7 +754,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         static_cast<double>(own.yaw_deg) * kDegToRad,
         uses_two_axis_gimbal ? body_to_ned_quaternion(own) : std::nullopt};
     if (!impl_->check_target_timeout_locked(error)) {
-        impl_->latest_state.reset();
+        impl_->set_latest_state(std::nullopt);
         return TickResult::Failure;
     }
     plane::algorithm::MidcourseOutput output;
@@ -728,7 +787,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         last_update_log_ms = now;
     }
     if (!updated) {
-        impl_->latest_state.reset();
+        impl_->set_latest_state(std::nullopt);
         error = "中制导 update 失败: " + error;
         return TickResult::Failure;
     }
@@ -738,7 +797,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         SPDLOG_INFO("中制导已请求导引头自动锁定");
     }
     if (!impl_->check_target_timeout_locked(error)) {
-        impl_->latest_state.reset();
+        impl_->set_latest_state(std::nullopt);
         return TickResult::Failure;
     }
     const auto* velocity = std::get_if<plane::common::VelocityCommand>(&output.command.value);
@@ -754,7 +813,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
         } else if (velocity->yaw.mode == plane::common::YawMode::None) {
             command.yaw_deg = static_cast<double>(own.yaw_deg);
         } else {
-            impl_->latest_state.reset();
+            impl_->set_latest_state(std::nullopt);
             error = "中制导速度控制不支持角速度航向约束模式";
             return TickResult::Failure;
         }
@@ -762,12 +821,12 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     } else if (output.command.mode == plane::common::ControlMode::Attitude && attitude) {
         sent = impl_->flight_control.set_attitude(*attitude, error);
     } else {
-        impl_->latest_state.reset();
+        impl_->set_latest_state(std::nullopt);
         error = "中制导算法输出模式与指令类型不一致";
         return TickResult::Failure;
     }
     if (!sent) {
-        impl_->latest_state.reset();
+        impl_->set_latest_state(std::nullopt);
         error = "中制导飞控指令执行失败: " + error;
         return TickResult::Failure;
     }
@@ -788,7 +847,8 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
                     "prewarm_elapsed_ms={}",
                     handover_signal_name, prewarm_elapsed_ms);
                 impl_->end_task_gimbal_control_locked();
-                impl_->latest_state.reset();
+                impl_->set_latest_state(std::nullopt);
+                impl_->handed_over_to_e2e = true;
                 if (impl_->e2e_hooks.handoff_auto_lock) {
                     impl_->e2e_hooks.handoff_auto_lock(impl_->task_auto_lock_requested);
                 }
@@ -822,7 +882,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
             if (terminal_ready && impl_->config.terminal_guidance_enter_on_handover) {
                 SPDLOG_INFO("中末制导交班条件满足: {}=true ready=true state=NotStarted", handover_signal_name);
                 impl_->end_task_gimbal_control_locked();
-                impl_->latest_state.reset();
+                impl_->set_latest_state(std::nullopt);
                 impl_->flight_control.release_offboard_setpoints();
                 if (!impl_->flight_control.start_terminal_guidance(status->link_generation, error)) {
                     error = "末制导 Start 下发失败: " + error;
@@ -851,7 +911,7 @@ MidcourseController::TickResult MidcourseController::tick(std::string& error) {
     }
     impl_->update_gimbal_locked(vehicle, now);
     if (!impl_->flush_pending_targets_locked(error)) {
-        impl_->latest_state.reset();
+        impl_->set_latest_state(std::nullopt);
         return TickResult::Failure;
     }
     return TickResult::Running;
@@ -861,27 +921,37 @@ void MidcourseController::stop() {
     if (!impl_) {
         return;
     }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->end_task_gimbal_control_locked();
-    impl_->initialized = false;
-    impl_->e2e_prewarm_started = false;
-    impl_->target_update_logged = false;
-    impl_->requested_track_id.clear();
-    impl_->locked_track_id.clear();
-    impl_->pending_targets.clear();
-    impl_->last_measurement_timestamp_ms = 0;
-    impl_->seeker_type.reset();
-    impl_->seeker_initialized = false;
-    impl_->latest_state.reset();
-    impl_->task_gimbal_manual_override = false;
-    impl_->session.reset();
+    std::function<void()> stop_prewarm_cb;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->end_task_gimbal_control_locked();
+        if (impl_->e2e_prewarm_started && !impl_->handed_over_to_e2e && impl_->e2e_hooks.stop_prewarm) {
+            stop_prewarm_cb = impl_->e2e_hooks.stop_prewarm;
+        }
+        impl_->initialized = false;
+        impl_->e2e_prewarm_started = false;
+        impl_->handed_over_to_e2e = false;
+        impl_->target_update_logged = false;
+        impl_->requested_track_id.clear();
+        impl_->locked_track_id.clear();
+        impl_->last_measurement_timestamp_ms = 0;
+        impl_->sync_target_filter(false, {}, 0, /*clear_queue=*/true);
+        impl_->seeker_type.reset();
+        impl_->seeker_initialized = false;
+        impl_->set_latest_state(std::nullopt);
+        impl_->task_gimbal_manual_override = false;
+        impl_->session.reset();
+    }
+    if (stop_prewarm_cb) {
+        stop_prewarm_cb();
+    }
 }
 
 std::optional<plane::common::MidcourseState> MidcourseController::latest_state() const {
     if (!impl_) {
         return std::nullopt;
     }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::lock_guard<std::mutex> lock(impl_->telemetry_mutex);
     return impl_->latest_state;
 }
 

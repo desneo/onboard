@@ -668,6 +668,7 @@ int main() {
         controller.stop();
 
         ini_files.write_midcourse(make_midcourse_ini_text("Velocity"));
+        // 1) TargetStore 入库入口必须过滤非有限坐标，仅留 19 帧合法历史，不污染目标存储也不误发 Offboard。
         require(controller.begin("bad-init-target", store.gcs_target_revision(), error),
                 "非法初始化量测场景未启动");
         for (int index = 0; index < 20; ++index) {
@@ -675,12 +676,56 @@ int main() {
             if (index == 19) init_measurement.geoPos.latitude = std::numeric_limits<double>::quiet_NaN();
             events.publish(plane::communication::events::kGcsTargetReceived, init_measurement);
         }
-        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
+        require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
+                "TargetStore 过滤非有限坐标后应停留在等待补齐历史阶段: " + error);
+        require(flight.velocity_calls == 71 && flight.attitude_calls == 1,
+                "TargetStore 过滤后仍下发了 Offboard 指令");
+        controller.stop();
+
+        // 2) 直接通过 TargetStoreApi 替身向 MidcourseController 注入非法历史，验证 initFromIni 拒绝并终止中制导。
+        struct BadHistoryTargetStore final : public plane::target::TargetStoreApi {
+            std::vector<plane::common::GcsTarget> frames;
+            std::vector<plane::common::GcsTarget> gcs_targets() const override {
+                return frames.empty() ? std::vector<plane::common::GcsTarget>{}
+                                      : std::vector<plane::common::GcsTarget>{frames.back()};
+            }
+            bool gcs_target(const std::string& id, plane::common::GcsTarget& out) const override {
+                if (frames.empty() || frames.back().trackId != id) return false;
+                out = frames.back();
+                return true;
+            }
+            std::vector<plane::common::GcsTarget> gcs_target_history(const std::string&) const override {
+                return frames;
+            }
+            std::optional<std::int64_t> gcs_target_last_received_ms(const std::string&) const override {
+                return plane::core::now_ms();
+            }
+            std::uint64_t gcs_target_revision() const override { return 0; }
+            plane::target::GcsTargetUpdates gcs_target_updates_after(const std::string&,
+                                                                     std::uint64_t) const override {
+                return {frames, plane::core::now_ms()};
+            }
+            std::uint64_t prepare_task_targets(const std::string&,
+                                               const std::vector<plane::common::GcsTarget>&) override {
+                return 0;
+            }
+            void set_required_gcs_target(std::optional<std::string>) override {}
+            void lock_required_gcs_target(const std::string&) override {}
+        } bad_history_store;
+        for (int index = 0; index < 20; ++index) {
+            auto init_measurement = target("bad-init-direct", index);
+            if (index == 19) init_measurement.geoPos.latitude = std::numeric_limits<double>::quiet_NaN();
+            bad_history_store.frames.push_back(init_measurement);
+        }
+        plane::task::MidcourseController bad_history_controller(events, config, flight, state, bad_history_store,
+                                                                camera);
+        require(bad_history_controller.begin("bad-init-direct", 0, error), "非法直接历史场景未启动");
+        require(bad_history_controller.tick(error) == plane::task::MidcourseController::TickResult::Failure &&
                     error.rfind("中制导 initFromIni 失败: ", 0) == 0,
                 "MidcourseAlgorithm::initFromIni 拒绝非法历史时应终止中制导: " + error);
         require(flight.velocity_calls == 71 && flight.attitude_calls == 1,
                 "算法初始化失败后仍下发了 Offboard 指令");
-        controller.stop();
+        bad_history_controller.shutdown();
 
         state.value.yaw_deg = std::numeric_limits<float>::quiet_NaN();
         require(controller.begin("target", store.gcs_target_revision(), error), "非法航向场景未启动");

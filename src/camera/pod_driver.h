@@ -82,6 +82,8 @@ class PodDriver {
     virtual bool has_pending_commands() const { return false; }
     /// 消费“待发离散队列刚通过实际发送完成排空”边沿（超时丢弃、发送失败或清队取消返回 false）。
     virtual bool consume_pending_tx_completed() { return false; }
+    /// 消费延迟发送阶段（如 tick/pump_tx）产生的最新错误消息；无错误返回空串。
+    virtual std::string consume_deferred_error() { return {}; }
     /// 注册收到新遥测数据时的异步唤醒回调（转发至底层传输层）。
     virtual void set_rx_notify(std::function<void()> /*callback*/) {}
     virtual void stop() = 0;

@@ -29,9 +29,17 @@ bool TerminalGuidanceNode::dispatch(std::string& error) {
 }
 
 BT::NodeStatus TerminalGuidanceNode::checkFinish() {
+    const auto flight_status = flight_control_->flight_status();
+    if (!flight_status.connected || flight_status.link_generation != link_generation_) {
+        record_failure("末制导运行期间飞控连接断开或代次变化（connected=" +
+                       std::string(flight_status.connected ? "true" : "false") +
+                       " link_generation=" + std::to_string(flight_status.link_generation) + "）");
+        return BT::NodeStatus::FAILURE;
+    }
     const auto now = Clock::now();
     const auto status = flight_control_->terminal_guidance_status();
-    if (status && status->received_at != Clock::time_point{} && status->received_at <= now &&
+    if (status && status->link_generation == link_generation_ && status->received_at != Clock::time_point{} &&
+        status->received_at <= now &&
         now - status->received_at <=
             std::chrono::milliseconds(app_config_->terminal_guidance_status_timeout_ms)) {
         last_status_received_at_ = status->received_at;

@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -28,6 +30,7 @@ constexpr int kWorkerTickMs = 50;
 constexpr std::size_t kRecentPodCommandLimit = 1024;
 constexpr std::size_t kRecentFlightControlLimit = 1024;
 constexpr std::size_t kAlertQueueLimit = 256;
+constexpr std::size_t kPendingLimit = 256;
 
 bool is_reliable(plane::common::MessageType type) {
     return type == plane::common::MessageType::Alert || type == plane::common::MessageType::Ack;
@@ -109,22 +112,34 @@ CommunicationModule::~CommunicationModule() { stop(); }
 
 std::string CommunicationModule::name() const { return "通信"; }
 
+void CommunicationModule::ensure_diagnostic_subscribed() {
+    if (!diagnostic_sub_) {
+        diagnostic_sub_ = event_bus_.subscribe_scoped<plane::common::Alert>(
+            plane::flight_control::events::kDiagnostic,
+            [this](const plane::common::Alert& alert) { enqueue_alert(alert); });
+    }
+}
+
 bool CommunicationModule::init() {
     {
         std::lock_guard<std::mutex> lock(rx_mutex_);
         accepting_alerts_ = true;
     }
-    if (!diagnostic_subscribed_) {
-        event_bus_.subscribe<plane::common::Alert>(
-            plane::flight_control::events::kDiagnostic,
-            [this](const plane::common::Alert& alert) { enqueue_alert(alert); });
-        diagnostic_subscribed_ = true;
-    }
+    ensure_diagnostic_subscribed();
     SPDLOG_INFO("模块初始化完成: {}", name());
     return true;
 }
 
 bool CommunicationModule::start() {
+    if (running_.load()) {
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(rx_mutex_);
+        accepting_alerts_ = true;
+    }
+    ensure_diagnostic_subscribed();
+
     const std::string query_key = agent_query_key(config_.plane_id);
     if (query_key.empty()) {
         report_error("plane_id 不能用作查询 agentId");
@@ -136,6 +151,25 @@ bool CommunicationModule::start() {
     endpoints.listen = config_.zenoh_listen;
     endpoints.debug_log = config_.debug_zenoh_log;
 
+    auto rollback_start = [this]() {
+        bool was_active = false;
+        {
+            std::lock_guard<std::mutex> lock(presence_mutex_);
+            was_active = std::exchange(presence_active_, false);
+            online_planes_.clear();
+            online_stations_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lock(rx_mutex_);
+            agent_info_pending_ = false;
+            station_link_sync_pending_ = false;
+        }
+        transport_.close();
+        if (was_active) {
+            state_store_.set_gcs_link_connected(false);
+        }
+    };
+
     std::string error;
     if (!transport_.open(endpoints, error)) {
         report_error("Zenoh 打开失败: " + error);
@@ -143,11 +177,13 @@ bool CommunicationModule::start() {
     }
     if (!transport_.subscribe("sendToPlane/" + config_.plane_id,
                               [this](const std::string& payload) { enqueue_wire(payload, true); }, error)) {
+        rollback_start();
         report_error("订阅 sendToPlane 失败: " + error);
         return false;
     }
     if (!transport_.subscribe(std::string(plane::common::topic_sendToAll),
                               [this](const std::string& payload) { enqueue_wire(payload, false); }, error)) {
+        rollback_start();
         report_error("订阅 sendToAll 失败: " + error);
         return false;
     }
@@ -157,7 +193,11 @@ bool CommunicationModule::start() {
         presence_active_ = true;
         online_planes_.clear();
         online_stations_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(rx_mutex_);
         agent_info_pending_ = true;
+        station_link_sync_pending_ = false;
     }
     if (!transport_.subscribe_liveliness(
             plane_liveliness_key("*"),
@@ -169,18 +209,18 @@ bool CommunicationModule::start() {
             error) ||
         !transport_.declare_queryable(
             query_key,
-            [this, query_key](const std::string& key, std::string& reply, std::string& error) {
+            [this, query_key](const std::string& key, std::string& reply, std::string& query_error) {
                 if (key != query_key) {
-                    error = "AgentInfo 查询必须指定精确的 agentId";
+                    query_error = "AgentInfo 查询必须指定精确的 agentId";
                     return false;
                 }
                 plane::common::Message message;
-                if (!make_message(config_.plane_id, agent_info(), message, error)) return false;
-                reply = encode_envelope(message);
-                return true;
+                if (!make_message(config_.plane_id, agent_info(), message, query_error)) return false;
+                return encode_envelope(message, reply, query_error);
             },
             error) ||
         !transport_.declare_liveliness_token(plane_liveliness_key(config_.plane_id), error)) {
+        rollback_start();
         report_error("节点存活性或 AgentInfo 查询接口声明失败: " + error);
         return false;
     }
@@ -193,25 +233,32 @@ bool CommunicationModule::start() {
 }
 
 void CommunicationModule::stop() {
+    diagnostic_sub_.reset();
+    std::thread worker;
     {
         std::lock_guard<std::mutex> lock(rx_mutex_);
         accepting_alerts_ = false;
         alert_queue_.clear();
+        agent_info_pending_ = false;
+        station_link_sync_pending_ = false;
         running_ = false;
+        worker = std::move(worker_);
     }
     rx_cv_.notify_all();
+    bool was_active = false;
     {
         std::lock_guard<std::mutex> lock(presence_mutex_);
-        presence_active_ = false;
+        was_active = std::exchange(presence_active_, false);
         online_planes_.clear();
         online_stations_.clear();
-        agent_info_pending_ = false;
-        state_store_.set_gcs_link_connected(false);
     }
-    if (worker_.joinable()) {
-        worker_.join();
+    if (worker.joinable()) {
+        worker.join();
     }
     transport_.close();
+    if (was_active) {
+        state_store_.set_gcs_link_connected(false);
+    }
     {
         std::lock_guard<std::mutex> lock(rx_mutex_);
         rx_queue_.clear();
@@ -222,7 +269,12 @@ void CommunicationModule::stop() {
     pending_.clear();
 }
 
-void CommunicationModule::release() {}
+void CommunicationModule::release() {
+    diagnostic_sub_.reset();
+    std::lock_guard<std::mutex> lock(rx_mutex_);
+    accepting_alerts_ = false;
+    alert_queue_.clear();
+}
 
 bool CommunicationModule::sendToStation(const OutgoingMessage& message) {
     if (const auto* alert = std::get_if<plane::common::Alert>(&message)) {
@@ -232,6 +284,10 @@ bool CommunicationModule::sendToStation(const OutgoingMessage& message) {
 }
 
 bool CommunicationModule::sendToPlane(const std::string& plane_id, const OutgoingMessage& message) {
+    if (!is_valid_agent_id(plane_id)) {
+        report_error("目标 plane_id 无效: " + plane_id);
+        return false;
+    }
     return send_message("sendToPlane/" + plane_id, message);
 }
 
@@ -252,8 +308,9 @@ void CommunicationModule::enqueue_wire(std::string raw, bool unicast) {
     const auto received_at = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lock(rx_mutex_);
-        const auto limit = static_cast<std::size_t>(config_.comm_rx_queue_max);
-        if (rx_queue_.size() >= limit) {
+        const std::size_t limit =
+            config_.comm_rx_queue_max > 0 ? static_cast<std::size_t>(config_.comm_rx_queue_max) : 1;
+        if (!rx_queue_.empty() && rx_queue_.size() >= limit) {
             rx_queue_.pop_front();
             SPDLOG_WARN("通信接收队列已满，丢弃最旧消息");
         }
@@ -296,16 +353,27 @@ void CommunicationModule::on_peer_liveliness(const std::string& key_expr, bool o
         std::lock_guard<std::mutex> lock(presence_mutex_);
         if (!presence_active_) return;
         changed = online ? online_planes_.insert(plane_id).second : online_planes_.erase(plane_id) != 0;
-        if (changed && online) {
-            agent_info_pending_ = true;
-        }
     }
     if (!changed) return;
     if (online) {
+        {
+            std::lock_guard<std::mutex> lock(rx_mutex_);
+            agent_info_pending_ = true;
+        }
+        rx_cv_.notify_one();
         SPDLOG_INFO("他机上线: {}", plane_id);
     } else {
         SPDLOG_INFO("他机下线: {}", plane_id);
     }
+}
+
+void CommunicationModule::sync_station_link_state() {
+    bool connected = false;
+    {
+        std::lock_guard<std::mutex> lock(presence_mutex_);
+        connected = presence_active_ && !online_stations_.empty();
+    }
+    state_store_.set_gcs_link_connected(connected);
 }
 
 void CommunicationModule::on_station_liveliness(const std::string& key_expr, bool online) {
@@ -318,18 +386,23 @@ void CommunicationModule::on_station_liveliness(const std::string& key_expr, boo
         return;
     }
 
+    bool changed = false;
     {
         std::lock_guard<std::mutex> lock(presence_mutex_);
         if (!presence_active_) return;
-        const bool changed =
-            online ? online_stations_.insert(station_id).second : online_stations_.erase(station_id) != 0;
-        if (changed && online) {
+        changed = online ? online_stations_.insert(station_id).second : online_stations_.erase(station_id) != 0;
+    }
+    if (!changed) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(rx_mutex_);
+        station_link_sync_pending_ = true;
+        if (online) {
             agent_info_pending_ = true;
         }
-        if (changed) {
-            state_store_.set_gcs_link_connected(!online_stations_.empty());
-        }
     }
+    rx_cv_.notify_one();
 }
 
 void CommunicationModule::worker_loop() {
@@ -341,20 +414,27 @@ void CommunicationModule::worker_loop() {
     while (running_) {
         std::deque<IncomingMessage> batch;
         std::deque<plane::common::Alert> alerts;
+        bool sync_station_link = false;
+        bool send_agent_info = false;
         {
             std::unique_lock<std::mutex> lock(rx_mutex_);
             const auto worker_deadline = Clock::now() + worker_period;
             const auto deadline =
                 has_periodic_station_report ? std::min(worker_deadline, next_pod_report) : worker_deadline;
-            rx_cv_.wait_until(lock, deadline,
-                              [this]() {
-                                  return !rx_queue_.empty() || !alert_queue_.empty() || agent_info_pending_ || !running_;
-                              });
+            rx_cv_.wait_until(lock, deadline, [this]() {
+                return !rx_queue_.empty() || !alert_queue_.empty() || agent_info_pending_ ||
+                       station_link_sync_pending_ || !running_;
+            });
             if (!running_) {
                 break;
             }
             batch.swap(rx_queue_);
             alerts.swap(alert_queue_);
+            sync_station_link = std::exchange(station_link_sync_pending_, false);
+            send_agent_info = std::exchange(agent_info_pending_, false);
+        }
+        if (sync_station_link) {
+            sync_station_link_state();
         }
         for (const auto& alert : alerts) {
             if (!running_) {
@@ -374,7 +454,7 @@ void CommunicationModule::worker_loop() {
         if (!running_) {
             break;
         }
-        if (agent_info_pending_.exchange(false)) {
+        if (send_agent_info) {
             if (sendToAll(agent_info())) {
                 SPDLOG_INFO("已发布 AgentInfo: agentId={}", config_.plane_id);
             }
@@ -465,6 +545,19 @@ void CommunicationModule::handle_envelope(const plane::common::Message& envelope
     std::string error;
     switch (envelope.type) {
         case plane::common::MessageType::TaskInfo: {
+            if (!is_valid_agent_id(envelope.senderId) || envelope.messageId.empty()) {
+                report_error("TaskInfo 的 senderId 或 messageId 无效");
+                return;
+            }
+            bool from_plane = envelope.senderId == config_.plane_id;
+            if (!from_plane) {
+                std::lock_guard<std::mutex> lock(presence_mutex_);
+                from_plane = online_planes_.count(envelope.senderId) > 0;
+            }
+            if (from_plane) {
+                report_error("拒绝无人机下发 TaskInfo: senderId=" + envelope.senderId);
+                return;
+            }
             plane::common::TaskInfo value;
             if (!from_payload(envelope.payload, value, error)) {
                 report_error("TaskInfo 解码失败: " + error);
@@ -478,13 +571,16 @@ void CommunicationModule::handle_envelope(const plane::common::Message& envelope
             break;
         }
         case plane::common::MessageType::Command: {
+            if (!is_valid_agent_id(envelope.senderId) || envelope.messageId.empty()) {
+                report_error("Command 的 senderId 或 messageId 无效");
+                return;
+            }
             plane::common::Command value;
             if (!from_payload(envelope.payload, value, error)) {
                 report_error("Command 解码失败: " + error);
                 return;
             }
-            if (value.type == plane::common::CommandType::SelfCheck &&
-                (!incoming.unicast || !is_valid_agent_id(envelope.senderId) || envelope.messageId.empty())) {
+            if (value.type == plane::common::CommandType::SelfCheck && !incoming.unicast) {
                 return;
             }
             if (remember_flight_control(envelope)) {
@@ -516,6 +612,10 @@ void CommunicationModule::handle_envelope(const plane::common::Message& envelope
             plane::common::VehicleState value;
             if (!from_payload(envelope.payload, value, error)) {
                 report_error("VehicleState 解码失败: " + error);
+                return;
+            }
+            if (value.planeId.empty() || value.planeId != envelope.senderId || value.planeId == config_.plane_id) {
+                report_error("VehicleState 的 planeId 与 senderId 不一致或无效");
                 return;
             }
             state_store_.update_peer_state(value);
@@ -561,29 +661,72 @@ void CommunicationModule::handle_ack(const plane::common::Message& envelope) {
 }
 
 bool CommunicationModule::send_message(const std::string& topic, const OutgoingMessage& message) {
+    if (!running_.load()) {
+        return false;
+    }
     plane::common::Message envelope;
     std::string error;
     if (!make_message(config_.plane_id, message, envelope, error)) {
         report_error("消息编码失败: " + error);
         return false;
     }
-    const std::string wire = encode_envelope(envelope);
-    if (!transport_.put(topic, wire, error)) {
-        report_error("发送失败: " + error);
+    std::string wire;
+    if (!encode_envelope(envelope, wire, error)) {
+        report_error("信封编码失败: " + error);
         return false;
-    }
-    if (envelope.type == plane::common::MessageType::PodState) {
-        SPDLOG_DEBUG("已上报 PodState: payload={}", envelope.payload);
     }
     // 发往地面站的消息一律尽力发送，不做可靠重试；其余链路按消息类型决定。
     const bool reliable = topic != std::string(plane::common::topic_sendToStation) && is_reliable(envelope.type);
+    std::optional<std::string> evicted_pending;
     if (reliable) {
         PendingMessage pending;
         pending.wire = wire;
         pending.topic = topic;
-        pending.deadline_ms = now_ms() + config_.comm_ack_timeout_ms;
+        // 先以最大截止时间占位登记，防止发包返回前对端 Ack 先到达造成竞态或提前重试。
+        pending.deadline_ms = std::numeric_limits<std::int64_t>::max();
         std::lock_guard<std::mutex> lock(pending_mutex_);
+        pending.created_seq = ++next_pending_seq_;
+        if (pending_.size() >= kPendingLimit) {
+            constexpr auto kInFlightDeadline = std::numeric_limits<std::int64_t>::max();
+            auto oldest_settled = pending_.end();
+            auto oldest_any = pending_.begin();
+            for (auto it = pending_.begin(); it != pending_.end(); ++it) {
+                if (it->second.created_seq < oldest_any->second.created_seq) {
+                    oldest_any = it;
+                }
+                if (it->second.deadline_ms != kInFlightDeadline &&
+                    (oldest_settled == pending_.end() || it->second.created_seq < oldest_settled->second.created_seq)) {
+                    oldest_settled = it;
+                }
+            }
+            const auto victim = oldest_settled != pending_.end() ? oldest_settled : oldest_any;
+            evicted_pending = victim->first + " -> " + victim->second.topic;
+            pending_.erase(victim);
+        }
         pending_[envelope.messageId] = std::move(pending);
+    }
+    if (evicted_pending) {
+        report_error("可靠消息待确认队列已满，淘汰最旧条目: " + *evicted_pending);
+    }
+    if (!transport_.put(topic, wire, error)) {
+        if (reliable) {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            pending_.erase(envelope.messageId);
+        }
+        if (running_.load()) {
+            report_error("发送失败: " + error);
+        }
+        return false;
+    }
+    if (reliable) {
+        const std::int64_t deadline_ms = now_ms() + config_.comm_ack_timeout_ms;
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        if (auto it = pending_.find(envelope.messageId); it != pending_.end()) {
+            it->second.deadline_ms = deadline_ms;
+        }
+    }
+    if (envelope.type == plane::common::MessageType::PodState) {
+        SPDLOG_DEBUG("已上报 PodState: payload={}", envelope.payload);
     }
     return true;
 }
