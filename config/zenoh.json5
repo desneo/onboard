@@ -1,6 +1,11 @@
-// 保留 Zenoh 默认的 peer 模式、组播发现和 gossip。
+// 保留 Zenoh 默认的 peer 模式与 gossip，显式关闭 UDP 组播发现以绕开无线电台组播问题。
 // 限制单次主动建链的等待时间；连接失败后仍按默认策略重试。
 {
+  scouting: {
+    multicast: {
+      enabled: false,
+    },
+  },
   transport: {
     unicast: {
       open_timeout: 2000,

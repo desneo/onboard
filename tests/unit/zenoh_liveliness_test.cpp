@@ -228,9 +228,75 @@ void test_concurrent_put_and_close(const char* path) {
     transport.close();
 }
 
+void test_packaged_zenoh_config(const std::string& config_path) {
+    using namespace std::chrono_literals;
+    using plane::communication::ZenohEndpoints;
+    using plane::communication::ZenohTransport;
+
+    const std::string first_address = "tcp/127.0.0.1:" + std::to_string(available_port());
+    const std::string second_address = "tcp/127.0.0.1:" + std::to_string(available_port());
+    ZenohEndpoints observer_endpoints{config_path, "", first_address};
+    ZenohEndpoints peer_endpoints{config_path, first_address, second_address};
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool online_seen = false;
+    bool sample_seen = false;
+
+    ZenohTransport observer;
+    ZenohTransport peer;
+    std::string error;
+    require(observer.open(observer_endpoints, error), "加载随包 zenoh.json5 打开观察端失败: " + error);
+    require(peer.open(peer_endpoints, error), "加载随包 zenoh.json5 打开对端失败: " + error);
+
+    require(observer.subscribe_liveliness(
+                "plane/liveliness/*",
+                [&](const std::string& key, bool online) {
+                    if (key == "plane/liveliness/default-config-peer" && online) {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        online_seen = true;
+                        changed.notify_all();
+                    }
+                },
+                error),
+            error);
+    require(observer.subscribe(
+                "test/packaged-config",
+                [&](const std::string& payload) {
+                    if (payload == "ok") {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        sample_seen = true;
+                        changed.notify_all();
+                    }
+                },
+                error),
+            error);
+    require(peer.declare_liveliness_token("plane/liveliness/default-config-peer", error), error);
+
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        require(changed.wait_for(lock, 8s, [&]() { return online_seen; }),
+                "使用随包 zenoh.json5 时未收到 TCP 单播存活性上线事件");
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    bool delivered = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        require(peer.put("test/packaged-config", "ok", error), error);
+        std::unique_lock<std::mutex> lock(mutex);
+        if (changed.wait_for(lock, 50ms, [&]() { return sample_seen; })) {
+            delivered = true;
+            break;
+        }
+    }
+    require(delivered, "使用随包 zenoh.json5 时 TCP 单播报文未送达");
+    peer.close();
+    observer.close();
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     char path[] = "/tmp/plane-zenoh-liveliness-XXXXXX.json5";
     const int fd = mkstemps(path, 6);
     require(fd >= 0, "创建测试配置失败");
@@ -248,5 +314,11 @@ int main() {
     test_existing_liveliness(path);
     test_static_tcp_mesh(path);
     test_concurrent_put_and_close(path);
+
+    if (argc > 1 && argv[1] != nullptr && argv[1][0] != '\0') {
+        test_packaged_zenoh_config(argv[1]);
+    } else if (std::filesystem::is_regular_file("config/zenoh.json5")) {
+        test_packaged_zenoh_config("config/zenoh.json5");
+    }
     return 0;
 }

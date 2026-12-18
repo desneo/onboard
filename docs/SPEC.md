@@ -270,7 +270,7 @@
 
 ## 7. 通信
 
-所有对外协议 JSON、遥测报文、告警载荷与业务计算均保持原始数值精度。Zenoh 原生配置（`config/zenoh.json5`）保留默认 peer 模式、组播发现与 gossip，单次主动建链超时设为 `open_timeout = 2000` ms。
+所有对外协议 JSON、遥测报文、告警载荷与业务计算均保持原始数值精度。Zenoh 原生配置（`config/zenoh.json5`）关闭 UDP 组播发现（`scouting.multicast.enabled = false`），保留默认 peer 模式与 gossip，单次主动建链超时设为 `open_timeout = 2000` ms。
 
 ### 7.1 地面站
 

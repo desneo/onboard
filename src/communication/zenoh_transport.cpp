@@ -59,7 +59,7 @@ std::string join_ids(const std::vector<zenoh::Id>& ids) {
 }
 
 std::string endpoints_or_default(const std::string& endpoints) {
-    return endpoints.empty() ? std::string("(未配置, 默认/组播发现)") : endpoints;
+    return endpoints.empty() ? std::string("(未配置)") : endpoints;
 }
 
 }  // namespace

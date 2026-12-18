@@ -207,7 +207,7 @@ if(BUILD_TESTING)
   add_executable(zenoh_liveliness_test tests/unit/zenoh_liveliness_test.cpp)
   target_compile_options(zenoh_liveliness_test PRIVATE -Wall -Wextra)
   target_link_libraries(zenoh_liveliness_test PRIVATE plane_protocol)
-  add_test(NAME zenoh_liveliness COMMAND zenoh_liveliness_test)
+  add_test(NAME zenoh_liveliness COMMAND zenoh_liveliness_test "${CMAKE_SOURCE_DIR}/config/zenoh.json5")
   set_tests_properties(zenoh_liveliness PROPERTIES TIMEOUT 45)
 
   add_executable(state_store_quiet_test tests/unit/state_store_quiet_test.cpp)
