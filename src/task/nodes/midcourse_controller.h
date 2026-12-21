@@ -51,7 +51,7 @@ class MidcourseController {
     void shutdown();
     bool begin(const std::string& requested_track_id, std::uint64_t target_history_start_revision, std::string& error,
                std::optional<plane::core::MidcourseHandoverSignal> handover_signal_override = std::nullopt,
-               int attack_attempt = 1);
+               int attack_attempt = 1, const std::string& task_id = {});
     TickResult tick(std::string& error);
     void stop();
     std::optional<plane::common::MidcourseState> latest_state() const;

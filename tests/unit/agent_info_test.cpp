@@ -677,6 +677,7 @@ int main() {
     // 验证 MidcourseState 序列化往返、非有限数清洗、非法输入拒绝，以及无吊舱时按 pod_state_report_hz 上报与退出停发。
     {
         MidcourseState sample;
+        sample.taskId = "task-midcourse-1";
         sample.seq = 12;
         sample.ned_origin = {39.9, 116.3, 50.0F, 0.0F};
         sample.target_age_s = 0.2;
@@ -700,10 +701,10 @@ int main() {
         require(to_payload(sample, encoded, error), "MidcourseState 编码失败: " + error);
         MidcourseState decoded;
         require(from_payload(encoded, decoded, error), "MidcourseState 解码失败: " + error);
-        require(decoded.seq == 12 && decoded.phase == "TrajectoryTracking" && decoded.handover_feasible &&
-                    !decoded.handover_ready && decoded.trajectory_kind == "Handover" && decoded.trajectory_id == 3 &&
-                    decoded.trajectory_point_count == 2 && decoded.trajectory_points.size() == 2 &&
-                    decoded.trajectory_points[1].t_s == 0.5F &&
+        require(decoded.taskId == "task-midcourse-1" && decoded.seq == 12 && decoded.phase == "TrajectoryTracking" &&
+                    decoded.handover_feasible && !decoded.handover_ready && decoded.trajectory_kind == "Handover" &&
+                    decoded.trajectory_id == 3 && decoded.trajectory_point_count == 2 &&
+                    decoded.trajectory_points.size() == 2 && decoded.trajectory_points[1].t_s == 0.5F &&
                     decoded.trajectory_points[1].pos_ned_m[0] == 10.2F &&
                     decoded.trajectory_points[1].pos_ned_m[1] == -3.4F &&
                     decoded.trajectory_points[1].pos_ned_m[2] == -25.0F,
@@ -714,9 +715,15 @@ int main() {
         require(!to_payload(mismatch, encoded, error), "trajectory_point_count 与轨迹点数不一致时应拒绝编码");
 
         MidcourseState invalid_midcourse;
-        require(!from_payload(R"({"seq":1,"ned_origin":{},"target_age_s":0,"phase":"Unknown","handover_feasible":false,"handover_geo":{},"handover_vel_ned_m_s":[1,2],"handover_t_h_s":0,"eta_s":-1,"handover_ready":false,"trajectory_kind":"None","trajectory_id":0,"trajectory_t_s":0,"trajectory_duration_s":0,"trajectory_point_count":0,"trajectory_points":[]})",
+        require(!from_payload(R"({"taskId":"task-midcourse-1","seq":1,"ned_origin":{},"target_age_s":0,"phase":"Unknown","handover_feasible":false,"handover_geo":{},"handover_vel_ned_m_s":[1,2],"handover_t_h_s":0,"eta_s":-1,"handover_ready":false,"trajectory_kind":"None","trajectory_id":0,"trajectory_t_s":0,"trajectory_duration_s":0,"trajectory_point_count":0,"trajectory_points":[]})",
                               invalid_midcourse, error),
                 "接受非法长度的 handover_vel_ned_m_s");
+        require(!from_payload(R"({"seq":1,"ned_origin":{},"target_age_s":0,"phase":"Unknown","handover_feasible":false,"handover_geo":{},"handover_vel_ned_m_s":[0,0,0],"handover_t_h_s":0,"eta_s":-1,"handover_ready":false,"trajectory_kind":"None","trajectory_id":0,"trajectory_t_s":0,"trajectory_duration_s":0,"trajectory_point_count":0,"trajectory_points":[]})",
+                              invalid_midcourse, error),
+                "接受缺少 taskId 的 MidcourseState");
+        require(!from_payload(R"({"taskId":123,"seq":1,"ned_origin":{},"target_age_s":0,"phase":"Unknown","handover_feasible":false,"handover_geo":{},"handover_vel_ned_m_s":[0,0,0],"handover_t_h_s":0,"eta_s":-1,"handover_ready":false,"trajectory_kind":"None","trajectory_id":0,"trajectory_t_s":0,"trajectory_duration_s":0,"trajectory_point_count":0,"trajectory_points":[]})",
+                              invalid_midcourse, error),
+                "接受非字符串 taskId 的 MidcourseState");
 
         TestMidcourseProvider midcourse_provider;
         plane::communication::CommunicationModule midcourse_only_module(bus, config, store, tasks, nullptr,
@@ -740,7 +747,8 @@ int main() {
             const auto span = midcourse_report_times[2] - midcourse_report_times[0];
             require(span >= std::chrono::milliseconds(330) && span <= std::chrono::milliseconds(480),
                     "MidcourseState 上报频率与 pod_state_report_hz(5 Hz) 不符");
-            require(midcourse_states.back().seq == 12 && midcourse_states.back().phase == "TrajectoryTracking" &&
+            require(midcourse_states.back().taskId == "task-midcourse-1" && midcourse_states.back().seq == 12 &&
+                        midcourse_states.back().phase == "TrajectoryTracking" &&
                         midcourse_states.back().trajectory_points.size() == 2,
                     "收到的 MidcourseState 载荷内容不符");
         }

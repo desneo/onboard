@@ -755,13 +755,18 @@ void seeded_task_history_starts_midcourse_without_waiting() {
         std::string error;
         require(fixture.engine.start(12, task, error), "携带 20 帧历史的反无任务启动失败: " + error);
         const auto deadline = Clock::now() + 2s;
-        while (fixture.flight.setpoint_calls.load() == 0 && Clock::now() < deadline) {
+        while ((fixture.flight.setpoint_calls.load() == 0 || !fixture.engine.midcourse_state().has_value()) &&
+               Clock::now() < deadline) {
             std::this_thread::sleep_for(5ms);
         }
         require(fixture.flight.setpoint_calls.load() > 0,
                 "空中携带 20 帧预置历史启动任务后未立即进入中制导并下发控制");
+        const auto airborne_state = fixture.engine.midcourse_state();
+        require(airborne_state.has_value() && airborne_state->taskId == task.taskId,
+                "空中中制导快照缺失或 taskId 不匹配");
         require(!fixture.wait_for_result(), "预置历史中制导运行期间不应自行结束");
         require(fixture.engine.abort(), "预置历史空中场景无法中止任务");
+        require(!fixture.engine.midcourse_state().has_value(), "中止任务后 MidcourseState 快照应清空");
     }
 
     // 场景 2：地面起飞，TaskInfo 随带 10 帧 + 起飞期间收到 10 帧，起飞完成后应立即初始化中制导。
@@ -798,13 +803,18 @@ void seeded_task_history_starts_midcourse_without_waiting() {
         require(fixture.flight.wait_until_takeoff_observed(), "起飞成功后未观测到 Takeoff 模式");
         fixture.flight.finish_takeoff();
         const auto deadline = Clock::now() + 2s;
-        while (fixture.flight.setpoint_calls.load() == 0 && Clock::now() < deadline) {
+        while ((fixture.flight.setpoint_calls.load() == 0 || !fixture.engine.midcourse_state().has_value()) &&
+               Clock::now() < deadline) {
             std::this_thread::sleep_for(5ms);
         }
         require(fixture.flight.setpoint_calls.load() > 0,
                 "预置 10 帧加起飞期 10 帧凑齐 20 帧后未立即初始化中制导并下发控制");
+        const auto takeoff_state = fixture.engine.midcourse_state();
+        require(takeoff_state.has_value() && takeoff_state->taskId == task.taskId,
+                "起飞衔接中制导快照缺失或 taskId 不匹配");
         require(!fixture.wait_for_result(), "地面起飞衔接中制导期间不应自行结束");
         require(fixture.engine.abort(), "预置历史起飞场景无法中止任务");
+        require(!fixture.engine.midcourse_state().has_value(), "中止任务后 MidcourseState 快照应清空");
     }
 }
 

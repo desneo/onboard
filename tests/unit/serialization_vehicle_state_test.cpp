@@ -213,15 +213,22 @@ int main() {
     assert(!plane::communication::from_payload(
         R"({"commandId":"c5","type":"Waypoint","waypoints":[{"latitude":95.0,"longitude":120.0}]})", cmd, error));
 
-    // MidcourseState 超过 64 点上限必须拒绝。
+    // MidcourseState 超过 64 点上限及缺少/非法 taskId 必须拒绝。
     plane::common::MidcourseState too_many_points;
+    too_many_points.taskId = "task-1";
     too_many_points.trajectory_point_count = 65;
     too_many_points.trajectory_points.resize(65);
     std::string too_many_payload;
     assert(!plane::communication::to_payload(too_many_points, too_many_payload, error));
     plane::common::MidcourseState decoded_mid;
     assert(!plane::communication::from_payload(
-        R"({"seq":1,"ned_origin":{},"target_age_s":0,"phase":"Unknown","handover_feasible":false,"handover_geo":{},"handover_vel_ned_m_s":[0,0,0],"handover_t_h_s":0,"eta_s":-1,"handover_ready":false,"trajectory_kind":"None","trajectory_id":0,"trajectory_t_s":0,"trajectory_duration_s":0,"trajectory_point_count":65,"trajectory_points":[]})",
+        R"({"taskId":"task-1","seq":1,"ned_origin":{},"target_age_s":0,"phase":"Unknown","handover_feasible":false,"handover_geo":{},"handover_vel_ned_m_s":[0,0,0],"handover_t_h_s":0,"eta_s":-1,"handover_ready":false,"trajectory_kind":"None","trajectory_id":0,"trajectory_t_s":0,"trajectory_duration_s":0,"trajectory_point_count":65,"trajectory_points":[]})",
+        decoded_mid, error));
+    assert(!plane::communication::from_payload(
+        R"({"seq":1,"ned_origin":{},"target_age_s":0,"phase":"Unknown","handover_feasible":false,"handover_geo":{},"handover_vel_ned_m_s":[0,0,0],"handover_t_h_s":0,"eta_s":-1,"handover_ready":false,"trajectory_kind":"None","trajectory_id":0,"trajectory_t_s":0,"trajectory_duration_s":0,"trajectory_point_count":0,"trajectory_points":[]})",
+        decoded_mid, error));
+    assert(!plane::communication::from_payload(
+        R"({"taskId":false,"seq":1,"ned_origin":{},"target_age_s":0,"phase":"Unknown","handover_feasible":false,"handover_geo":{},"handover_vel_ned_m_s":[0,0,0],"handover_t_h_s":0,"eta_s":-1,"handover_ready":false,"trajectory_kind":"None","trajectory_id":0,"trajectory_t_s":0,"trajectory_duration_s":0,"trajectory_point_count":0,"trajectory_points":[]})",
         decoded_mid, error));
 
     // VehicleState 拒绝布尔字段伪装数字，保留 null 容忍。

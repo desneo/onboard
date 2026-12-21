@@ -741,14 +741,16 @@ int main() {
         state.value.yaw_deg = 42.0F;
         ini_files.write_midcourse(make_midcourse_ini_text("VelocityAcceleration"));
 
-        require(controller.begin("bad-target", store.gcs_target_revision(), error), "非法增量量测场景未启动");
+        require(controller.begin("bad-target", store.gcs_target_revision(), error, std::nullopt, 1, "task-real-alg"),
+                "非法增量量测场景未启动");
         for (int index = 0; index < 20; ++index) {
             events.publish(plane::communication::events::kGcsTargetReceived, target("bad-target", index));
         }
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "非法增量量测场景初始化失败: " + error);
         const auto telemetry_snapshot = controller.latest_state();
-        require(telemetry_snapshot.has_value() && telemetry_snapshot->seq > 0 && !telemetry_snapshot->phase.empty() &&
+        require(telemetry_snapshot.has_value() && telemetry_snapshot->taskId == "task-real-alg" &&
+                    telemetry_snapshot->seq > 0 && !telemetry_snapshot->phase.empty() &&
                     !telemetry_snapshot->trajectory_kind.empty() &&
                     telemetry_snapshot->trajectory_point_count == telemetry_snapshot->trajectory_points.size() &&
                     telemetry_snapshot->trajectory_point_count <= plane::algorithm::kMidcourseTrajectoryMaxPoints,

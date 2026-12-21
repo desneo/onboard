@@ -178,6 +178,7 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
     SPDLOG_INFO("AntiUav 任务已创建: taskId={} guidance_mode={} targetTrackId={} targetHistory.size={}", task.taskId,
                 plane::core::anti_uav_guidance_mode_name(guidance_mode),
                 task.targetTrackId.empty() ? "<自动>" : task.targetTrackId, task.targetHistory.size());
+    task_context_.taskId = task.taskId;
     task_context_.targetTrackId = task.targetTrackId;
     task_context_.targetHistoryStartRevision =
         target_store_.prepare_task_targets(task.targetTrackId, task.targetHistory);

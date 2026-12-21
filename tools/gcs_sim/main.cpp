@@ -645,10 +645,11 @@ int main(int argc, char** argv) {
             }
             midcourse_state_count.fetch_add(1);
             SPDLOG_INFO(
-                "收到 MidcourseState: senderId={} seq={} phase={} handover_feasible={} handover_ready={} "
+                "收到 MidcourseState: senderId={} taskId={} seq={} phase={} handover_feasible={} handover_ready={} "
                 "eta_s={:.2f} trajectory_kind={} trajectory_id={} trajectory_point_count={}",
-                envelope.sender_id, state.seq, state.phase, state.handover_feasible, state.handover_ready,
-                state.eta_s, state.trajectory_kind, state.trajectory_id, state.trajectory_point_count);
+                envelope.sender_id, state.taskId, state.seq, state.phase, state.handover_feasible,
+                state.handover_ready, state.eta_s, state.trajectory_kind, state.trajectory_id,
+                state.trajectory_point_count);
             return;
         }
         if (envelope.type == "SelfCheckResult") {

@@ -659,13 +659,15 @@ int main() {
             false, 0, plane::flight_control::TerminalGuidanceState::NotStarted, 1,
             std::chrono::steady_clock::now()};
         const int auto_lock_before_handover_session = camera.enable_calls;
-        require(controller.begin("log-target", store.gcs_target_revision(), error), "交班条件测试会话启动失败");
+        require(controller.begin("log-target", store.gcs_target_revision(), error, std::nullopt, 1, "task-log-1"),
+                "交班条件测试会话启动失败");
         publish_session_history();
         require(controller.tick(error) == plane::task::MidcourseController::TickResult::Running,
                 "交班条件测试初始化失败: " + error);
         const auto snapshot = controller.latest_state();
         require(snapshot.has_value(), "有效 update 后应生成 MidcourseState 快照");
-        require(snapshot->seq == static_cast<std::uint32_t>(algorithm_calls.update) &&
+        require(snapshot->taskId == "task-log-1" &&
+                    snapshot->seq == static_cast<std::uint32_t>(algorithm_calls.update) &&
                     snapshot->phase == "TrajectoryTracking" && snapshot->handover_feasible &&
                     snapshot->trajectory_kind == "Handover" && snapshot->trajectory_id == 7 &&
                     snapshot->trajectory_point_count == 2 && snapshot->trajectory_points.size() == 2 &&

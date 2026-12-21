@@ -787,7 +787,8 @@ bool to_payload(const plane::common::MidcourseState& value, std::string& out, st
                                                 finite_or_default(point.pos_ned_m[1]),
                                                 finite_or_default(point.pos_ned_m[2])})}});
         }
-        out = json{{"seq", value.seq},
+        out = json{{"taskId", value.taskId},
+                   {"seq", value.seq},
                    {"ned_origin", to_json(value.ned_origin)},
                    {"target_age_s", finite_or_default(value.target_age_s)},
                    {"phase", value.phase},
@@ -878,6 +879,12 @@ bool from_payload(const std::string& payload, plane::common::MidcourseState& out
         };
 
         plane::common::MidcourseState value;
+        const auto& task_id = in.at("taskId");
+        if (!task_id.is_string()) {
+            error = "MidcourseState.taskId 必须为字符串";
+            return false;
+        }
+        value.taskId = task_id.get<std::string>();
         std::uint64_t seq = 0;
         std::uint64_t trajectory_id = 0;
         std::uint64_t point_count = 0;

@@ -139,8 +139,10 @@ std::string enum_name_or(Enum value, const char* fallback) {
     return name.empty() ? std::string(fallback) : std::string(name);
 }
 
-plane::common::MidcourseState to_midcourse_state(const plane::algorithm::MidcourseTelemetry& raw) {
+plane::common::MidcourseState to_midcourse_state(const plane::algorithm::MidcourseTelemetry& raw,
+                                                 const std::string& task_id) {
     plane::common::MidcourseState state;
+    state.taskId = task_id;
     state.seq = raw.seq;
     state.ned_origin = raw.ned_origin;
     state.target_age_s = raw.target_age_s;
@@ -583,7 +585,7 @@ struct MidcourseController::Impl {
         plane::algorithm::MidcourseTelemetry telemetry;
         std::string telemetry_error;
         if (session->algorithm.getTelemetry(telemetry, telemetry_error)) {
-            set_latest_state(to_midcourse_state(telemetry));
+            set_latest_state(to_midcourse_state(telemetry, task_id));
             return;
         }
         auto& last_warn_ms = session->last_telemetry_warn_ms;
@@ -616,6 +618,7 @@ struct MidcourseController::Impl {
     plane::core::MidcourseHandoverSignal active_handover_signal =
         plane::core::MidcourseHandoverSignal::HandoverReady;
     int attack_attempt = 1;
+    std::string task_id;
     std::string requested_track_id;
     std::string locked_track_id;
     std::int64_t start_ms = 0;
@@ -664,7 +667,7 @@ void MidcourseController::shutdown() {
 bool MidcourseController::begin(const std::string& requested_track_id, std::uint64_t target_history_start_revision,
                                 std::string& error,
                                 std::optional<plane::core::MidcourseHandoverSignal> handover_signal_override,
-                                int attack_attempt) {
+                                int attack_attempt, const std::string& task_id) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->config.midcourse_target_timeout_ms <= 0) {
         error = "中制导配置非法: target_timeout_ms 必须为正整数";
@@ -690,6 +693,7 @@ bool MidcourseController::begin(const std::string& requested_track_id, std::uint
     impl_->task_gimbal_manual_override = false;
     impl_->active_handover_signal = handover_signal_override.value_or(impl_->config.midcourse_handover_signal);
     impl_->attack_attempt = attack_attempt;
+    impl_->task_id = task_id;
     impl_->requested_track_id = requested_track_id;
     impl_->locked_track_id.clear();
     impl_->target_revision = target_history_start_revision;
@@ -702,10 +706,10 @@ bool MidcourseController::begin(const std::string& requested_track_id, std::uint
     impl_->set_latest_state(std::nullopt);
     impl_->session.emplace();
     SPDLOG_INFO(
-        "中制导会话启动: requested_track_id={} target_history_start_revision={} target_history_size={} "
+        "中制导会话启动: taskId={} requested_track_id={} target_history_start_revision={} target_history_size={} "
         "target_timeout_ms={} handover_signal={} attack_attempt={}",
-        requested_track_id.empty() ? "<自动>" : requested_track_id, impl_->target_revision,
-        impl_->config.midcourse_target_history_size, impl_->config.midcourse_target_timeout_ms,
+        impl_->task_id.empty() ? "<无>" : impl_->task_id, requested_track_id.empty() ? "<自动>" : requested_track_id,
+        impl_->target_revision, impl_->config.midcourse_target_history_size, impl_->config.midcourse_target_timeout_ms,
         plane::core::midcourse_handover_signal_name(impl_->active_handover_signal), impl_->attack_attempt);
     return true;
 }
@@ -1003,6 +1007,7 @@ void MidcourseController::stop() {
         impl_->onboard_terminal_standby_started = false;
         impl_->handed_over_to_onboard_terminal = false;
         impl_->target_update_logged = false;
+        impl_->task_id.clear();
         impl_->requested_track_id.clear();
         impl_->locked_track_id.clear();
         impl_->last_measurement_timestamp_ms = 0;
