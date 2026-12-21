@@ -1,4 +1,6 @@
 #include <arpa/inet.h>
+#include <spdlog/sinks/base_sink.h>
+#include <spdlog/spdlog.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -8,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -30,6 +33,37 @@ namespace {
 void require(bool condition, const std::string& detail) {
     if (!condition) throw std::runtime_error(detail);
 }
+
+struct LogEntry {
+    spdlog::level::level_enum level;
+    std::string text;
+};
+
+class CaptureSink final : public spdlog::sinks::base_sink<std::mutex> {
+   public:
+    std::size_t count_exact(spdlog::level::level_enum level, const std::string& expected) const {
+        std::lock_guard<std::mutex> lock(entries_mutex_);
+        std::size_t total = 0;
+        for (const auto& entry : entries_) {
+            if (entry.level == level && entry.text == expected) {
+                ++total;
+            }
+        }
+        return total;
+    }
+
+   protected:
+    void sink_it_(const spdlog::details::log_msg& message) override {
+        std::lock_guard<std::mutex> lock(entries_mutex_);
+        entries_.push_back({message.level, std::string(message.payload.data(), message.payload.size())});
+    }
+
+    void flush_() override {}
+
+   private:
+    mutable std::mutex entries_mutex_;
+    std::vector<LogEntry> entries_;
+};
 
 int available_port() {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -283,9 +317,30 @@ int main() {
     plane::state::StateStore store(bus, config);
     Tasks tasks;
     plane::communication::CommunicationModule module(bus, config, store, tasks, &camera);
+    const auto previous_logger = spdlog::default_logger();
+    auto capture_sink = std::make_shared<CaptureSink>();
+    auto capture_logger = std::make_shared<spdlog::logger>("agent-info-test", capture_sink);
+    capture_logger->set_level(spdlog::level::info);
+    spdlog::set_default_logger(capture_logger);
+    struct LoggerGuard {
+        std::shared_ptr<spdlog::logger> previous;
+        ~LoggerGuard() { spdlog::set_default_logger(std::move(previous)); }
+    } logger_guard{previous_logger};
+
+    const AgentInfo expected_agent_info{config.plane_id, AgentType::Vehicle, config.board_ip, config.pod_video_url,
+                                        config.is_sim};
+    std::string expected_agent_info_payload;
+    require(to_payload(expected_agent_info, expected_agent_info_payload, error), error);
+    const std::string expected_publish_log = "已发布 AgentInfo: payload=" + expected_agent_info_payload;
+    const std::string expected_query_log = "已响应 AgentInfo 查询: payload=" + expected_agent_info_payload;
+
     require(module.init() && module.start(), "communication start failed");
     wait_count(1);  // 没有 GCS token 时，启动仍主动上报。
     quiet(1);
+    require(capture_sink->count_exact(spdlog::level::info, expected_publish_log) == 1,
+            "启动上报未打印完整 AgentInfo 载荷或重复打印");
+    require(capture_sink->count_exact(spdlog::level::info, expected_query_log) == 0,
+            "尚未查询时不应打印 AgentInfo 查询响应日志");
 
     auto encode_wire = [&](const Message& message) {
         std::string wire;
@@ -527,6 +582,8 @@ int main() {
     require(from_payload(reply.payload, info, error) && info.agentType == AgentType::Vehicle &&
                 info.boardIp == config.board_ip && info.videoUrl == config.pod_video_url && info.isSim,
             "查询结果与本机配置不一致");
+    require(capture_sink->count_exact(spdlog::level::info, expected_query_log) == 1,
+            "响应查询未打印完整 AgentInfo 载荷");
     require(!queryAgent(observer, "*", reply, error) && !error.empty(), "接受通配 agentId");
     require(!queryAgent(observer, "invalid/id", reply, error) && !error.empty(), "接受多段 agentId");
     require(!queryAgent(observer, config.plane_id, reply, error, 0), "接受无效超时");
@@ -673,6 +730,10 @@ int main() {
     }
     module.stop();
     wait_gcs_link(6, false);
+    require(capture_sink->count_exact(spdlog::level::info, expected_publish_log) == 7,
+            "AgentInfo 完整上报日志次数与实际事件广播次数不一致");
+    require(capture_sink->count_exact(spdlog::level::info, expected_query_log) == 1,
+            "AgentInfo 查询响应日志次数异常");
 
     // 验证 MidcourseState 序列化往返、非有限数清洗、非法输入拒绝，以及无吊舱时按 pod_state_report_hz 上报与退出停发。
     {

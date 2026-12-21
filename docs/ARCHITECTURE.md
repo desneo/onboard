@@ -331,7 +331,7 @@ Radar UDP :7790 ── gcs_sim ──┘
   - 飞控 `STATUSTEXT` 按 `[info]` 输出 `飞控 STATUSTEXT：type=<类型> text=<飞控原文>`；`GcsTarget` 接受时记录
     `trackId`、`timestamp_ms`、`history_size`、`revision` 与 `geoPos`，忽略时记录原因与原始字段；反无目标 `2 s`
     未更新本地监测以单调时钟判间隔、带时区偏移的墙钟显示上次接收时刻（从未收到记 `从未收到` 与 `timestamp_ms=<无>`）；
-    `PodState` 成功发布时仅在 `[debug]` 记录完整 `payload`；末制导除上述 `5 × tree_update_rate_hz` 节点进度外，仅在连接建立、`ready/ready_msg/state` 首次到达或变化、
+    `AgentInfo` 为事件驱动低频消息，成功发布或响应查询时在 `[info]` 记录完整 `payload`；`PodState` 成功发布时仅在 `[debug]` 记录完整 `payload`；末制导除上述 `5 × tree_update_rate_hz` 节点进度外，仅在连接建立、`ready/ready_msg/state` 首次到达或变化、
     交班、首次 `Start`、进入 `Striking/Failed`、超时及 `Stop/NotStarted` 清理时记录（`ready_msg` 低四位诊断翻译中
     位 2 始终附带 `geoPos.height` 或 `不可用`），周期状态与 `50 ms` 重试不逐帧打印。
 

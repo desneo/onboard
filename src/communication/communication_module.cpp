@@ -216,7 +216,9 @@ bool CommunicationModule::start() {
                 }
                 plane::common::Message message;
                 if (!make_message(config_.plane_id, agent_info(), message, query_error)) return false;
-                return encode_envelope(message, reply, query_error);
+                if (!encode_envelope(message, reply, query_error)) return false;
+                SPDLOG_INFO("已响应 AgentInfo 查询: payload={}", message.payload);
+                return true;
             },
             error) ||
         !transport_.declare_liveliness_token(plane_liveliness_key(config_.plane_id), error)) {
@@ -455,9 +457,7 @@ void CommunicationModule::worker_loop() {
             break;
         }
         if (send_agent_info) {
-            if (sendToAll(agent_info())) {
-                SPDLOG_INFO("已发布 AgentInfo: agentId={}", config_.plane_id);
-            }
+            sendToAll(agent_info());
         }
         report_states();
         const auto now = Clock::now();
@@ -725,7 +725,9 @@ bool CommunicationModule::send_message(const std::string& topic, const OutgoingM
             it->second.deadline_ms = deadline_ms;
         }
     }
-    if (envelope.type == plane::common::MessageType::PodState) {
+    if (envelope.type == plane::common::MessageType::AgentInfo) {
+        SPDLOG_INFO("已发布 AgentInfo: payload={}", envelope.payload);
+    } else if (envelope.type == plane::common::MessageType::PodState) {
         SPDLOG_DEBUG("已上报 PodState: payload={}", envelope.payload);
     }
     return true;
