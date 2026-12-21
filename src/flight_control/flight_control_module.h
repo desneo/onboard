@@ -43,6 +43,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void release() override;
 
     void begin_control(std::uint64_t execution_id) override;
+    void cancel_execution(std::uint64_t execution_id) override;
     bool end_control(std::uint64_t execution_id, bool acknowledge_takeover = false) override;
     bool control_can_advance() const override;
 
@@ -155,7 +156,10 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void clear_offboard_impl(bool during_stop);
     void request_landed_state_stream_if_needed();
     void request_motion_telemetry_rates_if_needed();
+    void request_current_mode_stream_if_needed();
     void suppress_raw_unused_streams_if_needed();
+    void on_flight_mode_observed(std::uint64_t generation, mavsdk::Telemetry::FlightMode value,
+                                 bool from_current_mode);
     void refresh_flight_control_params_cache_if_needed();
     void invalidate_flight_control_params_cache(const std::string& reason);
     plane::common::VehicleState build_own_state_locked() const;
@@ -173,12 +177,13 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void action_failed(ManualTakeover::Action action);
     void update_takeover_evidence();
     ManualTakeover::Evidence takeover_evidence_locked() const;
-    void apply_takeover_result_locked(const ManualTakeover::Result& result);
+    bool apply_takeover_result_locked(const ManualTakeover::Result& result);
+    bool is_takeover_or_canceled() const;
     bool upload_and_start_mission(const std::vector<plane::common::GeoPoint>& points, bool fly_through,
                                   std::string& error);
     bool set_velocity_setpoint(mavsdk::Offboard::VelocityNedYaw velocity,
                               std::optional<mavsdk::Offboard::AccelerationNed> acceleration, std::string& error);
-    bool start_offboard_and_commit(const OffboardHandle& handle, std::uint64_t gen, bool restarting,
+    bool start_offboard_and_commit(const OffboardHandle& handle, std::uint64_t gen,
                                    const std::function<void()>& commit_setpoint_locked, std::string& error);
     mavsdk::Action::Result await_action_result(
         const std::function<void(mavsdk::Action::ResultCallback)>& register_callback);
@@ -205,6 +210,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     mutable std::shared_mutex cache_mutex_;
     TelemetryCache cache_;
     mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_message_handle_;
+    mavsdk::MavlinkPassthrough::MessageHandle current_mode_message_handle_;
     std::optional<TerminalGuidanceStatus> terminal_guidance_status_;
     std::chrono::steady_clock::time_point last_terminal_guidance_invalid_log_{};
     // link_generation_ 标记连通边沿代次（业务重连检测）；connection_generation_ 标记 System 挂载代次（回调生命周期）。
@@ -216,6 +222,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool motion_rates_logged_ = false;
     bool telemetry_unused_rates_requested_ = false;
     std::size_t pending_telemetry_rate_requests_ = 0;
+    bool current_mode_rate_requested_ = false;
     bool raw_unused_streams_suppressed_ = false;
     std::optional<SelfCheckAction> self_check_action_;
     std::atomic<bool> connected_{false};
@@ -224,7 +231,10 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     mutable std::mutex control_mutex_;
     std::condition_variable control_cv_;
     ManualTakeover manual_takeover_;
+    ManualTakeover::Clock::time_point last_current_mode_at_{};
     std::uint64_t execution_id_ = 0;
+    std::atomic<std::uint64_t> active_execution_id_{0};
+    std::atomic<std::uint64_t> canceled_execution_id_{0};
     ManualTakeover::Clock::time_point mission_requested_at_{};
     int control_mission_total_ = 0;
     std::optional<ManualTakeoverEvent> takeover_event_;
@@ -245,9 +255,9 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     mavsdk::Offboard::Attitude attitude_setpoint_;
     OffboardSetpointKind offboard_setpoint_kind_ = OffboardSetpointKind::None;
     bool offboard_active_ = false;
+    bool offboard_start_attempted_ = false;
     bool offboard_handover_ = false;
     std::uint64_t offboard_generation_ = 0;
-    std::int64_t last_offboard_start_ms_ = 0;
 
     mutable std::mutex motion_listener_mutex_;
     std::function<void(const OwnMotionState&)> motion_state_listener_;

@@ -157,6 +157,30 @@ void test_concurrent_waiters_and_cancellation() {
     require(ok_count.load() == 4 && cancel_count.load() == 4, "并发完成与取消计数必须精确匹配");
 }
 
+void test_takeover_interrupts_long_rpc_wait_immediately() {
+    plane::flight_control::AsyncWaitHub hub;
+    std::atomic<bool> takeover{false};
+    std::function<void(FakeResult)> pending_cb;
+
+    std::thread notifier([&]() {
+        std::this_thread::sleep_for(20ms);
+        takeover.store(true, std::memory_order_release);
+        hub.notify_all();
+    });
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = hub.await<FakeResult>(
+        [&](std::function<void(FakeResult)> cb) { pending_cb = std::move(cb); }, FakeResult::Canceled,
+        FakeResult::Timeout, 15000ms, [&]() { return takeover.load(std::memory_order_acquire); });
+    notifier.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    require(result == FakeResult::Canceled, "接管中断长时 RPC 等待应返回 canceled_result");
+    require(elapsed < 200ms, "接管唤醒应立即中断 15 秒等待");
+    if (pending_cb) {
+        pending_cb(FakeResult::Ok);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -166,5 +190,6 @@ int main() {
     test_notify_all_interrupts_waiter();
     test_timeout_returns_timeout_result();
     test_concurrent_waiters_and_cancellation();
+    test_takeover_interrupts_long_rpc_wait_immediately();
     return 0;
 }

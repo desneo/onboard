@@ -269,7 +269,7 @@ ctest --test-dir /tmp/onboard_build -R '^mission_node_timeout$' --output-on-fail
 - 航点/航线前置拦截未连接、未解锁或未起飞状态；`StartMission` 后超过 `[behavior_tree].mission_start_timeout_ms`（默认 `3000 毫秒`）
   仍未进入 `Mission` 模式且任务未完成时立即失败，并在详情中附带实际 `flight_mode` 与本次下发后的飞控告警级 `STATUSTEXT` 原文；
   未进入 `Mission` 前不误报「单航点/航线飞行中」。
-- 进入 `Mission` 后发生飞控异常退出 `Mission`（如 `ReturnToLaunch`、`Land`、`Offboard` 或持续超过 `500 毫秒`的未完成 `Hold`）、
+- 进入 `Mission` 后发生飞控异常退出 `Mission`（如 `ReturnToLaunch`、`Land`、`Offboard` 或持续超过 `1500 毫秒`的未完成 `Hold`）、
   飞控断连/重连、上锁、离地状态丢失或航点总数异常变化时立即失败。
 - 航线进度每 `5 × tree_update_rate_hz` 次 tick 打印一次：未进入 `Mission` 前提示等待进入 `Mission` 模式，进入后首条进度回调到达前提示等待，
   收到后记录当前航点（飞向第 10 个航点显示 `10/100`，飞向最后一个航点显示 `100/100`），完成时记录节点结果；
@@ -380,29 +380,25 @@ TCP 另须验证流式拆包/粘包/坏帧重同步、对端断开后的自动�
 | Waypoint | 上传单航点并校验进入 `Mission` 模式与 Mission Progress；前置状态不满足、启动超时未进 `Mission` 或运行中异常退模式/断连/上锁/着地时立即失败并向地面站上报 `command_finished(Failed)` 与 `command_dispatch_failed` |
 | Route | 未起飞时自动解锁并起飞；开始前调整到首航点相对高度；随后按顺序执行多航点并以 `Mission` 状态和 Mission Progress 判定异常与完成；正常飞行超过普通节点超时仍继续等待完成，新指令仍可替换航线 |
 | StopMotor | 仅接受地面站人工指令，不由任务自主触发 |
-| Attitude Offboard | 先发送合法姿态／推力设定值再启动 Offboard，按 50 ms 重发；起飞完成切换覆盖 Offboard 时能够限频恢复；停止任务时停止 Offboard 并清空缓存 |
+| Attitude Offboard | 先发送合法姿态／推力设定值再启动 Offboard，按 50 ms 重发；同一 Offboard 会话激活后不自动重发 OffboardStart；停止任务时停止 Offboard 并清空缓存 |
 
 实机执行 StopMotor 和撞击相关测试前必须确认安全区域和测试授权。
 
 ### 6.1 人工接管
 
-运行 `ctest --test-dir /tmp/onboard_build -R '^(manual_takeover|task_scheduler_takeover)$' --output-on-failure` 验证模式基线、快速切换、
-起飞结束的正常 `Hold` 交接、航点完成遥测核对、接管前后模式、任务中止，以及接管操作日志和告警的单次记录。
+运行 `ctest --test-dir /tmp/onboard_build -R '^(manual_takeover|task_scheduler_takeover|flight_control_async_wait)$' --output-on-failure`
+验证 PX4 `custom_mode` 全量解码、模式基线、快速切换、起飞结束的正常 `Hold` 交接、航点完成遥测核对、接管前后模式、任务中止、异步等待即时唤醒，以及接管操作日志和告警的单次记录。
 
-将机载程序部署到 `uav1` 的 `/home/firefly/plane`。连接 `192.168.1.56` 的 PX4 SITL，使用 `mavlink status` 确认连到 `uav1`
-的机载链路，再在该 PX4 实例的控制台调高机载链路 `HEARTBEAT` 频率（端口取 PX4 侧实例的本地 UDP 端口）：
-
-```console
-mavlink stream -u <机载链路的PX4本地UDP端口> -s HEARTBEAT -r 20
-```
-
-抓取机载实际收到的 `HEARTBEAT`，核对其模式和接收间隔。用 SITL 模式控制模拟三档拨动，约 100 ms 的短时切换以实际收到的模式帧为准。实体遥控器的三档映射在台架上复验。
+将机载程序部署到 `uav1` 的 `/home/firefly/plane`，连接 `192.168.1.56` 的 PX4 SITL 后，先核对启动日志确认标准 MAVLink
+`CURRENT_MODE (436)` 流已自动开启并激活（`CURRENT_MODE 遥测速率已设置: current_mode_rate_hz=20` 与
+`飞控 CURRENT_MODE 模式通道已激活`），再依次完成正常业务模式识别与人工接管低延迟实测。实体遥控器的三档映射在台架上复验。
 
 | 场景 | 通过标准 |
 | --- | --- |
+| 正常飞行模式识别（`Takeoff`、`Mission`、`Hover`、`RTL`、`Land`） | 在 `CURRENT_MODE (436)` 激活状态下，逐项执行起飞、航点/航线、悬停、返航与降落：日志准确记录 `value=Takeoff`、`value=Mission`、`value=Hold`、`value=ReturnToLaunch`、`value=Land`，各指令正常结束（`status=Completed`），全程不误触发 `manual_takeover`（含 `Takeoff → Hold` 与 `ReturnToLaunch → Land` 自动交接）。 |
 | 飞前 `Position`，随后由程序接手 | 正常起飞并进入预期自动模式。启动和重连时的首个模式不触发接管。 |
 | 正常 `Hold` | 起飞完成后的 `Takeoff → Hold` 直接按正常交接处理，不受遥测晚到影响；`Hover`、临时高度航点与正式航点正常结束均不记录接管操作日志或发送接管告警。起飞尾段短暂覆盖 Offboard 后仍可正常交接。 |
-| `Mission` 或 `Offboard` 中切入 `Loiter`、`Stabilized`、`Position` | 逐个独立验证三个入口，检查 PX4 的实际模式。接管操作日志和 `manual_takeover` 告警均包含前后模式 `previous`、`value`、停止自动控制操作，以及被中止的 `taskId` 或 `commandId`，二者内容一致。航线未完成时进入 `Loiter`，在核对窗口结束前暂停下发，随后中止。接管后的出站抓包没有旧飞控指令、Offboard 设定值或切换 `Hold` 的清理报文。 |
+| `Mission` 或 `Offboard`（含 `E2e`）中切入 `Loiter`、`Stabilized`、`Position`、`Altctl`、`Manual`、`RTL` | 逐个独立验证切入模式，检查在 `CURRENT_MODE (436)` 下模式切换能以低延迟（百毫秒内）触发接管，PX4 实际模式保持飞手/飞控选定模式且不被机载重发 `OffboardStart` 抢回。接管操作日志和 `manual_takeover` 告警均包含前后模式 `previous`、`value`、停止自动控制操作，以及被中止的 `taskId` 或 `commandId`，二者内容一致。航线未完成时进入 `Loiter`，在核对窗口结束前暂停下发，随后中止。接管后的出站抓包没有旧飞控指令、Offboard 设定值或切换 `Hold` 的清理报文。 |
 | `Hold` 核对期间快速切换 | `Mission → Hold → Mission` 核对超时后仍按首次 `Mission → Hold` 判定，日志与告警保留 `previous=Mission value=Hold`。另行验证 `Mission → Hold → Stabilized` 时立即接管，记录 `previous=Hold value=Stabilized`。 |
 | 快速拨动 `Loiter → Stabilized → Position` | 第一次符合接管条件即中止。同一次执行只产生一条接管操作日志和一条 `manual_takeover` 告警，Task 上报 `Aborted`。旧报文重传只回 `Ack`，清理完成后新的 Task 或 Command 可以执行。 |
 | 地面站界面 | 提示条显示飞机、实际模式和被中止的 Task 或 Command。重复收包或轮询时，界面只提示一次。 |

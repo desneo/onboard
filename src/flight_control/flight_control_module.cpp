@@ -17,6 +17,7 @@
 #include "core/time_utils.h"
 #include "flight_control/attitude_conversion.h"
 #include "flight_control/flight_control_events.h"
+#include "flight_control/px4_flight_mode.h"
 #include "flight_control/terminal_guidance_diagnostics.h"
 #include "flight_control/terminal_guidance_protocol.h"
 #include "state/state_events.h"
@@ -30,15 +31,18 @@ namespace {
 
 constexpr int kMonitorIntervalMs = 200;
 constexpr int kOffboardIntervalMs = 50;
-constexpr int kOffboardRestartIntervalMs = 1000;
 constexpr int kWaitLogIntervalMs = 5000;
 constexpr int kFlightControlParamsRetryIntervalMs = 5000;
 constexpr auto kAsyncRpcTimeout = std::chrono::seconds(15);
+constexpr auto kStartOffboardTimeout = std::chrono::seconds(3);
 constexpr auto kStopOffboardTimeout = std::chrono::milliseconds(500);
 constexpr double kLandedStateRateHz = 2.0;
 // 场景 02 的机载 MAVLink 链路会按带宽压低遥测速率。
 constexpr double kSimLandedStateRateHz = 10.0;
 constexpr double kFixedwingMetricsRateHz = 2.0;
+constexpr int kCurrentModeRateHz = 20;
+constexpr float kCurrentModeIntervalUs = 1000000.0F / static_cast<float>(kCurrentModeRateHz);
+constexpr auto kCurrentModeFreshness = std::chrono::seconds(3);
 constexpr double kDisableStreamRateHz = -1.0;
 constexpr float kDisableMessageIntervalUs = -1.0F;
 constexpr auto kLandedStateStreamRetryInterval = std::chrono::seconds(5);
@@ -232,8 +236,20 @@ void FlightControlModule::release() {}
 void FlightControlModule::begin_control(std::uint64_t execution_id) {
     std::lock_guard<std::mutex> lock(control_mutex_);
     execution_id_ = execution_id;
+    canceled_execution_id_.store(0, std::memory_order_release);
+    active_execution_id_.store(execution_id, std::memory_order_release);
     control_mission_total_ = 0;
     manual_takeover_.start();
+}
+
+void FlightControlModule::cancel_execution(std::uint64_t execution_id) {
+    if (execution_id == 0) {
+        return;
+    }
+    if (active_execution_id_.load(std::memory_order_acquire) == execution_id) {
+        canceled_execution_id_.store(execution_id, std::memory_order_release);
+        await_hub_.notify_all();
+    }
 }
 
 bool FlightControlModule::end_control(std::uint64_t execution_id, bool acknowledge_takeover) {
@@ -248,6 +264,8 @@ bool FlightControlModule::end_control(std::uint64_t execution_id, bool acknowled
         return false;
     }
     execution_id_ = 0;
+    active_execution_id_.store(0, std::memory_order_release);
+    canceled_execution_id_.store(0, std::memory_order_release);
     manual_takeover_.finish();
     takeover_event_.reset();
     control_gate_ = ControlGate::Open;
@@ -255,6 +273,14 @@ bool FlightControlModule::end_control(std::uint64_t execution_id, bool acknowled
 }
 
 bool FlightControlModule::control_can_advance() const { return control_gate_ == ControlGate::Open; }
+
+bool FlightControlModule::is_takeover_or_canceled() const {
+    if (control_gate_.load() == ControlGate::Takeover) {
+        return true;
+    }
+    const std::uint64_t active_id = active_execution_id_.load(std::memory_order_acquire);
+    return active_id != 0 && canceled_execution_id_.load(std::memory_order_acquire) == active_id;
+}
 
 bool FlightControlModule::wait_for_control(std::string& error) {
     if (control_can_advance()) {
@@ -283,15 +309,23 @@ bool FlightControlModule::expect_action(ManualTakeover::Action action, std::stri
             control_mission_total_ = mission_total;
         }
         manual_takeover_.expect(action, now);
+        control_cv_.notify_all();
     }
     return true;
 }
 
 void FlightControlModule::action_failed(ManualTakeover::Action action) {
-    std::lock_guard<std::mutex> lock(control_mutex_);
-    manual_takeover_.action_failed(action);
-    if (control_gate_ == ControlGate::CheckingHold) {
-        apply_takeover_result_locked(manual_takeover_.update(takeover_evidence_locked(), ManualTakeover::Clock::now()));
+    bool entered_takeover = false;
+    {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        manual_takeover_.action_failed(action);
+        if (control_gate_ == ControlGate::CheckingHold) {
+            entered_takeover = apply_takeover_result_locked(
+                manual_takeover_.update(takeover_evidence_locked(), ManualTakeover::Clock::now()));
+        }
+    }
+    if (entered_takeover) {
+        await_hub_.notify_all();
     }
 }
 
@@ -301,26 +335,36 @@ ManualTakeover::Evidence FlightControlModule::takeover_evidence_locked() const {
             cache_.mission_total == control_mission_total_ && cache_.mission_current >= cache_.mission_total};
 }
 
-void FlightControlModule::apply_takeover_result_locked(const ManualTakeover::Result& result) {
+bool FlightControlModule::apply_takeover_result_locked(const ManualTakeover::Result& result) {
     if (control_gate_ == ControlGate::Takeover) {
-        return;
+        return false;
     }
+    bool entered_takeover = false;
     if (result.takeover && execution_id_ != 0) {
         control_gate_ = ControlGate::Takeover;
         takeover_event_ = ManualTakeoverEvent{execution_id_, std::string(magic_enum::enum_name(*result.takeover)),
                                              std::string(magic_enum::enum_name(result.previous))};
+        entered_takeover = true;
     } else {
         control_gate_ = result.pending ? ControlGate::CheckingHold : ControlGate::Open;
     }
     control_cv_.notify_all();
+    return entered_takeover;
 }
 
 void FlightControlModule::update_takeover_evidence() {
     if (control_gate_ != ControlGate::CheckingHold) {
         return;
     }
-    std::lock_guard<std::mutex> lock(control_mutex_);
-    apply_takeover_result_locked(manual_takeover_.update(takeover_evidence_locked(), ManualTakeover::Clock::now()));
+    bool entered_takeover = false;
+    {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        entered_takeover = apply_takeover_result_locked(
+            manual_takeover_.update(takeover_evidence_locked(), ManualTakeover::Clock::now()));
+    }
+    if (entered_takeover) {
+        await_hub_.notify_all();
+    }
 }
 
 void FlightControlModule::manual_takeover_loop() {
@@ -333,10 +377,15 @@ void FlightControlModule::manual_takeover_loop() {
             event_bus_.publish(events::kManualTakeover, event);
             lock.lock();
         } else if (const auto deadline = manual_takeover_.deadline();
-                   deadline && control_gate_ == ControlGate::CheckingHold) {
+                   deadline && control_gate_ != ControlGate::Takeover) {
             if (control_cv_.wait_until(lock, *deadline) == std::cv_status::timeout) {
-                apply_takeover_result_locked(
+                const bool entered_takeover = apply_takeover_result_locked(
                     manual_takeover_.update(takeover_evidence_locked(), ManualTakeover::Clock::now()));
+                if (entered_takeover) {
+                    lock.unlock();
+                    await_hub_.notify_all();
+                    lock.lock();
+                }
             }
         } else {
             control_cv_.wait(lock);
@@ -352,10 +401,10 @@ std::shared_ptr<const FlightControlModule::PluginSet> FlightControlModule::curre
 void FlightControlModule::reset_offboard_state() {
     std::lock_guard<std::mutex> lock(offboard_mutex_);
     offboard_active_ = false;
+    offboard_start_attempted_ = false;
     offboard_handover_ = false;
     offboard_setpoint_kind_ = OffboardSetpointKind::None;
     acceleration_setpoint_.reset();
-    last_offboard_start_ms_ = 0;
     ++offboard_generation_;
 }
 
@@ -363,14 +412,14 @@ mavsdk::Action::Result FlightControlModule::await_action_result(
     const std::function<void(mavsdk::Action::ResultCallback)>& register_callback) {
     return await_hub_.await<mavsdk::Action::Result>(
         register_callback, mavsdk::Action::Result::ConnectionError, mavsdk::Action::Result::Timeout, kAsyncRpcTimeout,
-        [this]() { return !running_.load() || !connected_.load(); });
+        [this]() { return !running_.load() || !connected_.load() || is_takeover_or_canceled(); });
 }
 
 mavsdk::Mission::Result FlightControlModule::await_mission_result(
     const std::function<void(mavsdk::Mission::ResultCallback)>& register_callback) {
     return await_hub_.await<mavsdk::Mission::Result>(
         register_callback, mavsdk::Mission::Result::NoSystem, mavsdk::Mission::Result::Timeout, kAsyncRpcTimeout,
-        [this]() { return !running_.load() || !connected_.load(); });
+        [this]() { return !running_.load() || !connected_.load() || is_takeover_or_canceled(); });
 }
 
 mavsdk::Offboard::Result FlightControlModule::await_offboard_result(
@@ -378,7 +427,15 @@ mavsdk::Offboard::Result FlightControlModule::await_offboard_result(
     bool allow_when_stopping) {
     return await_hub_.await<mavsdk::Offboard::Result>(
         register_callback, mavsdk::Offboard::Result::ConnectionError, mavsdk::Offboard::Result::Timeout, timeout,
-        [this, allow_when_stopping]() { return (!allow_when_stopping && !running_.load()) || !connected_.load(); });
+        [this, allow_when_stopping]() {
+            if (!connected_.load() || control_gate_.load() == ControlGate::Takeover) {
+                return true;
+            }
+            if (allow_when_stopping) {
+                return false;
+            }
+            return !running_.load() || is_takeover_or_canceled();
+        });
 }
 
 void FlightControlModule::monitor_loop() {
@@ -430,6 +487,7 @@ void FlightControlModule::monitor_loop() {
         }
         request_landed_state_stream_if_needed();
         request_motion_telemetry_rates_if_needed();
+        request_current_mode_stream_if_needed();
         suppress_raw_unused_streams_if_needed();
         refresh_flight_control_params_cache_if_needed();
     }
@@ -545,6 +603,20 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
                 }
             }
         });
+    const auto current_mode_handle = bundle->passthrough->subscribe_message(
+        MAVLINK_MSG_ID_CURRENT_MODE,
+        [this, generation, target_system_id, target_component_id](const mavlink_message_t& message) {
+            if (message.sysid != target_system_id || message.compid != target_component_id) {
+                return;
+            }
+            mavlink_current_mode_t current_mode{};
+            mavlink_msg_current_mode_decode(&message, &current_mode);
+            const auto mode = decode_px4_custom_mode(current_mode.custom_mode);
+            if (mode == mavsdk::Telemetry::FlightMode::Unknown) {
+                return;
+            }
+            on_flight_mode_observed(generation, mode, /*from_current_mode=*/true);
+        });
 
     // 先注册 subscribe_is_connected 再同步当前连接状态，避免建链边沿丢失窗口。
     const auto is_connected_handle = system->subscribe_is_connected([this, generation](bool connected) {
@@ -560,12 +632,13 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
                 link_alert = update_link_state_locked(connected);
                 monitor_snapshot = build_own_state_locked();
             }
-            if (!connected) {
+            if (!connected && control_gate_ == ControlGate::CheckingHold) {
                 if (const auto deadline = manual_takeover_.deadline()) {
                     apply_takeover_result_locked(manual_takeover_.update({}, *deadline));
                 }
             }
             manual_takeover_.reset_link();
+            last_current_mode_at_ = {};
             apply_takeover_result_locked({});
         }
         if (!connected) {
@@ -602,9 +675,11 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     plane::common::VehicleState monitor_snapshot;
     {
         std::lock_guard<std::mutex> control_lock(control_mutex_);
+        last_current_mode_at_ = {};
         const bool connected = system->is_connected();
         std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         terminal_guidance_message_handle_ = terminal_guidance_handle;
+        current_mode_message_handle_ = current_mode_handle;
         terminal_guidance_status_.reset();
         link_alert = update_link_state_locked(connected);
         monitor_snapshot = build_own_state_locked();
@@ -755,28 +830,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         }
     });
     bundle->telemetry->subscribe_flight_mode([this, generation](mavsdk::Telemetry::FlightMode value) {
-        mavsdk::Telemetry::FlightMode previous;
-        std::optional<plane::common::Alert> diagnostic;
-        {
-            std::lock_guard<std::mutex> lock(control_mutex_);
-            if (!connected_ || connection_generation_ != generation) {
-                return;
-            }
-            const auto now = ManualTakeover::Clock::now();
-            {
-                std::unique_lock<std::shared_mutex> cache_lock(cache_mutex_);
-                previous = cache_.flight_mode;
-                cache_.flight_mode = value;
-                cache_.mode_updated = now;
-                diagnostic = diagnostics_.flight_mode(generation, std::string(magic_enum::enum_name(value)));
-            }
-            apply_takeover_result_locked(manual_takeover_.observe(value, takeover_evidence_locked(), now));
-        }
-        if (value != previous) {
-            SPDLOG_INFO("飞控飞行模式变化: previous={} value={}", magic_enum::enum_name(previous),
-                        magic_enum::enum_name(value));
-        }
-        publish_diagnostic(diagnostic);
+        on_flight_mode_observed(generation, value, /*from_current_mode=*/false);
     });
     bundle->telemetry->subscribe_armed([this, generation](bool value) {
         std::optional<plane::common::Alert> diagnostic;
@@ -858,6 +912,7 @@ void FlightControlModule::detach_system() {
     }
 
     mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_handle;
+    mavsdk::MavlinkPassthrough::MessageHandle current_mode_handle;
     std::optional<plane::common::Alert> link_alert;
     {
         std::lock_guard<std::mutex> lock(control_mutex_);
@@ -867,12 +922,17 @@ void FlightControlModule::detach_system() {
             link_alert = update_link_state_locked(false);
             terminal_guidance_handle = terminal_guidance_message_handle_;
             terminal_guidance_message_handle_ = {};
+            current_mode_handle = current_mode_message_handle_;
+            current_mode_message_handle_ = {};
             terminal_guidance_status_.reset();
         }
-        if (const auto deadline = manual_takeover_.deadline()) {
-            apply_takeover_result_locked(manual_takeover_.update({}, *deadline));
+        if (control_gate_ == ControlGate::CheckingHold) {
+            if (const auto deadline = manual_takeover_.deadline()) {
+                apply_takeover_result_locked(manual_takeover_.update({}, *deadline));
+            }
         }
         manual_takeover_.reset_link();
+        last_current_mode_at_ = {};
         apply_takeover_result_locked({});
     }
     await_hub_.notify_all();
@@ -883,14 +943,17 @@ void FlightControlModule::detach_system() {
     if (plugins && plugins->passthrough && terminal_guidance_handle.valid()) {
         plugins->passthrough->unsubscribe_message(MAVLINK_MSG_ID_TUNNEL, terminal_guidance_handle);
     }
+    if (plugins && plugins->passthrough && current_mode_handle.valid()) {
+        plugins->passthrough->unsubscribe_message(MAVLINK_MSG_ID_CURRENT_MODE, current_mode_handle);
+    }
     OffboardHandle old_offboard;
     {
         std::lock_guard<std::mutex> lock(offboard_mutex_);
         offboard_active_ = false;
+        offboard_start_attempted_ = false;
         offboard_handover_ = false;
         offboard_setpoint_kind_ = OffboardSetpointKind::None;
         acceleration_setpoint_.reset();
-        last_offboard_start_ms_ = 0;
         ++offboard_generation_;
         old_offboard = std::move(offboard_handle_);
     }
@@ -953,6 +1016,7 @@ std::optional<plane::common::Alert> FlightControlModule::update_link_state_locke
     motion_rates_logged_ = false;
     telemetry_unused_rates_requested_ = false;
     pending_telemetry_rate_requests_ = 0;
+    current_mode_rate_requested_ = false;
     raw_unused_streams_suppressed_ = false;
     return diagnostic;
 }
@@ -1138,6 +1202,96 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
                                                                make_aux_callback("ACTUATOR_CONTROL_TARGET"));
     plugins->telemetry->set_rate_actuator_output_status_async(kDisableStreamRateHz,
                                                               make_aux_callback("ACTUATOR_OUTPUT_STATUS"));
+}
+
+void FlightControlModule::on_flight_mode_observed(std::uint64_t generation, mavsdk::Telemetry::FlightMode value,
+                                                  bool from_current_mode) {
+    mavsdk::Telemetry::FlightMode previous = mavsdk::Telemetry::FlightMode::Unknown;
+    std::optional<plane::common::Alert> diagnostic;
+    bool entered_takeover = false;
+    bool activated_current_mode = false;
+    {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (!connected_ || connection_generation_ != generation) {
+            return;
+        }
+        const auto now = ManualTakeover::Clock::now();
+        if (from_current_mode) {
+            activated_current_mode = (last_current_mode_at_ == ManualTakeover::Clock::time_point{});
+            last_current_mode_at_ = now;
+        } else if (last_current_mode_at_ != ManualTakeover::Clock::time_point{} &&
+                   now - last_current_mode_at_ < kCurrentModeFreshness) {
+            return;
+        }
+        // 先完成接管判定并切换 control_gate_，再对外更新 cache_.flight_mode，消除门控未关先读到新模式的竞态。
+        entered_takeover =
+            apply_takeover_result_locked(manual_takeover_.observe(value, takeover_evidence_locked(), now));
+        {
+            std::unique_lock<std::shared_mutex> cache_lock(cache_mutex_);
+            previous = cache_.flight_mode;
+            cache_.flight_mode = value;
+            cache_.mode_updated = now;
+            diagnostic = diagnostics_.flight_mode(generation, std::string(magic_enum::enum_name(value)));
+        }
+    }
+    if (entered_takeover) {
+        await_hub_.notify_all();
+    }
+    if (activated_current_mode) {
+        SPDLOG_INFO("飞控 CURRENT_MODE 模式通道已激活");
+    }
+    if (value != previous) {
+        SPDLOG_INFO("飞控飞行模式变化: previous={} value={}", magic_enum::enum_name(previous),
+                    magic_enum::enum_name(value));
+    }
+    publish_diagnostic(diagnostic);
+}
+
+void FlightControlModule::request_current_mode_stream_if_needed() {
+    auto plugins = current_plugins();
+    if (!plugins || !plugins->passthrough) {
+        return;
+    }
+    std::uint64_t generation = 0;
+    std::uint64_t link_gen = 0;
+    {
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (!running_ || !connected_ || self_check_action_ || current_mode_rate_requested_ ||
+            pending_telemetry_rate_requests_ != 0) {
+            return;
+        }
+        current_mode_rate_requested_ = true;
+        generation = connection_generation_.load();
+        link_gen = link_generation_;
+    }
+    const auto& link = plugins->passthrough;
+    mavsdk::MavlinkPassthrough::CommandLong command{};
+    command.target_sysid = link->get_target_sysid();
+    command.target_compid = link->get_target_compid();
+    command.command = MAV_CMD_SET_MESSAGE_INTERVAL;
+    command.param1 = static_cast<float>(MAVLINK_MSG_ID_CURRENT_MODE);
+    command.param2 = kCurrentModeIntervalUs;
+    const auto result = link->send_command_long(command);
+    bool interrupted_by_self_check = false;
+    {
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (!running_ || !connected_ || connection_generation_ != generation || link_generation_ != link_gen) {
+            return;
+        }
+        if (result != mavsdk::MavlinkPassthrough::Result::Success && self_check_action_) {
+            current_mode_rate_requested_ = false;
+            interrupted_by_self_check = true;
+        }
+    }
+    if (interrupted_by_self_check) {
+        return;
+    }
+    if (result == mavsdk::MavlinkPassthrough::Result::Success) {
+        SPDLOG_INFO("飞控机载链路 CURRENT_MODE 遥测速率已设置: current_mode_rate_hz={}", kCurrentModeRateHz);
+    } else {
+        SPDLOG_DEBUG("设置飞控机载链路 CURRENT_MODE 遥测速率未生效: current_mode_rate_hz={} ({})",
+                     kCurrentModeRateHz, result_text(result));
+    }
 }
 
 void FlightControlModule::suppress_raw_unused_streams_if_needed() {
@@ -1682,13 +1836,14 @@ bool FlightControlModule::takeoff(float height_m, std::string& error) {
 
 bool FlightControlModule::land(std::string& error) {
     auto plugins = ensure_connected_plugins(error, "Land");
-    if (!plugins) {
+    if (!plugins || !expect_action(ManualTakeover::Action::Land, error)) {
         return false;
     }
     report_command_started("Land");
     const auto result = await_action_result(
         [action = plugins->action](mavsdk::Action::ResultCallback cb) { action->land_async(std::move(cb)); });
     if (result != mavsdk::Action::Result::Success) {
+        action_failed(ManualTakeover::Action::Land);
         error = "下发飞控Land 失败: " + result_text(result);
         report_command_failed(error);
         return false;
@@ -1699,7 +1854,7 @@ bool FlightControlModule::land(std::string& error) {
 
 bool FlightControlModule::return_to_launch(std::string& error) {
     auto plugins = ensure_connected_plugins(error, "ReturnToLaunch");
-    if (!plugins) {
+    if (!plugins || !expect_action(ManualTakeover::Action::ReturnToLaunch, error)) {
         return false;
     }
     report_command_started("ReturnToLaunch");
@@ -1707,6 +1862,7 @@ bool FlightControlModule::return_to_launch(std::string& error) {
         action->return_to_launch_async(std::move(cb));
     });
     if (result != mavsdk::Action::Result::Success) {
+        action_failed(ManualTakeover::Action::ReturnToLaunch);
         error = "下发飞控ReturnToLaunch 失败: " + result_text(result);
         report_command_failed(error);
         return false;
@@ -1893,21 +2049,22 @@ bool FlightControlModule::set_ned_velocity_acceleration(const plane::common::Vel
     return set_velocity_setpoint(velocity, acceleration, error);
 }
 
-bool FlightControlModule::start_offboard_and_commit(const OffboardHandle& handle, std::uint64_t gen, bool restarting,
+bool FlightControlModule::start_offboard_and_commit(const OffboardHandle& handle, std::uint64_t gen,
                                                     const std::function<void()>& commit_setpoint_locked,
                                                     std::string& error) {
-    report_command_started(restarting ? "OffboardStart（重新启动）" : "OffboardStart");
+    {
+        std::lock_guard<std::mutex> lock(offboard_mutex_);
+        if (offboard_generation_ != gen || !connected_ || !control_can_advance()) {
+            error = "Offboard 启动前状态已失效";
+            return false;
+        }
+        offboard_start_attempted_ = true;
+    }
+    report_command_started("OffboardStart");
     const auto start_result = await_offboard_result(
         [offboard = handle.offboard](mavsdk::Offboard::ResultCallback cb) { offboard->start_async(std::move(cb)); },
-        kAsyncRpcTimeout);
-    const std::int64_t done_ms = now_ms();
+        kStartOffboardTimeout);
     if (start_result != mavsdk::Offboard::Result::Success) {
-        {
-            std::lock_guard<std::mutex> lock(offboard_mutex_);
-            if (offboard_generation_ == gen) {
-                last_offboard_start_ms_ = done_ms;
-            }
-        }
         error = "下发飞控 OffboardStart 失败: " + result_text(start_result);
         report_command_failed(error);
         return false;
@@ -1917,13 +2074,12 @@ bool FlightControlModule::start_offboard_and_commit(const OffboardHandle& handle
     bool should_rollback_stop = false;
     {
         std::lock_guard<std::mutex> lock(offboard_mutex_);
-        if (offboard_generation_ == gen && connected_ && control_can_advance()) {
+        if (offboard_generation_ == gen && connected_ && control_can_advance() && !is_takeover_or_canceled()) {
             if (commit_setpoint_locked) {
                 commit_setpoint_locked();
             }
             offboard_active_ = true;
             offboard_handover_ = false;
-            last_offboard_start_ms_ = done_ms;
             committed = true;
         } else {
             // 仅在同一 Offboard 实例未交班、未激活且仍保有控制权时回滚停止，防止误退末制导交班或触发人工接管。
@@ -1946,6 +2102,9 @@ bool FlightControlModule::start_offboard_and_commit(const OffboardHandle& handle
             }
         }
         error = "Offboard 启动期间状态已失效";
+        return false;
+    }
+    if (!expect_action(ManualTakeover::Action::Offboard, error)) {
         return false;
     }
     return true;
@@ -2001,7 +2160,7 @@ bool FlightControlModule::set_velocity_setpoint(mavsdk::Offboard::VelocityNedYaw
         return false;
     }
     if (!start_offboard_and_commit(
-            handle, gen, /*restarting=*/false,
+            handle, gen,
             [&]() {
                 velocity_setpoint_ = velocity;
                 acceleration_setpoint_ = acceleration;
@@ -2044,14 +2203,9 @@ bool FlightControlModule::set_attitude(const AttitudeSetpoint& command, std::str
     setpoint.yaw_deg = converted.yaw_deg;
     setpoint.thrust_value = converted.thrust;
 
-    bool telemetry_offboard = false;
-    {
-        std::shared_lock<std::shared_mutex> lock(cache_mutex_);
-        telemetry_offboard = cache_.flight_mode == mavsdk::Telemetry::FlightMode::Offboard;
-    }
-
     OffboardHandle handle;
     std::uint64_t gen = 0;
+    bool already_active = false;
     {
         std::lock_guard<std::mutex> lock(offboard_mutex_);
         if (!offboard_handle_.offboard || !connected_) {
@@ -2059,6 +2213,7 @@ bool FlightControlModule::set_attitude(const AttitudeSetpoint& command, std::str
         } else {
             handle = offboard_handle_;
             gen = offboard_generation_;
+            already_active = offboard_active_;
             attitude_setpoint_ = setpoint;
             offboard_setpoint_kind_ = OffboardSetpointKind::Attitude;
             offboard_handover_ = false;
@@ -2076,35 +2231,18 @@ bool FlightControlModule::set_attitude(const AttitudeSetpoint& command, std::str
         error = "Offboard Attitude 设定值下发失败: " + result_text(result);
         return false;
     }
-
-    const std::int64_t now = now_ms();
-    bool need_start = false;
-    bool restarting = false;
-    {
-        std::lock_guard<std::mutex> lock(offboard_mutex_);
-        if (offboard_generation_ != gen || !connected_) {
-            error = "Offboard 状态已变更";
-            return false;
-        }
-        if (offboard_active_ && telemetry_offboard) {
-            return true;
-        }
-        if (offboard_active_ && now - last_offboard_start_ms_ < kOffboardRestartIntervalMs) {
-            return true;
-        }
-        restarting = offboard_active_;
-        need_start = true;
+    if (already_active) {
+        return true;
     }
 
-    if (need_start && !start_offboard_and_commit(handle, gen, restarting, {}, error)) {
+    if (!start_offboard_and_commit(handle, gen, {}, error)) {
         return false;
     }
     SPDLOG_INFO(
-        "下发飞控指令成功: Offboard 姿态{}（roll_deg={:.2f} pitch_deg={:.2f} "
+        "下发飞控指令成功: Offboard 姿态启动（roll_deg={:.2f} pitch_deg={:.2f} "
         "yaw_deg={:.2f} thrust_value={:.3f}）",
-        restarting ? "重新启动" : "启动", normalize_log_zero(setpoint.roll_deg, 2),
-        normalize_log_zero(setpoint.pitch_deg, 2), normalize_log_zero(setpoint.yaw_deg, 2),
-        normalize_log_zero(setpoint.thrust_value, 3));
+        normalize_log_zero(setpoint.roll_deg, 2), normalize_log_zero(setpoint.pitch_deg, 2),
+        normalize_log_zero(setpoint.yaw_deg, 2), normalize_log_zero(setpoint.thrust_value, 3));
     return true;
 }
 
@@ -2129,14 +2267,9 @@ bool FlightControlModule::set_body_rate_thrust(const BodyRateThrustSetpoint& com
     setpoint.yaw_deg_s = static_cast<float>(command.body_rate_frd_rad_s[2] * rad_to_deg);
     setpoint.thrust_value = static_cast<float>(command.thrust_normalized);
 
-    bool telemetry_offboard = false;
-    {
-        std::shared_lock<std::shared_mutex> lock(cache_mutex_);
-        telemetry_offboard = cache_.flight_mode == mavsdk::Telemetry::FlightMode::Offboard;
-    }
-
     OffboardHandle handle;
     std::uint64_t gen = 0;
+    bool already_active = false;
     {
         std::lock_guard<std::mutex> lock(offboard_mutex_);
         if (!offboard_handle_.offboard || !connected_) {
@@ -2144,6 +2277,7 @@ bool FlightControlModule::set_body_rate_thrust(const BodyRateThrustSetpoint& com
         } else {
             handle = offboard_handle_;
             gen = offboard_generation_;
+            already_active = offboard_active_;
             // 先切换种类再发送首帧角速率，防止 50ms 保活线程用旧速度/姿态设定值覆写交班首帧。
             offboard_setpoint_kind_ = OffboardSetpointKind::AttitudeRate;
             offboard_handover_ = false;
@@ -2161,35 +2295,18 @@ bool FlightControlModule::set_body_rate_thrust(const BodyRateThrustSetpoint& com
         error = "Offboard AttitudeRate 设定值下发失败: " + result_text(result);
         return false;
     }
-
-    const std::int64_t now = now_ms();
-    bool need_start = false;
-    bool restarting = false;
-    {
-        std::lock_guard<std::mutex> lock(offboard_mutex_);
-        if (offboard_generation_ != gen || !connected_) {
-            error = "Offboard 状态已变更";
-            return false;
-        }
-        if (offboard_active_ && telemetry_offboard) {
-            return true;
-        }
-        if (offboard_active_ && now - last_offboard_start_ms_ < kOffboardRestartIntervalMs) {
-            return true;
-        }
-        restarting = offboard_active_;
-        need_start = true;
+    if (already_active) {
+        return true;
     }
 
-    if (need_start && !start_offboard_and_commit(handle, gen, restarting, {}, error)) {
+    if (!start_offboard_and_commit(handle, gen, {}, error)) {
         return false;
     }
     SPDLOG_INFO(
-        "下发飞控指令成功: Offboard 角速率{}（roll_deg_s={:.2f} pitch_deg_s={:.2f} "
+        "下发飞控指令成功: Offboard 角速率启动（roll_deg_s={:.2f} pitch_deg_s={:.2f} "
         "yaw_deg_s={:.2f} thrust_value={:.3f}）",
-        restarting ? "重新启动" : "启动", normalize_log_zero(setpoint.roll_deg_s, 2),
-        normalize_log_zero(setpoint.pitch_deg_s, 2), normalize_log_zero(setpoint.yaw_deg_s, 2),
-        normalize_log_zero(setpoint.thrust_value, 3));
+        normalize_log_zero(setpoint.roll_deg_s, 2), normalize_log_zero(setpoint.pitch_deg_s, 2),
+        normalize_log_zero(setpoint.yaw_deg_s, 2), normalize_log_zero(setpoint.thrust_value, 3));
     return true;
 }
 
@@ -2216,14 +2333,9 @@ bool FlightControlModule::set_acceleration_ned(const plane::common::Acceleration
     setpoint.east_m_s2 = static_cast<float>(command.ae_m_s2);
     setpoint.down_m_s2 = static_cast<float>(command.ad_m_s2);
 
-    bool telemetry_offboard = false;
-    {
-        std::shared_lock<std::shared_mutex> lock(cache_mutex_);
-        telemetry_offboard = cache_.flight_mode == mavsdk::Telemetry::FlightMode::Offboard;
-    }
-
     OffboardHandle handle;
     std::uint64_t gen = 0;
+    bool already_active = false;
     {
         std::lock_guard<std::mutex> lock(offboard_mutex_);
         if (!offboard_handle_.offboard || !connected_) {
@@ -2231,6 +2343,7 @@ bool FlightControlModule::set_acceleration_ned(const plane::common::Acceleration
         } else {
             handle = offboard_handle_;
             gen = offboard_generation_;
+            already_active = offboard_active_;
             // 先切换种类再发送首帧加速度，防止 50ms 保活线程用旧速度/姿态设定值覆写交班首帧。
             offboard_setpoint_kind_ = OffboardSetpointKind::AccelerationNed;
             acceleration_setpoint_.reset();
@@ -2249,33 +2362,17 @@ bool FlightControlModule::set_acceleration_ned(const plane::common::Acceleration
         error = "Offboard AccelerationNed 设定值下发失败: " + result_text(result);
         return false;
     }
-
-    const std::int64_t now = now_ms();
-    bool need_start = false;
-    bool restarting = false;
-    {
-        std::lock_guard<std::mutex> lock(offboard_mutex_);
-        if (offboard_generation_ != gen || !connected_) {
-            error = "Offboard 状态已变更";
-            return false;
-        }
-        if (offboard_active_ && telemetry_offboard) {
-            return true;
-        }
-        if (offboard_active_ && now - last_offboard_start_ms_ < kOffboardRestartIntervalMs) {
-            return true;
-        }
-        restarting = offboard_active_;
-        need_start = true;
+    if (already_active) {
+        return true;
     }
 
-    if (need_start && !start_offboard_and_commit(handle, gen, restarting, {}, error)) {
+    if (!start_offboard_and_commit(handle, gen, {}, error)) {
         return false;
     }
     SPDLOG_INFO(
-        "下发飞控指令成功: Offboard 加速度{}（north_m_s2={:.2f} east_m_s2={:.2f} down_m_s2={:.2f}）",
-        restarting ? "重新启动" : "启动", normalize_log_zero(setpoint.north_m_s2, 2),
-        normalize_log_zero(setpoint.east_m_s2, 2), normalize_log_zero(setpoint.down_m_s2, 2));
+        "下发飞控指令成功: Offboard 加速度启动（north_m_s2={:.2f} east_m_s2={:.2f} down_m_s2={:.2f}）",
+        normalize_log_zero(setpoint.north_m_s2, 2), normalize_log_zero(setpoint.east_m_s2, 2),
+        normalize_log_zero(setpoint.down_m_s2, 2));
     return true;
 }
 
@@ -2355,8 +2452,8 @@ void FlightControlModule::release_offboard_setpoints() {
         std::lock_guard<std::mutex> lock(offboard_mutex_);
         offboard_setpoint_kind_ = OffboardSetpointKind::None;
         acceleration_setpoint_.reset();
-        last_offboard_start_ms_ = 0;
         offboard_active_ = false;
+        offboard_start_attempted_ = false;
         offboard_handover_ = true;
         ++offboard_generation_;
         // 析构 MAVSDK Offboard 插件只停止插件内部的设定值重发，不发送模式切换命令。
@@ -2381,6 +2478,7 @@ void FlightControlModule::clear_offboard_impl(bool during_stop) {
     auto plugins = current_plugins();
     bool handover_cleanup = false;
     bool was_active = false;
+    bool was_start_attempted = false;
     OffboardHandle handle;
     {
         std::lock_guard<std::mutex> lock(offboard_mutex_);
@@ -2388,13 +2486,14 @@ void FlightControlModule::clear_offboard_impl(bool during_stop) {
         offboard_handover_ = false;
         offboard_setpoint_kind_ = OffboardSetpointKind::None;
         acceleration_setpoint_.reset();
-        last_offboard_start_ms_ = 0;
         ++offboard_generation_;
         was_active = offboard_active_;
+        was_start_attempted = offboard_start_attempted_;
         offboard_active_ = false;
+        offboard_start_attempted_ = false;
         handle = offboard_handle_;
     }
-    const bool stop_required = was_active || (handle.offboard && handle.offboard->is_active());
+    const bool stop_required = was_active || was_start_attempted || (handle.offboard && handle.offboard->is_active());
     diagnostics_.clear_offboard();
     if (handover_cleanup) {
         if (!during_stop) {
@@ -2406,7 +2505,7 @@ void FlightControlModule::clear_offboard_impl(bool during_stop) {
         return;
     }
     if (!expect_action(ManualTakeover::Action::Hold, error)) {
-        // 析构只撤销 MAVSDK 内部定时发送，保留飞手选定的飞行模式。
+        // 析构只撤销 MAVSDK 内部定时发送及在途回调，保留飞手选定的飞行模式。
         OffboardHandle replacement;
         if (!during_stop && connected_ && plugins && plugins->system) {
             replacement =
@@ -2429,7 +2528,7 @@ void FlightControlModule::clear_offboard_impl(bool during_stop) {
     report_command_started("OffboardStop");
     const auto stop_result = await_offboard_result(
         [offboard = handle.offboard](mavsdk::Offboard::ResultCallback cb) { offboard->stop_async(std::move(cb)); },
-        during_stop ? kStopOffboardTimeout : kAsyncRpcTimeout, during_stop);
+        during_stop ? kStopOffboardTimeout : kStartOffboardTimeout, true);
     if (stop_result != mavsdk::Offboard::Result::Success) {
         action_failed(ManualTakeover::Action::Hold);
         report_command_failed("下发飞控OffboardStop 失败: " + result_text(stop_result));

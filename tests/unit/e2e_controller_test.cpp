@@ -77,6 +77,11 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
         }
     }
 
+    bool control_can_advance() const override { return can_advance.load(std::memory_order_acquire); }
+    void cancel_execution(std::uint64_t execution_id) override {
+        canceled_execution_id.store(execution_id, std::memory_order_release);
+        ++cancel_execution_calls;
+    }
     bool arm(std::string&) override { return true; }
     bool disarm(std::string&) override { return true; }
     bool takeoff(float, std::string&) override { return true; }
@@ -99,6 +104,10 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool set_attitude(const plane::flight_control::AttitudeSetpoint&, std::string&) override { return true; }
     bool set_body_rate_thrust(const plane::flight_control::BodyRateThrustSetpoint& setpoint,
                               std::string& error) override {
+        if (!can_advance.load(std::memory_order_acquire)) {
+            error = "当前执行因飞控模式切换已中止";
+            return false;
+        }
         std::lock_guard<std::mutex> lock(mutex);
         if (fail_body_rate_thrust) {
             error = "模拟角速率下发失败";
@@ -205,6 +214,9 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool fail_body_rate_thrust = false;
     std::vector<plane::flight_control::BodyRateThrustSetpoint> body_rate_setpoints;
     std::function<void(const plane::flight_control::OwnMotionState&)> listener;
+    std::atomic<bool> can_advance{true};
+    std::atomic<std::uint64_t> canceled_execution_id{0};
+    std::atomic<int> cancel_execution_calls{0};
     std::atomic<int> velocity_calls{0};
     std::atomic<int> release_offboard_calls{0};
     std::atomic<int> clear_offboard_calls{0};
@@ -986,6 +998,127 @@ void test_midcourse_e2e_optical_loss_exit(const std::string& e2e_config_file, co
     target_store.stop();
 }
 
+void test_e2e_manual_takeover_stops_immediately_without_false_failure(const std::string& e2e_config_file,
+                                                                      const std::string& log_dir) {
+    // 1) 运行中触发接管（control_can_advance -> false）：立即停发 BodyRateThrust，不因超时或下发受阻误报 Failed，
+    //    abort(true) 立即取消在途执行并完成清理（释放云台、UnlockTarget、clear_offboard）
+    {
+        const auto case_log_dir = std::filesystem::path(log_dir) / "takeover_active_case";
+        std::filesystem::create_directories(case_log_dir);
+        plane::core::AppConfig config = make_base_config(e2e_config_file, case_log_dir.string());
+        config.e2e_warmup_duration_ms = 50;
+        config.e2e_timeout_ms = 250;
+
+        plane::core::EventBus bus;
+        FakeFlightControl fc(/*start_streaming=*/true);
+        FakeStateStore state_store(fc);
+        FakeSystemParam system_param;
+        plane::target::TargetStore target_store(bus, config);
+        target_store.start();
+        FakeCameraControl camera;
+        camera.push_optical_frame(/*tracking=*/false);
+
+        plane::task::TaskExecutionEngine engine(bus, config, fc, state_store, system_param, target_store, camera);
+        engine.init();
+        engine.start();
+
+        std::mutex result_mutex;
+        std::optional<plane::task::TaskEngineResult> finished_result;
+        bus.subscribe<plane::task::TaskEngineResult>(plane::task::events::kEngineResult,
+                                                     [&](const plane::task::TaskEngineResult& result) {
+                                                         std::lock_guard<std::mutex> lock(result_mutex);
+                                                         finished_result = result;
+                                                     });
+
+        plane::common::TaskInfo task;
+        task.taskId = "e2e-takeover-active";
+        task.taskCode = plane::common::TaskCode::AntiUav;
+        task.targetTrackId = "T5";
+        task.taskAction = plane::common::TaskAction::Start;
+        plane::common::GcsTarget near_target;
+        near_target.trackId = "T5";
+        near_target.timestamp_ms = 40000;
+        near_target.geoPos = offset_north_m(fc.motion.geoPos, 150.0, 50.0F);
+        task.targetHistory.push_back(near_target);
+
+        std::string error;
+        require(engine.start(5, task, error), "启动 E2E 接管验证任务失败");
+        require(wait_until([&]() { return fc.body_rate_count() >= 3; }, std::chrono::milliseconds(300)),
+                "E2E 接管验证任务未进入 Active");
+
+        // 模拟飞手切入遥控器：门控关闭后不应继续发角速率，也不应误触发超时失败
+        fc.can_advance.store(false, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const std::size_t count_after_gate = fc.body_rate_count();
+        std::this_thread::sleep_for(std::chrono::milliseconds(260));
+        require(fc.body_rate_count() == count_after_gate, "接管后 E2E 不得继续下发 BodyRateThrust");
+        {
+            std::lock_guard<std::mutex> lock(result_mutex);
+            require(!finished_result.has_value(), "接管门控期间 E2E 不得抢先上报超时或下发失败");
+        }
+
+        const auto abort_start = Clock::now();
+        require(engine.abort(/*acknowledge_takeover=*/true), "接管中止 E2E 任务失败");
+        const auto abort_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - abort_start).count();
+        require(abort_ms < 500, "接管中止 E2E 任务耗时过长，存在阻塞");
+        require(fc.cancel_execution_calls.load() >= 1 && fc.canceled_execution_id.load() == 5,
+                "halt_tree_locked 未调用 cancel_execution 中断在途飞控等待");
+        require(fc.clear_offboard_calls.load() >= 1, "接管中止 E2E 未调用 clear_offboard");
+        {
+            std::lock_guard<std::mutex> lock(camera.mutex);
+            require(!camera.task_gimbal_active, "接管中止 E2E 未释放任务云台通道");
+            require(!camera.auto_lock_history.empty() && !camera.auto_lock_history.back(),
+                    "接管中止 E2E 未执行 UnlockTarget");
+        }
+
+        engine.stop();
+        target_store.stop();
+    }
+
+    // 2) 预热态激活瞬间遇接管：activate_or_begin 应立即被唤醒返回 false，不干等 500 ms，也不开启云台
+    {
+        const auto case_log_dir = std::filesystem::path(log_dir) / "takeover_activate_case";
+        std::filesystem::create_directories(case_log_dir);
+        plane::core::AppConfig config = make_base_config(e2e_config_file, case_log_dir.string());
+        config.anti_uav_guidance_mode = plane::core::AntiUavGuidanceMode::MidcourseE2e;
+        config.e2e_warmup_duration_ms = 50;
+
+        plane::core::EventBus bus;
+        FakeFlightControl fc(/*start_streaming=*/true);
+        FakeStateStore state_store(fc);
+        plane::target::TargetStore target_store(bus, config);
+        target_store.start();
+        plane::common::GcsTarget target;
+        target.trackId = "T6";
+        target.timestamp_ms = 50000;
+        target.geoPos = offset_north_m(fc.motion.geoPos, 150.0, 50.0F);
+        bus.publish(plane::communication::events::kGcsTargetReceived, target);
+
+        FakeCameraControl camera;
+        camera.push_optical_frame(/*tracking=*/true, 0.0, 0.0);
+        plane::task::E2eController controller(config, fc, state_store, target_store, camera);
+
+        std::string error;
+        require(controller.begin_prewarm("T6", 0, error), "启动 E2E 后台预热失败");
+        fc.can_advance.store(false, std::memory_order_release);
+
+        const auto activate_start = Clock::now();
+        const bool activated = controller.activate_or_begin("T6", 0, error, /*reattack_fallback_armed=*/false);
+        const auto activate_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - activate_start).count();
+        require(!activated, "接管门控关闭时 E2E 预热会话不得激活");
+        require(activate_ms < 250, "接管时 activate_or_begin 应立即返回，不得干等 500 ms");
+        {
+            std::lock_guard<std::mutex> lock(camera.mutex);
+            require(camera.begin_gimbal_calls == 0 && !camera.task_gimbal_active,
+                    "接管拒绝激活时不得开启任务云台通道");
+        }
+        controller.stop();
+        target_store.stop();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1003,6 +1136,7 @@ int main(int argc, char** argv) {
     test_invalid_receive_time_and_telemetry_timeout(e2e_config_file, temp_dir.string());
     test_midcourse_e2e_prewarm_and_handover(e2e_config_file, temp_dir.string());
     test_midcourse_e2e_optical_loss_exit(e2e_config_file, temp_dir.string());
+    test_e2e_manual_takeover_stops_immediately_without_false_failure(e2e_config_file, temp_dir.string());
 
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);

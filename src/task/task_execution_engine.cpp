@@ -404,8 +404,16 @@ bool TaskExecutionEngine::is_self_check_tree_locked() const {
 
 void TaskExecutionEngine::halt_tree_locked(bool restore_self_check) {
     const bool was_ticking = ticking_.exchange(false);
-    // 飞控回执可能仍在等待，先取消目标需求，避免等待线程退出期间继续提示。
+    // 飞控回执可能仍在等待，先取消目标需求并中断在途飞控异步等待，避免等待线程退出期间长时间阻塞。
     cancel_target_requirement();
+    std::uint64_t exec_id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        exec_id = execution_id_;
+    }
+    if (exec_id != 0) {
+        flight_control_.cancel_execution(exec_id);
+    }
     if (tick_thread_.joinable()) {
         tick_thread_.join();
     }

@@ -556,6 +556,15 @@ struct E2eController::Impl {
                 }
             }
             if (perform_activation) {
+                if (!flight_control.control_can_advance()) {
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex);
+                        activation_rejected = true;
+                    }
+                    state_cv.notify_all();
+                    sleep_until_next_tick(next_tick);
+                    continue;
+                }
                 const bool already_tracking =
                     camera_control.tracking_valid() || camera_control.optical_state().tracking_valid;
                 {
@@ -588,6 +597,11 @@ struct E2eController::Impl {
                     s->auto_lock_triggered.load(std::memory_order_acquire), already_tracking);
             }
 
+            if (!flight_control.control_can_advance()) {
+                sleep_until_next_tick(next_tick);
+                continue;
+            }
+
             const bool in_prewarm = s->prewarm_only.load(std::memory_order_acquire);
             const std::int64_t elapsed_ms = now_ms - s->session_start_ms.load(std::memory_order_acquire);
             const int timeout_ms = active_timeout_ms();
@@ -597,11 +611,6 @@ struct E2eController::Impl {
                 finish_retryable_strike_failure(*s, current_motion,
                                                 fmt::format("E2E 制导超时: timeout_ms={}", timeout_ms));
                 return;
-            }
-
-            if (!flight_control.control_can_advance()) {
-                sleep_until_next_tick(next_tick);
-                continue;
             }
 
             const auto motion = flight_control.own_motion_state();
@@ -744,6 +753,10 @@ struct E2eController::Impl {
                 setpoint.thrust_normalized = out.px4_norm_thrust;
                 std::string fc_error;
                 if (!flight_control.set_body_rate_thrust(setpoint, fc_error)) {
+                    if (!flight_control.control_can_advance()) {
+                        sleep_until_next_tick(next_tick);
+                        continue;
+                    }
                     SPDLOG_ERROR("E2E 下发 BodyRateThrust 失败: {}", fc_error);
                     release_task_gimbal(*s);
                     flight_control.clear_offboard();
@@ -894,6 +907,7 @@ struct E2eController::Impl {
             failure_reason.clear();
             activate_requested = false;
             activated = false;
+            activation_rejected = false;
             loop_exited = false;
         }
         {
@@ -994,6 +1008,7 @@ struct E2eController::Impl {
     std::string failure_reason;
     bool activate_requested = false;
     bool activated = false;
+    bool activation_rejected = false;
     bool loop_exited = false;
 };
 
@@ -1033,6 +1048,7 @@ bool E2eController::activate_or_begin(const std::string& target_track_id, std::u
                 impl_->session->reattack_fallback_armed.store(reattack_fallback_armed, std::memory_order_release);
                 impl_->activate_requested = true;
                 impl_->activated = false;
+                impl_->activation_rejected = false;
                 wait_for_activation = true;
             }
         }
@@ -1041,14 +1057,16 @@ bool E2eController::activate_or_begin(const std::string& target_track_id, std::u
         impl_->notify_control_thread(/*immediate=*/true);
         bool activated = false;
         bool failed = false;
+        bool rejected = false;
         {
             std::unique_lock<std::mutex> state_lock(impl_->state_mutex);
             impl_->state_cv.wait_for(state_lock, std::chrono::milliseconds(500), [this]() {
-                return impl_->activated || impl_->failed || impl_->loop_exited ||
+                return impl_->activated || impl_->activation_rejected || impl_->failed || impl_->loop_exited ||
                        impl_->stop_requested.load(std::memory_order_acquire);
             });
             activated = impl_->activated;
             failed = impl_->failed;
+            rejected = impl_->activation_rejected;
             if (!activated) {
                 impl_->activate_requested = false;
                 if (failed) {
@@ -1058,6 +1076,10 @@ bool E2eController::activate_or_begin(const std::string& target_track_id, std::u
         }
         if (activated) {
             return true;
+        }
+        if (rejected) {
+            error = "当前执行因飞控模式切换已中止";
+            return false;
         }
         {
             std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);

@@ -69,7 +69,9 @@
   建立、异常断开与重连恢复，并向业务模块屏蔽底层飞控通信细节。
 - 飞控建连后，按 `[flight_control].telemetry_rate_hz`（正整数，默认 `30` Hz）向 PX4 请求核心运动遥测（`position`、
   `velocity_ned`、`attitude_euler`）发送频率，重连或设置失败时自动重试；着地状态与固定翼空速等慢变遥测保持独立低频请求，
-  同时对当前机载未使用的默认高频 MAVLink 遥测流下发停发请求以抑制无效负载。
+  同时通过 `MAV_CMD_SET_MESSAGE_INTERVAL` 向 PX4 请求标准 MAVLink `CURRENT_MODE`（`msgid = 436`，触发上限 `20` Hz，`vehicle_status`
+  更新即推）作为高响应飞行模式通道，在 `3` 秒有效窗口内以 `CURRENT_MODE` 为单一模式真源（屏蔽低频迟到的 `HEARTBEAT`
+  防止模式倒退），飞控不支持或超过 `3` 秒无更新时自动无缝回退至 `HEARTBEAT`，并对当前机载未使用的默认高频 MAVLink 遥测流下发停发请求以抑制无效负载。
 - 飞控建连后，读取并缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 四项 PX4 系统参数
   并输出诊断日志（键名保持 PX4 原名）；断连时缓存失效，重连后重新读取，该缓存不覆盖中制导算法限值。
 - 持续采集飞控上报的 `STATUSTEXT`，保留原始级别与原文写入运行日志，不翻译飞控原始文本。
@@ -115,7 +117,7 @@
 - **航点与航线异常监测**：`Waypoint`、`Route` 及其前置调高下发前须确认飞控已连接、已解锁且在空中；启动航线后须在
   `[behavior_tree].mission_start_timeout_ms`（默认 `3000` ms，正整数）内进入 `Mission` 模式（已直接完成除外）。运行中发生飞控断连或重连、
   意外上锁、离地状态丢失、航点总数异常变化，或未完成即异常退出 `Mission` 模式（切入 `Posctl`/`Stabilized`/`Hold` 由人工接管优先处理，
-  并对异常切入 `Hold` 保留 `500` ms 兜底判败；航点正常完成切入 `Hold` 设 `300` ms 遥测核对窗口）时立即判败。失败详情包含实际
+  并对异常切入 `Hold` 保留 `1500` ms 兜底判败；航点正常完成切入 `Hold` 设 `1200` ms 遥测核对窗口）时立即判败。失败详情包含实际
   `flight_mode`、`armed`、`in_air`、航点进度及下发后最近一条 `Warning` 及以上 `STATUSTEXT` 原文，并通过 `command_finished`
   （`status = "Failed"`）与 `command_dispatch_failed` 告警上报地面站。
 - **`SelfCheck` 起飞前自检**：地面端单播触发，要求飞控已连接且有效遥测确认处于地面、已上锁，飞行模式为 `Posctl`、`Altctl`、`Stabilized`
@@ -134,12 +136,15 @@
 
 ### 4.4 人工接管
 
-- **基线建立与触发判定**：人工接管始终优先于自动任务与指令。每次飞控连接以首个有效模式建立基线（飞前处于 `Position` 可正常启动任务）。
-  自动执行中（含遥控器或 QGroundControl 操作）切入 `Position`（`Posctl`）、`Stabilized` 或非预期进入 `Loiter`（`Hold`）时立即中止。
+- **基线建立与触发判定**：人工接管始终优先于自动任务与指令，以 PX4 上报的飞行模式作为唯一接管真源（若需飞手仅打摇杆脱离 `Offboard`，由 PX4 参数 `COM_RC_OVERRIDE` 切出 `Offboard`）。每次飞控连接以首个有效模式建立基线（飞前处于 `Position` 可正常启动任务）。自动执行中（含遥控器或 QGroundControl 操作）发生以下任一模式切入时立即中止：
+  - 切入任意手飞/半自动模式：`Position`（`Posctl`）、`Stabilized`、`Altitude`（`Altctl`）、`Manual`、`Acro` 或 `Rattitude`；
+  - 非预期切入 `Loiter`（`Hold`）；
+  - 非 `Mission` 且非机载主动发起 `RTL`/`Land` 期间切入 `ReturnToLaunch` 或 `Land`（机载主动 `RTL` 落地自动切 `Land` 豁免，`Mission` 期间切入 `RTL`/`Land` 仍交由航点节点附带 `STATUSTEXT` 判败）；
+  - `Offboard` 控制会话已激活后切出到任意非 `Offboard` 模式，或在 `OffboardStart` 成功后 `1500` ms 确认窗口内始终未观测到 `Offboard` 模式（防止低频心跳下的同模式往返漏检）。机载在同一次 Offboard 会话激活后禁止自动重发 `OffboardStart` 抢夺控制权。
 - **正常 `Hold` 豁免与核对窗口**：机载主动下发 `Hold` 及起飞完成后飞控自动切回 `Hold` 均属正常流程，不触发接管判定；航点执行完成后的
-  `Hold` 在 `300` ms 窗口内核对完成遥测并暂停后续自动控制下发（窗口内切入 `Position` 或 `Stabilized` 仍立即中止；核对失败或超时则保留
+  `Hold` 在 `300` ms 窗口内核对完成遥测并暂停后续自动控制下发（窗口内切入 `Position`、`Stabilized`、`Altctl`、`Manual`、`Acro` 或 `Rattitude` 仍立即中止；核对失败或超时则保留
   首次进入 `Hold` 前的模式判定接管）。
-- **单次中止与状态上报**：同一次执行只中止一次，立即停止飞控指令、重试与 Offboard 设定值下发，清理时保留飞控实际模式；后续拨杆或重传旧报文
+- **单次中止、无阻塞中断与状态上报**：同一次执行只中止一次，立即停止飞控指令、唤醒并取消在途异步飞控等待（避免清理阻塞在 RPC 超时）及停止 Offboard 设定值下发，清理时析构旧 `Offboard` 句柄撤销内部定时发送并保留飞控实际模式（不主动切 `Hold`）；后续拨杆或重传旧报文
   均不恢复旧执行。机载向地面站上报一次 `Alert(type = "manual_takeover")`（`detail` 含前后模式与中止的 `taskId` 或 `commandId`），
   任务同时上报 `TaskState(status = "Aborted")`。跨端交互见 [地面站与机载交互流程：人工接管](../../common/docs/groundstation-onboard-flow.md#人工接管)。
 

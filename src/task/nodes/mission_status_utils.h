@@ -7,8 +7,8 @@
 
 namespace plane::task {
 
-/// 进入 Mission 后若切入 Hold，需避让 ManualTakeover 的 300 ms 航点完成核对窗口。
-inline constexpr std::int64_t kMissionHoldExitGraceMs = 500;
+/// 进入 Mission 后若切入 Hold，需避让 ManualTakeover 的 1200 ms 航点完成核对窗口。
+inline constexpr std::int64_t kMissionHoldExitGraceMs = 1500;
 
 /// 临时高度航点完成后等待相对高度遥测稳定的最大时间（毫秒）。
 inline constexpr std::int64_t kAdjustHeightSettleGraceMs = 2000;

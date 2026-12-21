@@ -373,7 +373,7 @@ void unexpected_mode_exit_and_runtime_anomalies() {
                 "异常退模式详情不完整");
     }
 
-    // 2. 进入 Mission 后切入 Hold：500 ms 内完成仍成功，超过 500 ms 未完成失败
+    // 2. 进入 Mission 后切入 Hold：1500 ms 内完成仍成功，超过 1500 ms 未完成失败
     {
         test_now_ms = 1000;
         FakeFlightControl flight;
@@ -382,8 +382,8 @@ void unexpected_mode_exit_and_runtime_anomalies() {
         require(node.executeTick() == BT::NodeStatus::RUNNING, "Mission 正常启动");
         test_now_ms += 1000;
         flight.status.flight_mode = "Hold";
-        require(node.executeTick() == BT::NodeStatus::RUNNING, "Hold 500ms 核对宽限内不误报");
-        test_now_ms += 300;
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "Hold 1500ms 核对宽限内不误报");
+        test_now_ms += 900;
         flight.status.mission_current = 3;
         require(node.executeTick() == BT::NodeStatus::SUCCESS, "Hold 宽限期内收到完成进度应成功");
     }
@@ -398,10 +398,10 @@ void unexpected_mode_exit_and_runtime_anomalies() {
         test_now_ms += 1000;
         flight.status.flight_mode = "Hold";
         require(node.executeTick() == BT::NodeStatus::RUNNING, "Hold 首次观测进入宽限");
-        test_now_ms += 500;
-        require(node.executeTick() == BT::NodeStatus::RUNNING, "恰好 500ms 时仍宽限");
+        test_now_ms += 1500;
+        require(node.executeTick() == BT::NodeStatus::RUNNING, "恰好 1500ms 时仍宽限");
         test_now_ms += 1;
-        require(node.executeTick() == BT::NodeStatus::FAILURE, "超过 500ms 仍停留在 Hold 未完成应失败");
+        require(node.executeTick() == BT::NodeStatus::FAILURE, "超过 1500ms 仍停留在 Hold 未完成应失败");
         std::string detail;
         require(node_config.blackboard->get(plane::task::FlightActionNode::kFailureDetail, detail) &&
                     detail.find("flight_mode=Hold") != std::string::npos,

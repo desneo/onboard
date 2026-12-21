@@ -382,6 +382,15 @@ struct OnboardTerminalController::Impl {
                 }
             }
             if (perform_activation) {
+                if (!flight_control.control_can_advance()) {
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex);
+                        activation_rejected = true;
+                    }
+                    state_cv.notify_all();
+                    sleep_until_next_tick(next_tick, s->control_period);
+                    continue;
+                }
                 const auto motion = flight_control.own_motion_state();
                 plane::common::EgoState ego{};
                 std::string ego_reason;
@@ -442,6 +451,15 @@ struct OnboardTerminalController::Impl {
                 }
                 std::string dispatch_error;
                 if (!dispatch_acceleration_output(out, dispatch_error)) {
+                    if (!flight_control.control_can_advance()) {
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex);
+                            activation_rejected = true;
+                        }
+                        state_cv.notify_all();
+                        sleep_until_next_tick(next_tick, s->control_period);
+                        continue;
+                    }
                     SPDLOG_ERROR("{}", dispatch_error);
                     stop_algorithm_safely(*s);
                     flight_control.clear_offboard();
@@ -462,6 +480,11 @@ struct OnboardTerminalController::Impl {
                 continue;
             }
 
+            if (!flight_control.control_can_advance()) {
+                sleep_until_next_tick(next_tick, s->control_period);
+                continue;
+            }
+
             const bool in_standby = s->standby_only.load(std::memory_order_acquire);
             if (!in_standby) {
                 const std::int64_t elapsed_ms = now_ms - s->strike_start_ms.load(std::memory_order_acquire);
@@ -474,11 +497,6 @@ struct OnboardTerminalController::Impl {
                         fmt::format("机载末制导超时: timeout_ms={}", config.onboard_terminal_timeout_ms));
                     return;
                 }
-            }
-
-            if (!flight_control.control_can_advance()) {
-                sleep_until_next_tick(next_tick, s->control_period);
-                continue;
             }
 
             const auto motion = flight_control.own_motion_state();
@@ -568,6 +586,10 @@ struct OnboardTerminalController::Impl {
                 }
                 std::string dispatch_error;
                 if (!dispatch_acceleration_output(out, dispatch_error)) {
+                    if (!flight_control.control_can_advance()) {
+                        sleep_until_next_tick(next_tick, s->control_period);
+                        continue;
+                    }
                     SPDLOG_ERROR("{}", dispatch_error);
                     stop_algorithm_safely(*s);
                     flight_control.clear_offboard();
@@ -607,6 +629,7 @@ struct OnboardTerminalController::Impl {
             std::lock_guard<std::mutex> lock(state_mutex);
             activate_requested = false;
             activated = false;
+            activation_rejected = false;
             loop_exited = false;
             failed = false;
             failure_retryable = false;
@@ -635,6 +658,7 @@ struct OnboardTerminalController::Impl {
     std::condition_variable state_cv;
     bool activate_requested = false;
     bool activated = false;
+    bool activation_rejected = false;
     bool loop_exited = false;
     bool failed = false;
     bool failure_retryable = false;
@@ -741,17 +765,23 @@ bool OnboardTerminalController::activate(std::string& error, bool reattack_fallb
         impl_->session->reattack_fallback_armed.store(reattack_fallback_armed, std::memory_order_release);
         impl_->activate_requested = true;
         impl_->activated = false;
+        impl_->activation_rejected = false;
     }
     impl_->notify_control_thread(/*immediate=*/true);
 
     bool ok = false;
     bool retryable = false;
+    bool rejected = false;
     {
         std::unique_lock<std::mutex> lock(impl_->state_mutex);
-        const bool finished = impl_->state_cv.wait_for(
-            lock, kActivateWaitTimeout, [this]() { return impl_->activated || impl_->failed || impl_->loop_exited; });
+        const bool finished = impl_->state_cv.wait_for(lock, kActivateWaitTimeout, [this]() {
+            return impl_->activated || impl_->activation_rejected || impl_->failed || impl_->loop_exited;
+        });
         if (finished && impl_->activated && !impl_->failed) {
             ok = true;
+        } else if (impl_->activation_rejected) {
+            rejected = true;
+            error = "当前执行因飞控模式切换已中止";
         } else if (impl_->failed) {
             error = impl_->failure_reason.empty() ? "机载末制导激活失败" : impl_->failure_reason;
             retryable = impl_->failure_retryable;
@@ -763,6 +793,9 @@ bool OnboardTerminalController::activate(std::string& error, bool reattack_fallb
     }
     if (retryable_out) {
         *retryable_out = retryable;
+    }
+    if (rejected) {
+        return false;
     }
     if (!ok) {
         impl_->stop_locked();
