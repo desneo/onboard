@@ -24,6 +24,7 @@
 SITL 测试使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.168.1.56`）和 `simulator.scenario_dir`。场景的 `start.sh` 以 `-n` 指定飞机数量，并输出逐机飞控、吊舱视频流和控制端口。
 飞控 UDP 端口以本次运行包内预置为准，主机使用清单中的仿真主机；启动前检查对应端口实际监听，启动后验证实际飞控连接和遥测。
 当需要进行 SITL 验证但仿真环境处于被占用状态（如端口或会话被占、残留进程、导引头型号不匹配或状态不可用）时，默认允许按 `tests/fleet.ini` 的 `stop_command` 与目标机型对应的 `start_command` 自动全量重启 SITL 环境以完成测试（除非用户明确要求复用当前 SITL 现场）；重启后仍须核对目标端口监听、飞控连接与实际遥测。
+在 `192.168.1.56` 仿真环境中开展涉及靶机的 SITL 测试时，除非测试场景明确指定其他型号或速度，默认使用小蝙蝠靶机（`xiaobianfu`）并以 `10 m/s` 速度运行（中制导算法共享配置 `lib/midcourse_algorithm.ini` 默认水平速度上限 `max_horizontal_speed_m_s = 20.0`，靶机速度过高会导致中制导阶段难以追赶并稳定进入交班窗口）。
 
 ### 2.2 板端测试环境
 
@@ -79,7 +80,7 @@ python3 tools/fleetctl.py test-midcourse --count 1 --target-track-id <track_id>
 python3 tools/fleetctl.py test-midcourse --count 1 --sitl-auto-target
 ```
 
-该模式调用场景正式的 `radar_manager.py` 和 `target_manager.py` 启动唯一 `xiaobianfu` 靶机，将雷达航迹发往板端 GCS `192.168.1.100:7790`，并启动 PX4 `dyt_tg_sim striking`。
+该模式调用场景正式的 `radar_manager.py` 和 `target_manager.py` 按 2.1 节默认约定启动唯一 `xiaobianfu` 靶机（速度 `10 m/s`），将雷达航迹发往板端 GCS `192.168.1.100:7790`，并启动 PX4 `dyt_tg_sim striking`。
 工具在本次部署副本中显式确保 `midcourse.enter_on_handover` 为 `true`，按当前 `midcourse.handover_signal` 核对交班证据，实际下发 `AntiUav` 并逐项核对：
 有效算法类型、初始化、Offboard、平台式吊舱角度控制、自动锁定请求与状态确认、PX4 交班、`Start`、`Striking` 持续运行、Task Stop、`Stop`、解锁请求与状态确认；任一环节缺失都不得报告通过。
 

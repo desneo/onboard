@@ -13,6 +13,8 @@ RADAR_COMMAND = "/scenario/02/radar/command"
 RADAR_STATUS = "/scenario/02/radar/status"
 TARGET_COMMAND = "/scenario/02/target/command"
 TARGET_STATUS = "/scenario/02/target/status"
+DEFAULT_TARGET_MODEL = "xiaobianfu"
+DEFAULT_TARGET_SPEED_M_S = 10.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -20,8 +22,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("action", choices=("start", "stop"))
     parser.add_argument("--station", default="", help="雷达航迹 UDP 目标，格式为 HOST:PORT")
     parser.add_argument("--timeout", type=float, default=30.0)
-    parser.add_argument("--model", choices=("xiaomotuo", "xiaobianfu"), default="xiaobianfu")
-    parser.add_argument("--speed", type=float, default=18.0)
+    parser.add_argument("--model", choices=("xiaomotuo", "xiaobianfu"), default=DEFAULT_TARGET_MODEL)
+    parser.add_argument("--speed", type=float, default=DEFAULT_TARGET_SPEED_M_S)
     parser.add_argument("--altitude", type=float, default=104.02)
     parser.add_argument("--distance", type=float, default=2000.0)
     return parser

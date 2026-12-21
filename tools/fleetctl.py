@@ -2592,6 +2592,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             report["sitl_fixture"] = {
                 "radar": "场景 02 官方 radar_manager.py",
                 "target": "xiaobianfu",
+                "target_speed_m_s": 10.0,
                 "station": f"{plane.host}:7790",
                 "terminal_guidance": "dyt_tg_sim striking",
             }

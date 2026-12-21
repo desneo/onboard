@@ -1836,6 +1836,18 @@ class FleetCtlTest(unittest.TestCase):
             self.assertIn(strapdown_rel, problems)
             self.assertIn(gimbal_rel, problems)
 
+    def test_sitl_scenario_control_default_target_model_and_speed(self):
+        spec = importlib.util.spec_from_file_location(
+            "sitl_scenario_control", ROOT / "tools" / "sitl_scenario_control.py"
+        )
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        args = module.build_parser().parse_args(["start", "--station", "192.168.1.100:7790"])
+        self.assertEqual(args.model, "xiaobianfu")
+        self.assertEqual(args.speed, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()
