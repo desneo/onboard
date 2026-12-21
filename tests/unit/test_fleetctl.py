@@ -1271,7 +1271,7 @@ class FleetCtlTest(unittest.TestCase):
         station_endpoint = "tcp/127.0.0.1:35001"
         self.assertEqual(
             fleetctl.agent_info_transport_options("startup", plane_endpoint, station_endpoint),
-            ["--listen", station_endpoint],
+            ["--listen", station_endpoint, "--connect", plane_endpoint],
         )
         self.assertEqual(
             fleetctl.agent_info_transport_options("station-online", plane_endpoint, station_endpoint),
@@ -1284,6 +1284,14 @@ class FleetCtlTest(unittest.TestCase):
         self.assertEqual(
             fleetctl.agent_info_transport_options("station-reonline", plane_endpoint, station_endpoint),
             ["--listen", station_endpoint, "--connect", plane_endpoint],
+        )
+        self.assertEqual(
+            fleetctl.midcourse_gcs_connect_options(plane_endpoint, "/home/firefly/plane/config/zenoh.json5"),
+            ["--connect", plane_endpoint, "--zenoh-config", "/home/firefly/plane/config/zenoh.json5"],
+        )
+        self.assertEqual(
+            fleetctl.midcourse_gcs_connect_options(plane_endpoint),
+            ["--connect", plane_endpoint],
         )
 
     def test_agent_info_loopback_endpoint_is_chosen_on_selected_board(self):

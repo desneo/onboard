@@ -1598,12 +1598,17 @@ def select_gcs_loopback_endpoint(plane: Plane, remote: RemoteExecutor) -> str:
 def agent_info_transport_options(
     stage: str, plane_endpoint: str, station_endpoint: str, *, second_station: bool = False
 ) -> list[str]:
-    if stage == "startup":
-        # startup 先于机载启动，保留其自动发现流程，避免拨号尚未启动的机载。
-        return ["--listen", station_endpoint]
+    _ = stage
     if second_station:
         return ["--connect", f"{station_endpoint},{plane_endpoint}"]
     return ["--listen", station_endpoint, "--connect", plane_endpoint]
+
+
+def midcourse_gcs_connect_options(plane_endpoint: str, zenoh_config_path: str = "") -> list[str]:
+    options = ["--connect", plane_endpoint]
+    if zenoh_config_path:
+        options += ["--zenoh-config", zenoh_config_path]
+    return options
 
 
 def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
@@ -1629,6 +1634,7 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
     station_b = f"fleet-gcs-b-{run_id}"
     link_probe_track_id = f"agent-info-link-probe-{run_id}"
     station_endpoint = ""
+    zenoh_config_path = ""
     report = {"run_id": run_id, "status": "running", "checks": [], "plane": plane.plane_id,
               "host": plane.host, "flight_or_task_commands_sent": False,
               "link_probe_business_message_sent": False}
@@ -1671,6 +1677,8 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
         options = ["--plane-id", plane.plane_id, "--sender-id", sender_id, "--board-ip", plane.host,
                    "--listen-seconds", str(seconds), "--query-timeout-ms", "1500",
                    "--no-radar-udp"]
+        if zenoh_config_path:
+            options += ["--zenoh-config", zenoh_config_path]
         options += agent_info_transport_options(
             stage, f"tcp/{plane.host}:7447", station_endpoint, second_station=sender_id == station_b
         )
@@ -1715,6 +1723,9 @@ def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remot
         with tempfile.TemporaryDirectory(prefix=f"fleet-deploy-{run_id}-") as staging_root:
             deployment = prepare_plane_deployment(plane, bundle, remote, Path(staging_root), config.simulator.host)
             rendered = deployment.configuration
+            zenoh_config_ref = rendered.get("communication", "zenoh_config_file", "").strip()
+            if zenoh_config_ref:
+                zenoh_config_path = f"{plane.runtime_dir}/{zenoh_config_ref}"
             check_sitl_profile_listeners(config, (rendered,), remote)
             station_endpoint = select_gcs_loopback_endpoint(plane, remote)
             report["地面站本地端点"] = station_endpoint
@@ -2414,6 +2425,10 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
         passed(f"确认机载进程已接入手动 SITL {flight_endpoint}")
 
         # 人工发令时只观测现有地面站链路；自动验收才启用雷达桥。
+        plane_endpoint = f"tcp/{plane.host}:7447"
+        zenoh_config_ref = configuration.get("communication", "zenoh_config_file", "").strip()
+        zenoh_config_path = f"{plane.runtime_dir}/{zenoh_config_ref}" if zenoh_config_ref else ""
+        gcs_connect_options = midcourse_gcs_connect_options(plane_endpoint, zenoh_config_path)
         gcs_args = [
             test_dir + "/gcs_sim",
             "--plane-id",
@@ -2422,9 +2437,10 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             "GCS",
             "--listen-seconds",
             "0",
+            *gcs_connect_options,
         ]
         if manual_task:
-            gcs_args.extend(["--no-radar-udp", "--no-presence", "--connect", f"tcp/{plane.host}:7447"])
+            gcs_args.extend(["--no-radar-udp", "--no-presence"])
         gcs_command = shlex.join(gcs_args)
         inner = (
             f"echo $$ >{shlex.quote(test_dir + '/gcs.pid')}; "
@@ -2607,6 +2623,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             test_dir + "/gcs_sim", "--plane-id", plane.plane_id,
             "--sender-id", midcourse_control_sender(run_id, "start"),
             "--anti-uav", "--task-id", task_id,
+            *gcs_connect_options,
         ]
         if target_id:
             task_args.extend(["--target-track-id", target_id])
@@ -2689,6 +2706,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
                     "--stop-task",
                     "--task-id",
                     task_id,
+                    *gcs_connect_options,
                     "--listen-seconds",
                     "1",
                     "--no-radar-udp",
@@ -2751,6 +2769,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
                 "--stop-task",
                 "--task-id",
                 task_id,
+                *gcs_connect_options,
                 "--listen-seconds",
                 "1",
                 "--no-radar-udp",
