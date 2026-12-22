@@ -85,7 +85,7 @@ cmake --build /tmp/onboard_build -j8
 
 - 根目录：`plane` 主程序、`README.md`、`runplane.sh`、`stopplane.sh`、`install-plane-service.sh`
 - `config/`：`plane.ini`、`zenoh.json5`、`profiles/*.ini`、`seekers/*.ini`、`e2e/{config,models}/*`
-- `lib/`：`libmidcourse_alg.so`、`libterminal_alg.so`、`libe2e_alg.so.2`（含 `libe2e_alg.so` 链接）、`midcourse_algorithm.ini`、`terminal_strapdown.ini`、`terminal_two_axis_gimbal.ini` 以及 `/lib`、`/usr/lib` 之外的项目与第三方运行动态库（系统基础运行库由目标板 Ubuntu 22.04 提供）
+- `lib/`：`libmidcourse_alg.so`、`libterminal_alg.so`、`libe2e_alg.so*`（按实际 SONAME 分发，含 `libe2e_alg.so` 链接）、`midcourse_algorithm.ini`、`terminal_strapdown.ini`、`terminal_two_axis_gimbal.ini` 以及 `/lib`、`/usr/lib` 之外的项目与第三方运行动态库（系统基础运行库由目标板 Ubuntu 22.04 提供）
 
 ## 运行与停止
 
@@ -255,7 +255,7 @@ pgrep -a -x plane
 | --- | --- |
 | `lib/midcourse_algorithm.ini` | `[midcourse_algorithm]` 节集中维护平台速度/指令加速度限幅、质量与最大推力标定、`control_output_mode`（`Velocity`/`VelocityAcceleration`/`Attitude`，随包 `Velocity`）、航向抑制门限（`yaw_v_min_m_s`/`yaw_v_exit_m_s`/`yaw_deadband_deg`）、`target_invalid_grace_s`、捕获窗与交班几何、代价搜索、重规划、交班点平滑、轨迹跟踪、初始高度恢复、跟随段（含 `follow_pos_deadband_m`）、`handover_ready` 判据，以及固定为 `false` 的 `enable_internal_terminal_confirmation`（调用周期 `update_dt_s` 由机载按行为树频率传入覆盖） |
 | `lib/terminal_strapdown.ini` / `lib/terminal_two_axis_gimbal.ini` | `[terminal_algorithm]` 节按导引头类型分档维护 `seeker_type`、安装角（捷联 `strapdown_mount_pitch_deg/yaw_deg`、两轴平台 `gimbal_mount_pitch_deg/yaw_deg`，朝天安装均为 `90.0`）、PNG/APN 导航比、加速度与变化率限幅、`vc_mode` 与状态机 `ready`/超时门限（由 `TerminalAlgorithm::initFromIni` 直接读取，不读取 `config/seekers/*.ini`） |
-| `config/e2e/config/e2e.json` | 端到端制导四维正交装配入口（`policy` × `aircraft` × `seeker` × `safety`），默认指向 `policy/v18_1_rc1.json`（配套 `config/e2e/models/v18_1_rc1.e2ewgt`，另随包提供 `v17_3c.json` 与 `v17_3c_champion.e2ewgt`）、`aircraft/gazebo_5kg.json`、`"aisheng-d75"`（原生读取 `config/seekers/<model>.ini`）与 `safety/standard.json`；`seeker` 须与本机部署预置 `pod_model` 一致 |
+| `config/e2e/config/*.json` | 端到端制导四维正交装配入口（`policy` × `aircraft` × `seeker` × `safety`，默认入口 `e2e.json`，随包全量同步自 `../algorithm/e2e_alg/{config,models}`）；所选入口的 `seeker` 须与本机部署预置 `pod_model` 一致（原生读取 `config/seekers/<model>.ini`），具体策略权重与子模块参数以算法仓为准 |
 | `config/zenoh.json5` | 保留 Zenoh `peer` 模式与 gossip，关闭 UDP 组播发现（`scouting.multicast.enabled = false`），设置 `transport.unicast.open_timeout = 2000`（ms）限制单次 TCP 主动建链等待时间（失败后按默认策略重试，不改变 `station/liveliness` 链路状态与业务 `Ack` 超时） |
 
 脱机配置与排障红线：

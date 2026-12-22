@@ -1,6 +1,7 @@
 #include <spdlog/spdlog.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -334,6 +336,106 @@ std::string resolve_e2e_config_path(int argc, char** argv) {
     return found.empty() ? "config/e2e/config/e2e.json" : found;
 }
 
+std::string extract_top_level_json_string(const std::string& json_path, const std::string& field_name) {
+    std::ifstream in(json_path);
+    require(in.is_open(), "无法读取 E2E JSON 文件");
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    const std::string text = buffer.str();
+    std::size_t pos = 0;
+    auto skip_ws = [&]() {
+        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
+    };
+    auto parse_string = [&](std::string& out) -> bool {
+        if (pos >= text.size() || text[pos] != '"') return false;
+        ++pos;
+        out.clear();
+        while (pos < text.size()) {
+            const char ch = text[pos++];
+            if (ch == '"') return true;
+            if (ch == '\\' && pos < text.size()) {
+                out.push_back(text[pos++]);
+            } else {
+                out.push_back(ch);
+            }
+        }
+        return false;
+    };
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    while (pos < text.size()) {
+        const char ch = text[pos];
+        if (in_string) {
+            ++pos;
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (ch == '{') {
+            ++depth;
+            ++pos;
+            continue;
+        }
+        if (ch == '}') {
+            --depth;
+            ++pos;
+            continue;
+        }
+        if (ch == '"' && depth == 1) {
+            std::string key;
+            if (!parse_string(key)) break;
+            skip_ws();
+            if (pos < text.size() && text[pos] == ':') {
+                ++pos;
+                skip_ws();
+                if (key == field_name) {
+                    std::string value;
+                    if (parse_string(value)) return value;
+                    return {};
+                }
+            }
+            continue;
+        }
+        if (ch == '"') in_string = true;
+        ++pos;
+    }
+    return {};
+}
+
+std::string write_e2e_manifest_for_seeker(const std::string& base_e2e_json, const std::string& seeker_ini_path,
+                                          const std::filesystem::path& out_path) {
+    const auto base_dir = std::filesystem::weakly_canonical(base_e2e_json).parent_path();
+    const std::string policy_rel = extract_top_level_json_string(base_e2e_json, "policy");
+    const std::string aircraft_rel = extract_top_level_json_string(base_e2e_json, "aircraft");
+    const std::string safety_rel = extract_top_level_json_string(base_e2e_json, "safety");
+    require(!policy_rel.empty() && !aircraft_rel.empty() && !safety_rel.empty(),
+            "基础 e2e.json 缺少 policy/aircraft/safety 字段");
+    const auto resolve_module = [&](const std::string& spec) {
+        const std::filesystem::path p(spec);
+        return std::filesystem::weakly_canonical(p.is_absolute() ? p : (base_dir / p)).string();
+    };
+    const std::string abs_seeker = std::filesystem::weakly_canonical(seeker_ini_path).string();
+    std::ofstream out(out_path);
+    require(out.is_open(), "无法写入测试用 E2E 装配 JSON");
+    out << "{\n"
+        << "  \"name\": \"e2e_unit_test_override\",\n"
+        << "  \"policy\": \"" << resolve_module(policy_rel) << "\",\n"
+        << "  \"aircraft\": \"" << resolve_module(aircraft_rel) << "\",\n"
+        << "  \"seeker\": \"" << abs_seeker << "\",\n"
+        << "  \"safety\": \"" << resolve_module(safety_rel) << "\",\n"
+        << "  \"active_ramp_s\": 0.40,\n"
+        << "  \"geo_origin\": null\n"
+        << "}\n";
+    out.close();
+    return out_path.string();
+}
+
 bool wait_until(const std::function<bool()>& predicate, std::chrono::milliseconds timeout) {
     const auto deadline = Clock::now() + timeout;
     while (Clock::now() < deadline) {
@@ -393,22 +495,89 @@ void test_command_tree_plan() {
             "E2e 地面分支节点序列错误");
 }
 
-void test_seeker_mismatch_rejected(const std::string& e2e_config_file, const std::string& log_dir) {
-    plane::core::AppConfig config = make_base_config(e2e_config_file, log_dir);
-    config.pod_model = "jielian_a2416a";  // 默认 e2e.json 为 aisheng-d75，应被拦截
-    plane::core::EventBus bus;
-    FakeFlightControl fc;
-    FakeStateStore state_store(fc);
-    plane::target::TargetStore target_store(bus, config);
-    target_store.start();
-    FakeCameraControl camera;
-    plane::task::E2eController controller(config, fc, state_store, target_store, camera);
+void test_seeker_mismatch_rejected(const std::string& aisheng_e2e_config, const std::string& packaged_e2e_config,
+                                   const std::string& log_dir) {
+    {
+        plane::core::AppConfig config = make_base_config(aisheng_e2e_config, log_dir);
+        config.pod_model = "jielian_a2416a";
+        plane::core::EventBus bus;
+        FakeFlightControl fc;
+        FakeStateStore state_store(fc);
+        plane::target::TargetStore target_store(bus, config);
+        target_store.start();
+        FakeCameraControl camera;
+        plane::task::E2eController controller(config, fc, state_store, target_store, camera);
 
-    std::string error;
-    const bool started = controller.begin("T1", 0, error);
-    require(!started && error.find("导引头型号") != std::string::npos,
-            "e2e.json 与本机 pod_model 不一致时未拒绝启动");
-    target_store.stop();
+        std::string error;
+        const bool started = controller.begin("T1", 0, error);
+        require(!started && error.find("导引头型号") != std::string::npos,
+                "两轴 E2E 配置与捷联 pod_model 不一致时未拒绝启动");
+        target_store.stop();
+    }
+    const std::string packaged_seeker = extract_top_level_json_string(packaged_e2e_config, "seeker");
+    if (!packaged_seeker.empty()) {
+        plane::core::AppConfig config = make_base_config(packaged_e2e_config, log_dir);
+        config.pod_model = (packaged_seeker == "aisheng-d75") ? "jielian_a2416a" : "aisheng-d75";
+        plane::core::EventBus bus;
+        FakeFlightControl fc;
+        FakeStateStore state_store(fc);
+        plane::target::TargetStore target_store(bus, config);
+        target_store.start();
+        FakeCameraControl camera;
+        plane::task::E2eController controller(config, fc, state_store, target_store, camera);
+
+        std::string error;
+        const bool started = controller.begin("T1", 0, error);
+        require(!started && error.find("导引头型号") != std::string::npos,
+                "随包 e2e.json 与本机 pod_model 不一致时未拒绝启动");
+        target_store.stop();
+    }
+}
+
+void test_strapdown_e2e_configs_load_and_step(const std::string& packaged_e2e_config, const std::string& log_dir) {
+    const auto cfg_dir = std::filesystem::weakly_canonical(packaged_e2e_config).parent_path();
+    const std::filesystem::path real_6s_config = cfg_dir / "e2e_real_6s.json";
+    require(std::filesystem::exists(real_6s_config), "未找到随包 6S 真机 E2E 配置文件 e2e_real_6s.json");
+
+    auto verify_strapdown_bundle = [&](const std::string& config_path, const char* case_name) {
+        const auto case_log_dir = std::filesystem::path(log_dir) / case_name;
+        std::filesystem::create_directories(case_log_dir);
+        plane::core::AppConfig config = make_base_config(config_path, case_log_dir.string());
+        config.pod_model = "jielian_a2416a";
+        config.e2e_warmup_duration_ms = 50;
+        config.e2e_v_max_m_s = 30.0;
+
+        plane::core::EventBus bus;
+        FakeFlightControl fc(/*start_streaming=*/true);
+        FakeStateStore state_store(fc);
+        plane::target::TargetStore target_store(bus, config);
+        target_store.start();
+        plane::common::GcsTarget target;
+        target.trackId = "T-SD";
+        target.timestamp_ms = 60000;
+        target.geoPos = offset_north_m(fc.motion.geoPos, 180.0, 50.0F);
+        bus.publish(plane::communication::events::kGcsTargetReceived, target);
+
+        FakeCameraControl camera;
+        camera.push_optical_frame(/*tracking=*/false);
+        plane::task::E2eController controller(config, fc, state_store, target_store, camera);
+        std::string error;
+        require(controller.begin("T-SD", 0, error), "捷联 E2E 配置文件启动失败");
+        require(wait_until([&]() { return fc.body_rate_count() >= 3; }, std::chrono::milliseconds(400)),
+                "捷联 E2E 配置文件未在预热后切入 Active 下发 BodyRateThrust");
+        {
+            std::lock_guard<std::mutex> lock(camera.mutex);
+            require(camera.begin_gimbal_calls == 0 && camera.gimbal_angle_history.empty(),
+                    "捷联导引头不应开启两轴任务云台角度控制");
+        }
+        controller.stop();
+        target_store.stop();
+    };
+
+    if (extract_top_level_json_string(packaged_e2e_config, "seeker") == "jielian_a2416a") {
+        verify_strapdown_bundle(packaged_e2e_config, "strapdown_sitl_default");
+    }
+    verify_strapdown_bundle(real_6s_config.string(), "strapdown_real_6s");
 }
 
 void test_e2e_auto_track_gaze_handover_and_timeout(const std::string& e2e_config_file, const std::string& log_dir) {
@@ -1130,13 +1299,20 @@ int main(int argc, char** argv) {
         ("plane_e2e_test_" + std::to_string(Clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(temp_dir);
 
+    const std::string aisheng_seeker_ini =
+        resolve_existing_file({"config/seekers/aisheng-d75.ini", "../common/config/seekers/aisheng-d75.ini"});
+    require(!aisheng_seeker_ini.empty(), "缺少 aisheng-d75.ini 测试资产");
+    const std::string aisheng_e2e_config =
+        write_e2e_manifest_for_seeker(e2e_config_file, aisheng_seeker_ini, temp_dir / "e2e_aisheng_d75.json");
+
     test_command_tree_plan();
-    test_seeker_mismatch_rejected(e2e_config_file, temp_dir.string());
-    test_e2e_auto_track_gaze_handover_and_timeout(e2e_config_file, temp_dir.string());
-    test_invalid_receive_time_and_telemetry_timeout(e2e_config_file, temp_dir.string());
-    test_midcourse_e2e_prewarm_and_handover(e2e_config_file, temp_dir.string());
-    test_midcourse_e2e_optical_loss_exit(e2e_config_file, temp_dir.string());
-    test_e2e_manual_takeover_stops_immediately_without_false_failure(e2e_config_file, temp_dir.string());
+    test_seeker_mismatch_rejected(aisheng_e2e_config, e2e_config_file, temp_dir.string());
+    test_strapdown_e2e_configs_load_and_step(e2e_config_file, temp_dir.string());
+    test_e2e_auto_track_gaze_handover_and_timeout(aisheng_e2e_config, temp_dir.string());
+    test_invalid_receive_time_and_telemetry_timeout(aisheng_e2e_config, temp_dir.string());
+    test_midcourse_e2e_prewarm_and_handover(aisheng_e2e_config, temp_dir.string());
+    test_midcourse_e2e_optical_loss_exit(aisheng_e2e_config, temp_dir.string());
+    test_e2e_manual_takeover_stops_immediately_without_false_failure(aisheng_e2e_config, temp_dir.string());
 
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);

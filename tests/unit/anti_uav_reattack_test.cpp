@@ -1,12 +1,14 @@
 #include <behaviortree_cpp/action_node.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -501,10 +503,87 @@ void test_onboard_terminal_reattack_keeps_offboard_alive() {
     }
 }
 
+std::string resolve_manifest_seeker_model(const std::string& json_path) {
+    std::ifstream in(json_path);
+    if (!in.is_open()) return {};
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    const std::string text = buffer.str();
+    std::size_t pos = 0;
+    auto skip_ws = [&]() {
+        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
+    };
+    auto parse_string = [&](std::string& out) -> bool {
+        if (pos >= text.size() || text[pos] != '"') return false;
+        ++pos;
+        out.clear();
+        while (pos < text.size()) {
+            const char ch = text[pos++];
+            if (ch == '"') return true;
+            if (ch == '\\' && pos < text.size()) {
+                out.push_back(text[pos++]);
+            } else {
+                out.push_back(ch);
+            }
+        }
+        return false;
+    };
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    while (pos < text.size()) {
+        const char ch = text[pos];
+        if (in_string) {
+            ++pos;
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (ch == '{') {
+            ++depth;
+            ++pos;
+            continue;
+        }
+        if (ch == '}') {
+            --depth;
+            ++pos;
+            continue;
+        }
+        if (ch == '"' && depth == 1) {
+            std::string key;
+            if (!parse_string(key)) break;
+            skip_ws();
+            if (pos < text.size() && text[pos] == ':') {
+                ++pos;
+                skip_ws();
+                if (key == "seeker") {
+                    std::string value;
+                    if (!parse_string(value)) return {};
+                    if (value.find('/') != std::string::npos ||
+                        (value.size() >= 4 && value.compare(value.size() - 4, 4, ".ini") == 0)) {
+                        return std::filesystem::path(value).stem().string();
+                    }
+                    return value;
+                }
+            }
+            continue;
+        }
+        if (ch == '"') in_string = true;
+        ++pos;
+    }
+    return {};
+}
+
 void test_e2e_reattack_keeps_offboard_alive(const std::string& e2e_config_path) {
+    const std::string seeker_model = resolve_manifest_seeker_model(e2e_config_path);
     plane::core::AppConfig config;
     config.anti_uav_guidance_mode = plane::core::AntiUavGuidanceMode::MidcourseE2e;
-    config.pod_model = "aisheng-d75";
+    config.pod_model = seeker_model.empty() ? "aisheng-d75" : seeker_model;
     config.e2e_config_file = e2e_config_path;
     config.e2e_warmup_duration_ms = 50;
     config.e2e_terminal_timeout_ms = 5000;

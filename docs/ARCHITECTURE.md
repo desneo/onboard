@@ -179,7 +179,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 | `../algorithm/midcourse_alg/config/midcourse_algorithm.ini` | 随包打包至 `lib/midcourse_algorithm.ini` 的中制导共享配置 |
 | `../algorithm/terminal_alg/build/libterminal_alg.so` | 机载末制导 AArch64 预编译动态库 |
 | `../algorithm/terminal_alg/config` | 随包打包至 `lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini` 的机载末制导分档共享配置 |
-| `../algorithm/e2e_alg/build/libe2e_alg.so` | 端到端反无 AArch64 预编译动态库（SONAME `libe2e_alg.so.2`） |
+| `../algorithm/e2e_alg/build/libe2e_alg.so` | 端到端反无 AArch64 预编译动态库（打包时按实际 SONAME 自动分发） |
 | `../algorithm/e2e_alg/config` | 随包打包至 `config/e2e/config/` 的端到端四维模块化 JSON 配置 |
 | `../algorithm/e2e_alg/models` | 随包打包至 `config/e2e/models/` 的端到端 `.e2ewgt` 策略权重 |
 
@@ -340,7 +340,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 - 第三方库统一来自 `../../../3rdparty/common`，优先通过 CMake `find_package` 使用本地预编译产物，不得擅自联网下载或更换来源。
 - 缺少依赖时必须报告准确库名与查找路径并请求补充，不在工程内自行重实现等价第三方组件。
 - CMake 目标依赖传播按头文件暴露边界准确选择 `PRIVATE`、`PUBLIC` 或 `INTERFACE`。
-- 中制导、机载末制导与端到端算法分别通过 CMake imported target 直接链接 `libmidcourse_alg.so`、`libterminal_alg.so` 与 `libe2e_alg.so`（`libe2e_alg.so.2`），随包部署并由 `$ORIGIN/lib` 解析加载；工程不引入动态插件框架，也不引入图像或视频库。
+- 中制导、机载末制导与端到端算法分别通过 CMake imported target 直接链接 `libmidcourse_alg.so`、`libterminal_alg.so` 与 `libe2e_alg.so`（打包时按实际 SONAME 自动分发），随包部署并由 `$ORIGIN/lib` 解析加载；工程不引入动态插件框架，也不引入图像或视频库。
 - 枚举与字符串转换统一复用项目已有的 `magic_enum`，不重复编写手写映射表。
 
 ## 8. 验证与交付
