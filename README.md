@@ -187,9 +187,9 @@ pgrep -a -x plane
 | `midcourse.target_history_size` | 必填（`5`～`30`） | `20` | 单航迹缓存帧数及两阶段 `AntiUav` 中制导初始化所需的严格递增有效雷达帧数 |
 | `midcourse.init_timeout_ms` | `30000` | `30000` | 进入中制导节点后等待集齐 `target_history_size` 帧雷达历史的超时（ms） |
 | `midcourse.target_timeout_ms` | 必填（正整数） | `5000` | `WaitTarget` 首帧门控及中制导阶段当前目标连续无有效更新的失败超时（ms） |
-| `midcourse.handover_signal` | `handover_ready` | `following` | 触发导引头自动锁定、交接提示及交班判定的算法信号（`handover_ready` 迎头或 `following` 尾追） |
-| `midcourse.reattack_following_on_failure` | `false` | `true` | 首轮迎头（`handover_ready`）交班进入末制导后发生可重攻打击失败时，是否自动切回中制导并以 `following` 执行二次尾追（最多 1 次） |
-| `midcourse.enter_on_handover` | `true` | `false` | 满足完整交班条件后是否进入末制导（适用于所有含中制导的两阶段分支：`true` 交班进入对应末制导；`false` 仅提示并继续中制导） |
+| `midcourse.handover_signal` | `handover_ready` | `handover_ready` | 触发导引头自动锁定、交接提示及交班判定的算法信号（`handover_ready` 迎头或 `following` 尾追） |
+| `midcourse.reattack_following_on_failure` | `false` | `false` | 首轮迎头（`handover_ready`）交班进入末制导后发生可重攻打击失败时，是否自动切回中制导并以 `following` 执行二次尾追（最多 1 次） |
+| `midcourse.enter_on_handover` | `true` | `true` | 满足完整交班条件后是否进入末制导（适用于所有含中制导的两阶段分支：`true` 交班进入对应末制导；`false` 仅提示并继续中制导） |
 | `midcourse.algorithm_config_file` | `lib/midcourse_algorithm.ini` | `lib/midcourse_algorithm.ini` | 中制导算法与平台共享 INI 路径（显式配置含随包配置时启动期校验非空且含 `[midcourse_algorithm]` 节） |
 | `px4_terminal.status_validity_ms` | `200` | `200` | 交班前飞控末制导状态允许的最大接收间隔（ms，正整数） |
 | `px4_terminal.start_timeout_ms` | `200` | `200` | 首次下发 `Start` 后等待飞控进入 `Striking` 的确认超时（ms，正整数） |
@@ -231,7 +231,7 @@ pgrep -a -x plane
 | `sitl_jielian_a2416a.ini` | `192.168.1.40, 192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 捷联固定光轴（`jielian_a2416a`），`tcp://...:8001~8004`，RTSP `:8554/jielian_a2416a_1~4` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
 | `sitl_zhongke_d80.ini` | `192.168.1.40, 192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 中科两轴（`zhongke_d80`），`udp://...:8880~8883`，RTSP `:8554/zhongke_d80_1~4` | 开启（`32` 字节帧 → `udp://192.168.1.56:9000~9003`） |
 | `sitl_two_axis.ini` | `192.168.1.40, 192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 通用两轴（`two_axis`），`udp://...:8770~8773`，RTSP `:8554/two_axis_pod_1~4` | 关闭（`false`） |
-| `real_test.ini` | `192.168.1.200, 192.168.1.220` | `uav3` 为 `serial:///dev/ttyS1:115200`，其余为 `serial:///dev/ttyS7:115200` | `uav1`、`uav3` 艾晟 D75（`aisheng-d75`，分别使用 `192.168.8.120`、`192.168.8.122` → `tcp://192.168.8.2:8001`）；`uav4` 捷联（`jielian_a2416a`，`192.168.8.123` → `tcp://192.168.8.2:8001`），RTSP `:554/H264Stream` | 关闭（`false`） |
+| `real_test.ini` | `192.168.1.200, 192.168.1.220` | `uav3` 为 `serial:///dev/ttyS1:115200`，其余为 `serial:///dev/ttyS7:115200` | `uav1` 艾晟 D75（`aisheng-d75`，`192.168.8.120` → `tcp://192.168.8.2:8001`）；`uav3` 艾晟 D65（`aisheng-d65`，`192.168.8.122` → `tcp://192.168.8.2:8001`）；`uav4` 捷联（`jielian_a2416a`，`192.168.8.123` → `tcp://192.168.8.2:8001`），RTSP `:554/H264Stream` | 关闭（`false`） |
 
 ### 导引头静态硬件参数（真源 `../common/config/seekers/*.ini`，随包 `config/seekers/<pod_model>.ini`）
 
