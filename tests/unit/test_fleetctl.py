@@ -82,25 +82,26 @@ class FleetCtlTest(unittest.TestCase):
         self.assertIn("[%^%l%$] [%t] %s:%# %v", sources)
         self.assertNotIn("[线程%t]", sources)
 
-    def test_repository_default_sitl_uses_d75_platform_seeker(self):
+    def test_repository_default_sitl_uses_d65_platform_seeker(self):
         main = configparser.ConfigParser(interpolation=None)
         main.read(ROOT / fleetctl.PLANE_CONFIG, encoding="utf-8")
         profile_path = main["deployment"]["profile"]
-        self.assertEqual(profile_path, "config/profiles/sitl_aisheng-d75.ini")
+        self.assertEqual(profile_path, "config/profiles/sitl_aisheng-d65.ini")
+        self.assertEqual(main["anti-uav"]["guidance_mode"], "midcourse_px4_terminal")
 
         profile = configparser.ConfigParser(interpolation=None)
         profile.read(ROOT / profile_path, encoding="utf-8")
         for index in range(1, 5):
             entry = profile[f"uav{index}"]
-            self.assertEqual(entry["pod_model"], "aisheng-d75")
+            self.assertEqual(entry["pod_model"], "aisheng-d65")
             self.assertEqual(entry["fc_url"], f"udpout://192.168.1.56:{14579 + index}")
             self.assertEqual(entry["pod_control_url"], f"tcp://192.168.1.56:{8000 + index}")
-            self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.1.56:8554/aisheng_d75_{index}")
+            self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.1.56:8554/aisheng_d65_{index}")
             self.assertEqual(entry["pod_status_forward_enabled"], "true")
             self.assertEqual(entry["pod_status_forward_url"], f"udp://192.168.1.56:{8999 + index}")
 
         fleet = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
-        self.assertEqual(fleet.simulator.start_command, "./start.sh --aircraft-model rocket_aisheng_d75")
+        self.assertEqual(fleet.simulator.start_command, "./start.sh --aircraft-model rocket_aisheng_d65")
 
     def test_repository_profiles_select_pod_status_forwarding_by_environment(self):
         sitl_expectations = (
@@ -114,6 +115,7 @@ class FleetCtlTest(unittest.TestCase):
             with self.subTest(filename=filename):
                 profile = configparser.ConfigParser(interpolation=None)
                 profile.read(ROOT / fleetctl.PROFILE_DIR / filename, encoding="utf-8")
+                self.assertEqual(profile["groundstation"]["ip"], "192.168.1.40, 192.168.1.41")
                 for index in range(1, 5):
                     entry = profile[f"uav{index}"]
                     self.assertEqual(entry["pod_model"], model)
@@ -127,6 +129,7 @@ class FleetCtlTest(unittest.TestCase):
 
         real_profile = configparser.ConfigParser(interpolation=None)
         real_profile.read(ROOT / fleetctl.PROFILE_DIR / "real_test.ini", encoding="utf-8")
+        self.assertEqual(real_profile["groundstation"]["ip"], "192.168.1.200, 192.168.1.220")
         self.assertEqual(real_profile["uav4"]["pod_model"], "jielian_a2416a")
         self.assertEqual(real_profile["uav4"]["pod_local_ip"], "192.168.8.123")
         self.assertEqual(real_profile["uav4"]["pod_control_url"], "tcp://192.168.8.2:8001")
@@ -572,6 +575,10 @@ class FleetCtlTest(unittest.TestCase):
             ("", peers),
             ("[groundstation]\nip =\n", peers),
             ("[groundstation]\nip = 192.168.1.200\n", f"tcp/192.168.1.200:7447,{peers}"),
+            (
+                "[groundstation]\nip = 192.168.1.220, 192.168.1.200\n",
+                f"tcp/192.168.1.220:7447,tcp/192.168.1.200:7447,{peers}",
+            ),
         ):
             with self.subTest(groundstation=groundstation):
                 settings = fleetctl.deployment_settings(
@@ -585,6 +592,16 @@ class FleetCtlTest(unittest.TestCase):
         )
         self.assertIn(("communication", "zenoh_connect", ""), only_one)
 
+        only_one_multi_gs = fleetctl.deployment_settings(
+            "profile.ini",
+            "[groundstation]\nip = 192.168.1.40,192.168.1.41\n" + single_aircraft,
+            {local_ip},
+        )
+        self.assertIn(
+            ("communication", "zenoh_connect", "tcp/192.168.1.40:7447,tcp/192.168.1.41:7447"),
+            only_one_multi_gs,
+        )
+
     def test_profile_zenoh_rejects_invalid_or_conflicting_groundstation(self):
         local_ip = "192.168.1.100"
         peer_ip = "192.168.1.101"
@@ -595,11 +612,21 @@ class FleetCtlTest(unittest.TestCase):
         for groundstation_ip in (
             "groundstation", "::1", "0.1.2.3", "127.0.0.1", "224.0.0.1", "240.0.0.1",
             "255.255.255.255", local_ip, peer_ip,
+            "192.168.1.40,", ",192.168.1.41", "192.168.1.40, , 192.168.1.41",
+            "192.168.1.40, 192.168.1.40", "192.168.1.40, 224.0.0.1",
+            f"192.168.1.40, {peer_ip}",
         ):
             with self.subTest(groundstation_ip=groundstation_ip):
                 text = aircraft + f"[groundstation]\nip = {groundstation_ip}\n"
                 with self.assertRaisesRegex(fleetctl.FleetError, r"groundstation\.ip"):
                     fleetctl.deployment_settings("profile.ini", text, {local_ip})
+
+        with self.assertRaisesRegex(fleetctl.FleetError, r"groundstation 不支持未知配置项"):
+            fleetctl.deployment_settings(
+                "profile.ini",
+                aircraft + "[groundstation]\nips = 192.168.1.40, 192.168.1.41\n",
+                {local_ip},
+            )
 
     def test_metadata_configuration_uses_profile_and_preserves_other_aircraft(self):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
@@ -699,6 +726,7 @@ class FleetCtlTest(unittest.TestCase):
     def test_optional_pod_local_ip_never_blocks_deployment(self):
         local_ip = "192.168.1.100"
         base = (
+            "[groundstation]\nip = 192.168.1.200, 192.168.1.220\n"
             f"[uav1]\nboard_ip = {local_ip}\nfc_url = serial:///dev/ttyS0:115200\n"
             "{pod_local_ip}"
             "[uav2]\nboard_ip = 192.168.1.101\nfc_url = serial:///dev/ttyS0:115200\n"
@@ -709,6 +737,7 @@ class FleetCtlTest(unittest.TestCase):
             ("invalid", "pod_local_ip = invalid\n", "", {local_ip}, ""),
             ("not-local", "pod_local_ip = 192.168.2.100\n", "", {local_ip}, ""),
             ("board-conflict", f"pod_local_ip = {local_ip}\n", "", {local_ip}, ""),
+            ("groundstation-conflict", "pod_local_ip = 192.168.1.220\n", "", {local_ip, "192.168.1.220"}, ""),
             (
                 "duplicate",
                 "pod_local_ip = 192.168.2.100\n",
@@ -1447,15 +1476,15 @@ class FleetCtlTest(unittest.TestCase):
                 f"中制导已具备交接: handover_signal={signal}",
                 "中制导已请求导引头自动锁定",
                 "导引头自动锁定触发拍中制导设定值已下发",
-                "任务请求吊舱自动锁定状态: pod_model=aisheng-d75 enabled=true",
+                "任务请求吊舱自动锁定状态: pod_model=aisheng-d65 enabled=true",
                 f"中末制导交班条件满足: {signal}=true ready=true state=NotStarted",
                 "中制导设定值重发已停止，保持飞控当前 Offboard 模式等待末制导接管",
                 "末制导 Start 已首次下发",
-                "任务吊舱自动锁定状态已确认: pod_model=aisheng-d75 enabled=true",
+                "任务吊舱自动锁定状态已确认: pod_model=aisheng-d65 enabled=true",
                 "末制导已进入打击状态: state=Striking",
                 "末制导 Stop 已下发，开始清理自动控制",
-                "任务请求吊舱自动锁定状态: pod_model=aisheng-d75 enabled=false",
-                "任务吊舱自动锁定状态已确认: pod_model=aisheng-d75 enabled=false",
+                "任务请求吊舱自动锁定状态: pod_model=aisheng-d65 enabled=false",
+                "任务吊舱自动锁定状态已确认: pod_model=aisheng-d65 enabled=false",
             ))
 
         plane_text = build_log("handover_ready")
@@ -1481,10 +1510,10 @@ class FleetCtlTest(unittest.TestCase):
         self.assertIsNone(fleetctl.midcourse_handover_evidence(
             plane_text.replace("中制导已具备交接: handover_signal=handover_ready", "其他日志"), gcs_text))
         late_dispatch_text = plane_text.replace(
-            "任务请求吊舱自动锁定状态: pod_model=aisheng-d75 enabled=true\n",
+            "任务请求吊舱自动锁定状态: pod_model=aisheng-d65 enabled=true\n",
             "").replace(
                 "末制导 Start 已首次下发",
-                "末制导 Start 已首次下发\n任务请求吊舱自动锁定状态: pod_model=aisheng-d75 enabled=true")
+                "末制导 Start 已首次下发\n任务请求吊舱自动锁定状态: pod_model=aisheng-d65 enabled=true")
         self.assertIsNotNone(fleetctl.midcourse_handover_evidence(late_dispatch_text, gcs_text))
         self.assertIsNone(fleetctl.midcourse_handover_evidence(
             plane_text.replace(

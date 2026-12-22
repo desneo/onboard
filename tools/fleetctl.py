@@ -943,7 +943,7 @@ def deployment_settings(path: str, text: str, local_addresses: set[str]) -> list
     board_ips: set[ipaddress.IPv4Address] = set()
     pod_local_ip_counts: Counter[ipaddress.IPv4Address] = Counter()
     selected_pod_local_ip: ipaddress.IPv4Address | None = None
-    groundstation_ip = ""
+    groundstation_raw = ""
     for section in parser.sections():
         plane_id = section.strip()
         if not plane_id or re.search(r"[/\*?#$\s]", plane_id) or plane_id in section_names:
@@ -951,7 +951,10 @@ def deployment_settings(path: str, text: str, local_addresses: set[str]) -> list
         section_names.add(plane_id)
         entry = parser[section]
         if plane_id == "groundstation":
-            groundstation_ip = entry.get("ip", "")
+            for key in entry:
+                if key != "ip":
+                    raise FleetError(f"部署预置 {path} 的 groundstation 不支持未知配置项: {key}")
+            groundstation_raw = entry.get("ip", "").strip()
             continue
         try:
             board_ip = ipaddress.IPv4Address(entry.get("board_ip", ""))
@@ -1022,16 +1025,24 @@ def deployment_settings(path: str, text: str, local_addresses: set[str]) -> list
             ("camera", "pod_status_forward_url", pod_status_forward_url),
         ]
     connect_endpoints = []
-    if groundstation_ip:
-        try:
-            station_ip = ipaddress.IPv4Address(groundstation_ip)
-        except ipaddress.AddressValueError as exc:
-            raise FleetError(f"部署预置 {path} 的 groundstation.ip 无效: {groundstation_ip}") from exc
-        if station_ip.packed[0] in (0, 127) or station_ip.packed[0] >= 224:
-            raise FleetError(f"部署预置 {path} 的 groundstation.ip 须为单播 IPv4: {groundstation_ip}")
-        if station_ip in board_ips:
-            raise FleetError(f"部署预置 {path} 的 groundstation.ip 与 board_ip 重复: {groundstation_ip}")
-        connect_endpoints.append(f"tcp/{station_ip}:7447")
+    groundstation_ips: set[ipaddress.IPv4Address] = set()
+    if groundstation_raw:
+        for raw_item in groundstation_raw.split(","):
+            item = raw_item.strip()
+            if not item:
+                raise FleetError(f"部署预置 {path} 的 groundstation.ip 包含空项: {groundstation_raw}")
+            try:
+                station_ip = ipaddress.IPv4Address(item)
+            except ipaddress.AddressValueError as exc:
+                raise FleetError(f"部署预置 {path} 的 groundstation.ip 无效: {item}") from exc
+            if station_ip.packed[0] in (0, 127) or station_ip.packed[0] >= 224:
+                raise FleetError(f"部署预置 {path} 的 groundstation.ip 须为单播 IPv4: {item}")
+            if station_ip in groundstation_ips:
+                raise FleetError(f"部署预置 {path} 的 groundstation.ip 重复: {item}")
+            if station_ip in board_ips:
+                raise FleetError(f"部署预置 {path} 的 groundstation.ip 与 board_ip 重复: {item}")
+            groundstation_ips.add(station_ip)
+            connect_endpoints.append(f"tcp/{station_ip}:7447")
 
     if selected_ip is None:
         raise FleetError(f"部署预置 {path} 未匹配本机 IPv4")
@@ -1040,7 +1051,7 @@ def deployment_settings(path: str, text: str, local_addresses: set[str]) -> list
         and str(selected_pod_local_ip) in local_addresses
         and selected_pod_local_ip not in board_ips
         and pod_local_ip_counts[selected_pod_local_ip] == 1
-        and (not groundstation_ip or str(selected_pod_local_ip) != groundstation_ip)
+        and selected_pod_local_ip not in groundstation_ips
     )
     selected.append(("camera", "pod_local_ip", str(selected_pod_local_ip) if usable_pod_local_ip else ""))
     connect_endpoints.extend(f"tcp/{peer_ip}:7447" for peer_ip in sorted(board_ips - {selected_ip}))
@@ -1997,7 +2008,7 @@ def midcourse_handover_evidence(
     plane_text: str,
     gcs_text: str,
     handover_signal: str = "handover_ready",
-    pod_model: str = "aisheng-d75",
+    pod_model: str = "aisheng-d65",
 ) -> dict[str, object] | None:
     """核对首次交班的调用顺序、PX4 接管和导引头确认。"""
     signal_marker = f"{handover_signal}=true"
@@ -2072,7 +2083,7 @@ def midcourse_handover_evidence(
 
 
 def midcourse_cleanup_evidence(
-    plane_text: str, gcs_text: str, pod_model: str = "aisheng-d75"
+    plane_text: str, gcs_text: str, pod_model: str = "aisheng-d65"
 ) -> dict[str, object] | None:
     """核对外部 Task Stop 后的末制导停止和导引头解锁顺序。"""
     markers = (

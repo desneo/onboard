@@ -174,16 +174,16 @@ cd /home/firefly/plane
 
 ### 3.3 部署预置板端验收
 
-1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D75 平台式导引头模型 `rocket_aisheng_d75` 一号机，在 `192.168.1.56:14580` 提供飞控 UDP 连接、`192.168.1.56:8001` 提供吊舱 TCP 服务端，并提供 `rtsp://192.168.1.56:8554/aisheng_d75_1` 视频流。
-2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_aisheng-d75.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
-3. 确认机载监听 `192.168.1.100:7447`，主动连接正在 TCP `7447` 监听的地面站 `192.168.1.41` 及其他飞机。检查地面站收到 `uav1` 的 `AgentInfo` 和持续的 `VehicleState`。可从同一网络显式连接机载并查询：
+1. 确认 `tests/fleet.ini` 指定的场景 02 已显式启动 D65 平台式导引头模型 `rocket_aisheng_d65` 一号机，在 `192.168.1.56:14580` 提供飞控 UDP 连接、`192.168.1.56:8001` 提供吊舱 TCP 服务端，并提供 `rtsp://192.168.1.56:8554/aisheng_d65_1` 视频流。
+2. 从 `tests/fleet.ini` 选取 `uav1`（`192.168.1.100`），在运行目录外备份现有完整运行目录。使用本次包内主配置默认选择的 `sitl_aisheng-d65.ini` 预置，全量部署整个运行包到 `/home/firefly/plane`，再执行 `./runplane.sh`。
+3. 确认机载监听 `192.168.1.100:7447`，主动连接正在 TCP `7447` 监听的地面站（`192.168.1.40`、`192.168.1.41`）及其他飞机。检查地面站收到 `uav1` 的 `AgentInfo` 和持续的 `VehicleState`。可从同一网络显式连接机载并查询：
 
 ```bash
 /tmp/onboard_build/gcs_sim --connect tcp/192.168.1.100:7447 --query AgentInfo --agent-id uav1 --no-radar-udp --listen-seconds 5
 ```
 
 通过标准为启动日志显示匹配 `uav1`、飞控实际连接到 `14580`、吊舱 TCP 使用本地源地址 `192.168.1.120` 连接远端 `8001`，并收到 `fcLinkState=connected` 的有效位置遥测。
-查询结果应包含 `agentId=uav1`、`boardIp=192.168.1.100`、`videoUrl=rtsp://192.168.1.56:8554/aisheng_d75_1` 和 `isSim=true`。
+查询结果应包含 `agentId=uav1`、`boardIp=192.168.1.100`、`videoUrl=rtsp://192.168.1.56:8554/aisheng_d65_1` 和 `isSim=true`。
 
 ### 3.4 开机自启和崩溃恢复验收
 
@@ -211,7 +211,7 @@ cd /home/firefly/plane
   PX4 系统参数诊断缓存日志四项键名必须为 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX`（断连失效，重连重读）。
   日志级别保留 spdlog 的 `[info]`、`[warn]`、`[error]` 英文标识；主程序与 `gcs_sim` 格式一致，线程 ID 仅显示为 `[%t]` 且不带“线程”前缀，不自动输出英文函数名。
 - `config_simulation`：验证 `14580`～`14589` 为场景 02 默认仿真链路、`14280`～`14289` 为兼容仿真端口，范围外端口和串口不判定为仿真；
-  覆盖按 `board_ip` 匹配飞机 ID/RTSP、UDP 与串口飞控、单机预置及 `profile` 缺失/为空、读取失败、重复 ID/IP、必填项无效（含 `camera.pod_state_report_hz`、`behavior_tree.tree_update_rate_hz`、`midcourse.target_history_size`、`midcourse.target_timeout_ms`）、零匹配和多匹配。
+  覆盖按 `board_ip` 匹配飞机 ID/RTSP、UDP 与串口飞控、单机预置、`[groundstation].ip` 留空/单 IP/逗号分隔多 IP 保序连接（含拒绝空项、重复 IP、非法 IP、与 `board_ip` 冲突及 `[groundstation]` 未知键）及 `profile` 缺失/为空、读取失败、重复 ID/IP、必填项无效（含 `camera.pod_state_report_hz`、`behavior_tree.tree_update_rate_hz`、`midcourse.target_history_size`、`midcourse.target_timeout_ms`）、零匹配和多匹配。
   覆盖 `pod_local_ip` 正常读取及缺失/格式非法/非本机地址时仍完成主配置加载且不参与身份匹配、不阻塞 `fleetctl` 部署；覆盖状态帧转发缺省/显式关闭、UDP/串口地址及非法值校验；
   覆盖 `midcourse.handover_signal`（缺省 `handover_ready`、显式 `handover_ready`/`following` 及非法值）、`midcourse.reattack_following_on_failure`（缺省 `false`、显式 `true/false` 及非法值）、`midcourse.enter_on_handover`（缺省 `true`、显式 `true/false` 及非法值）与 `[px4_terminal]` 下 `status_validity_ms`、`start_timeout_ms`、`status_timeout_ms`、`stop_timeout_ms`（默认值 `200`/`200`/`1000`/`200` ms、正整数、零、负数及非法值），以及未知配置项严格拒绝加载；
   覆盖四款 `pod_model`（`aisheng-d75`、`aisheng-d65`、`zhongke_d80`、`jielian_a2416a`）到 `plane::common::SeekerType` 映射、`[deployment].seeker_config_dir` 两轴 `<pod_model>.ini` 含 `[seeker]` 节校验（捷联 `jielian_a2416a` 不读取）、`[midcourse].algorithm_config_file` 显式配置时含 `[midcourse_algorithm]` 节校验、主配置拒绝 `[midcourse_algorithm]` 节、`target_history_size` 边界 `5` 和 `30` 及越界值，以及 `tree_update_rate_hz` 到 `update_dt_s` 换算。所有重载失败均保留原有效配置，切换预置不残留旧飞控连接或转发地址。

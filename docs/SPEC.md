@@ -32,7 +32,7 @@
 ### 2.1 机群部署与配置校验
 
 - **运行包唯一来源与前置校验**：同一机群共用一份完整运行包与主配置 `config/plane.ini`，`[deployment].profile`
-  必填且非空（随包默认艾晟 D75 仿真预置，单机运行同样使用预置）。停止现网板端程序前必须先校验完整运行包及包内
+  必填且非空（随包默认艾晟 D65 仿真预置，单机运行同样使用预置）。停止现网板端程序前必须先校验完整运行包及包内
   相对路径引用的有效性，校验未通过时禁止继续部署。
 - **全量覆盖同步**：每次部署以本次运行包为唯一来源，全量覆盖程序、`lib/`（核心动态库、`libmidcourse_alg.so`、`libterminal_alg.so`、`libe2e_alg.so*`、`lib/midcourse_algorithm.ini`、`lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini`）、
   运维脚本、主配置、`config/seekers/*.ini`、`config/e2e/`、Zenoh 原生配置与全部预置并清理包外遗留文件，仅保留运行目录下的 `logs/`
@@ -41,9 +41,9 @@
   视频流地址、吊舱控制地址、`pod_local_ip` 及导引头状态转发项。启动时按本机已启用非回环网卡 IPv4 与 `board_ip`
   唯一匹配飞机身份（`pod_local_ip` 不参与飞机身份匹配）。主配置或预置不可读、`profile` 缺失/为空、飞机 ID 或
   `board_ip` 重复、必填项或数值项非法（所有周期/超时/队列容量/默认安全高度/航线速度/高度容差须为有限正数，`ack_max_retries` 须为非负整数，`voltage_threshold_v` 须为非负有限数）、未匹配到飞机或匹配多架飞机时，记录原因并在启动飞控与通信前致命退出。
-- **通信拓扑生成**：预置 `[groundstation].ip` 可配置一个与所有 `board_ip` 不同的地面站单播 IPv4。机载监听本机
-  `board_ip:7447`（TCP），按“地面站优先、其余友机按 IPv4 数值升序（跳过本机）”自动生成主动连接列表；仅单机且未配
-  地面站 IP 时交由 Zenoh 原生配置处理。
+- **通信拓扑生成**：预置 `[groundstation]` 节仅允许 `ip` 配置项，支持以英文逗号分隔配置一个或多个互不重复且与所有
+  `board_ip` 不同的地面站单播 IPv4（允许留空，拒绝空项与重复项）。机载监听本机 `board_ip:7447`（TCP），按“地面站按配置顺序
+  优先、其余友机按 IPv4 数值升序（跳过本机）”自动生成主动连接列表；仅单机且未配地面站 IP 时交由 Zenoh 原生配置处理。
 - **吊舱源地址绑定与局部降级**：吊舱控制地址支持 `tcp://<主机>:<端口>`、`udp://<主机>:<端口>` 与
   `serial:///绝对设备路径:<波特率>`。TCP 与 UDP 吊舱必须配置预先绑在网口上的 `pod_local_ip` 作为本地源 IPv4
   （系统分配临时源端口），串口吊舱不要求；`pod_local_ip` 缺失、格式非法或绑定失败时仅禁用吊舱控制，保持
@@ -150,7 +150,7 @@
 
 ## 5. 反无人机任务
 
-`"AntiUav"` 任务按本机状态与 `[anti-uav].guidance_mode`（支持 `midcourse_px4_terminal`、`midcourse_e2e`、`midcourse_onboard_terminal` 或 `e2e`，代码缺省值为 `midcourse_px4_terminal`，随包值为 `midcourse_e2e`，非热加载，非法值拒绝启动）顺序编排：
+`"AntiUav"` 任务按本机状态与 `[anti-uav].guidance_mode`（支持 `midcourse_px4_terminal`、`midcourse_e2e`、`midcourse_onboard_terminal` 或 `e2e`，代码缺省值与随包值均为 `midcourse_px4_terminal`，非热加载，非法值拒绝启动）顺序编排：
 - 未在空中时先按解锁状态执行自动解锁与起飞，已在空中则直接进入 `"WaitTarget"`；
 - 当 `guidance_mode = midcourse_px4_terminal`（中制导+PX4 飞控末制导两阶段方案）时：满足首帧目标门控后进入 `"Midcourse"`，满足完整交班条件后按 `[midcourse].enter_on_handover` 决定保持中制导或交班进入 `"TerminalGuidance"`（飞控负责末制导开始条件判定与打击控制算法，机载负责目标门控、中制导解算、云台引导、交班条件组合与打击状态跟踪）；
 - 当 `guidance_mode = midcourse_e2e`（中制导+机载 E2E 末制导两阶段方案）时：满足首帧目标门控后进入 `"Midcourse"`，首拍锁定航迹的同时在后台启动机载 E2E `60` Hz `Warmup` 静默预热（仅演进算法隐状态与姿态消旋缓冲，不占用飞控与云台控制权）；当同时满足中制导配置信号（`[midcourse].handover_signal`）、导引头有效光学跟踪（`跟踪有效 = true`）且后台预热满 `[e2e].warmup_duration_ms` 时，按 `[midcourse].enter_on_handover` 决定保持中制导或在同一 `Offboard` 会话内零跳变交班进入 `"E2e"` 执行 `60` Hz 末端闭环打击（不依赖飞控末制导 `TUNNEL` 状态，也不发送 `TUNNEL Start/Stop`）；

@@ -162,7 +162,7 @@ pgrep -a -x plane
 
 | 配置项 | 必填 / 代码默认值 | 随包配置值 | 说明 |
 | --- | --- | --- | --- |
-| `deployment.profile` | 必填（非空相对路径） | `config/profiles/sitl_aisheng-d75.ini` | 机群部署预置 INI 路径，缺失、留空或不可读时启动失败 |
+| `deployment.profile` | 必填（非空相对路径） | `config/profiles/sitl_aisheng-d65.ini` | 机群部署预置 INI 路径，缺失、留空或不可读时启动失败 |
 | `deployment.seeker_config_dir` | 两轴必填 / 默认空 | `config/seekers` | 两轴导引头参数目录，自动加载 `<dir>/<pod_model>.ini`；捷联型号不读取 |
 | `system.safe_height_m` | `0.0` | `20.0` | 未指定起飞高度时的安全高度（m），运行期可由 `SystemParam` 更新 |
 | `system.log_dir` | `logs` | `logs` | 运行日志与 `core/` 转储子目录的根目录 |
@@ -183,7 +183,7 @@ pgrep -a -x plane
 | `behavior_tree.mission_start_timeout_ms` | `3000` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |
 | `behavior_tree.height_adjust_tolerance_m` | `1.0` | `1.0` | 航线开始前相对高度调整的到达容差（m） |
 | `safety.alert_voltage_threshold_v` | `21.0` | `21.0` | 实机电池低电压告警阈值（V；命中 SITL 端口时自动禁用） |
-| `anti-uav.guidance_mode` | `midcourse_px4_terminal` | `midcourse_e2e` | 反无任务制导分支（支持 `midcourse_px4_terminal` 中制导+PX4 飞控末制导、`midcourse_e2e` 中制导预热+机载 E2E 末制导、`midcourse_onboard_terminal` 中制导+机载传统末制导或 `e2e` 全程端到端，重启生效） |
+| `anti-uav.guidance_mode` | `midcourse_px4_terminal` | `midcourse_px4_terminal` | 反无任务制导分支（支持 `midcourse_px4_terminal` 中制导+PX4 飞控末制导、`midcourse_e2e` 中制导预热+机载 E2E 末制导、`midcourse_onboard_terminal` 中制导+机载传统末制导或 `e2e` 全程端到端，重启生效） |
 | `midcourse.target_history_size` | 必填（`5`～`30`） | `20` | 单航迹缓存帧数及两阶段 `AntiUav` 中制导初始化所需的严格递增有效雷达帧数 |
 | `midcourse.init_timeout_ms` | `30000` | `30000` | 进入中制导节点后等待集齐 `target_history_size` 帧雷达历史的超时（ms） |
 | `midcourse.target_timeout_ms` | 必填（正整数） | `5000` | `WaitTarget` 首帧门控及中制导阶段当前目标连续无有效更新的失败超时（ms） |
@@ -212,7 +212,7 @@ pgrep -a -x plane
 
 | 节 / 字段 | 约束与默认值 | 说明 |
 | --- | --- | --- |
-| `[groundstation].ip` | 可选（单播 IPv4） | 地面站 Zenoh 地址（不得与 `board_ip` 重复）；非空时主动连接 `tcp/<ip>:7447`，地面站监听 `tcp/0.0.0.0:7447` |
+| `[groundstation].ip` | 可选（逗号分隔单播 IPv4） | 地面站 Zenoh 地址列表（互不重复且不得与 `board_ip` 重复，`[groundstation]` 节不接受其他键）；非空时按配置顺序主动连接各 `tcp/<ip>:7447`，地面站监听 `tcp/0.0.0.0:7447` |
 | `[<plane_id>].board_ip` | 必填（文件内唯一） | 板卡非回环网卡 IPv4，用于匹配 `plane_id`、监听 `tcp/<board_ip>:7447` 并按 IPv4 升序与其他飞机互连 |
 | `[<plane_id>].fc_url` | 必填 | 飞控链路地址，支持 `udp://`、`udpin://`、`udpout://<host>:<port>` 或 `serial:///绝对路径:<波特率>` |
 | `[<plane_id>].pod_local_ip` | TCP/UDP 吊舱必填 | 吊舱 socket 绑定的板卡本地单播源 IPv4（需由系统网络预先配置在对应网口；串口吊舱免填） |
@@ -226,12 +226,12 @@ pgrep -a -x plane
 
 | 随包预置文件 | 地面站 IP | 飞控链路（`uav1`～`uav4`） | 吊舱型号与控制/视频端点 | 原始状态帧转发 |
 | --- | --- | --- | --- | --- |
-| `sitl_aisheng-d75.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 艾晟 D75（`aisheng-d75`，安装直径 `75 mm`），`tcp://...:8001~8004`，RTSP `:8554/aisheng_d75_1~4` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
-| `sitl_aisheng-d65.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 艾晟 D65（`aisheng-d65`，`ASD-2-065-DD0`），`tcp://...:8001~8004`，RTSP `:8554/aisheng_d65_1~4` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
-| `sitl_jielian_a2416a.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 捷联固定光轴（`jielian_a2416a`），`tcp://...:8001~8004`，RTSP `:8554/jielian_a2416a_1~4` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
-| `sitl_zhongke_d80.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 中科两轴（`zhongke_d80`），`udp://...:8880~8883`，RTSP `:8554/zhongke_d80_1~4` | 开启（`32` 字节帧 → `udp://192.168.1.56:9000~9003`） |
-| `sitl_two_axis.ini` | `192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 通用两轴（`two_axis`），`udp://...:8770~8773`，RTSP `:8554/two_axis_pod_1~4` | 关闭（`false`） |
-| `real_test.ini` | `192.168.1.200` | `uav3` 为 `serial:///dev/ttyS1:115200`，其余为 `serial:///dev/ttyS7:115200` | `uav1`、`uav3` 艾晟 D75（`aisheng-d75`，分别使用 `192.168.8.120`、`192.168.8.122` → `tcp://192.168.8.2:8001`）；`uav4` 捷联（`jielian_a2416a`，`192.168.8.123` → `tcp://192.168.8.2:8001`），RTSP `:554/H264Stream` | 关闭（`false`） |
+| `sitl_aisheng-d75.ini` | `192.168.1.40, 192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 艾晟 D75（`aisheng-d75`，安装直径 `75 mm`），`tcp://...:8001~8004`，RTSP `:8554/aisheng_d75_1~4` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
+| `sitl_aisheng-d65.ini` | `192.168.1.40, 192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 艾晟 D65（`aisheng-d65`，`ASD-2-065-DD0`），`tcp://...:8001~8004`，RTSP `:8554/aisheng_d65_1~4` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
+| `sitl_jielian_a2416a.ini` | `192.168.1.40, 192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 捷联固定光轴（`jielian_a2416a`），`tcp://...:8001~8004`，RTSP `:8554/jielian_a2416a_1~4` | 开启（`104` 字节帧 → `udp://192.168.1.56:9000~9003`） |
+| `sitl_zhongke_d80.ini` | `192.168.1.40, 192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 中科两轴（`zhongke_d80`），`udp://...:8880~8883`，RTSP `:8554/zhongke_d80_1~4` | 开启（`32` 字节帧 → `udp://192.168.1.56:9000~9003`） |
+| `sitl_two_axis.ini` | `192.168.1.40, 192.168.1.41` | `udpout://192.168.1.56:14580~14583` | 通用两轴（`two_axis`），`udp://...:8770~8773`，RTSP `:8554/two_axis_pod_1~4` | 关闭（`false`） |
+| `real_test.ini` | `192.168.1.200, 192.168.1.220` | `uav3` 为 `serial:///dev/ttyS1:115200`，其余为 `serial:///dev/ttyS7:115200` | `uav1`、`uav3` 艾晟 D75（`aisheng-d75`，分别使用 `192.168.8.120`、`192.168.8.122` → `tcp://192.168.8.2:8001`）；`uav4` 捷联（`jielian_a2416a`，`192.168.8.123` → `tcp://192.168.8.2:8001`），RTSP `:554/H264Stream` | 关闭（`false`） |
 
 ### 导引头静态硬件参数（真源 `../common/config/seekers/*.ini`，随包 `config/seekers/<pod_model>.ini`）
 

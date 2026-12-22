@@ -15,6 +15,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -291,10 +292,55 @@ std::string zenoh_tcp_endpoint(const std::string& ip) {
     return "tcp/" + ip + ":7447";
 }
 
+std::vector<std::string> parse_groundstation_ips(const std::string& raw,
+                                                 const std::map<std::uint32_t, std::string>& board_ips) {
+    std::vector<std::string> result;
+    if (raw.empty()) {
+        return result;
+    }
+    std::set<std::uint32_t> seen;
+    std::size_t begin = 0;
+    while (true) {
+        const std::size_t comma = raw.find(',', begin);
+        const std::string item =
+            trim(comma == std::string::npos ? raw.substr(begin) : raw.substr(begin, comma - begin));
+        if (item.empty()) {
+            throw std::runtime_error("groundstation.ip 包含空项: " + raw);
+        }
+        in_addr address{};
+        const bool valid_ip = inet_pton(AF_INET, item.c_str(), &address) == 1;
+        const auto ipv4 = ntohl(address.s_addr);
+        const auto first_octet = ipv4 >> 24;
+        if (!valid_ip || first_octet == 0 || first_octet == 127 || first_octet >= 224) {
+            throw std::runtime_error("groundstation.ip 须为有效的单播 IPv4: " + item);
+        }
+        if (!seen.insert(ipv4).second) {
+            throw std::runtime_error("groundstation.ip 重复: " + item);
+        }
+        if (board_ips.count(ipv4) != 0) {
+            throw std::runtime_error("groundstation.ip 与 board_ip 重复: " + item);
+        }
+        result.push_back(item);
+        if (comma == std::string::npos) {
+            break;
+        }
+        begin = comma + 1;
+    }
+    return result;
+}
+
 void apply_profile(const std::string& path, const std::vector<std::string>& local_addresses, AppConfig& config) {
     auto entries = read_profile(path);
     const auto groundstation = entries.extract("groundstation");
-    const auto groundstation_ip = groundstation.empty() ? std::string{} : profile_value(groundstation.mapped(), "ip");
+    std::string groundstation_raw;
+    if (!groundstation.empty()) {
+        for (const auto& [key, value] : groundstation.mapped()) {
+            if (key != "ip") {
+                throw std::runtime_error("groundstation 不支持未知配置项: " + key);
+            }
+            groundstation_raw = value;
+        }
+    }
     std::map<std::uint32_t, std::string> board_ips;
     std::string matched_id;
     for (const auto& [plane_id, options] : entries) {
@@ -342,18 +388,11 @@ void apply_profile(const std::string& path, const std::vector<std::string>& loca
         }
     }
     std::string zenoh_connect;
-    if (!groundstation_ip.empty()) {
-        in_addr address{};
-        const bool valid_ip = inet_pton(AF_INET, groundstation_ip.c_str(), &address) == 1;
-        const auto ipv4 = ntohl(address.s_addr);
-        const auto first_octet = ipv4 >> 24;
-        if (!valid_ip || first_octet == 0 || first_octet == 127 || first_octet >= 224) {
-            throw std::runtime_error("groundstation.ip 须为有效的单播 IPv4: " + groundstation_ip);
+    for (const auto& station_ip : parse_groundstation_ips(groundstation_raw, board_ips)) {
+        if (!zenoh_connect.empty()) {
+            zenoh_connect += ',';
         }
-        if (board_ips.count(ipv4) != 0) {
-            throw std::runtime_error("groundstation.ip 与 board_ip 重复: " + groundstation_ip);
-        }
-        zenoh_connect = zenoh_tcp_endpoint(groundstation_ip);
+        zenoh_connect += zenoh_tcp_endpoint(station_ip);
     }
     if (matched_id.empty()) {
         throw std::runtime_error("本机 IPv4 未匹配任何飞机");

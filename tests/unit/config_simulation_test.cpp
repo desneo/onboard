@@ -429,6 +429,23 @@ int main() {
         config.zenoh_connect != "tcp/192.168.1.200:7447,tcp/192.168.1.9:7447,tcp/192.168.1.100:7447") {
         return 11;
     }
+    if (!write_profile(uav1 + "[groundstation]\nip = 192.168.1.220, 192.168.1.200\n" + uav2 + uav3) ||
+        !plane::core::load_config(path, config, &third) || config.plane_id != "uav3" ||
+        config.zenoh_listen != "tcp/192.168.1.102:7447" ||
+        config.zenoh_connect !=
+            "tcp/192.168.1.220:7447,tcp/192.168.1.200:7447,tcp/192.168.1.9:7447,tcp/192.168.1.100:7447") {
+        return 191;
+    }
+    if (!write_profile(uav1 + "[groundstation]\nip = 192.168.1.40,192.168.1.41\n") ||
+        !plane::core::load_config(path, config, &first) || config.plane_id != "uav1" ||
+        config.zenoh_listen != "tcp/192.168.1.100:7447" ||
+        config.zenoh_connect != "tcp/192.168.1.40:7447,tcp/192.168.1.41:7447") {
+        return 192;
+    }
+    if (!write_profile(uav1 + "[groundstation]\nip = 192.168.1.200\n" + uav2 + uav3) ||
+        !plane::core::load_config(path, config, &third) || config.plane_id != "uav3") {
+        return 193;
+    }
     const std::vector<std::string> unknown{"192.168.1.103"};
     const std::vector<std::string> multiple{"192.168.1.100", "192.168.1.9"};
     if (plane::core::load_config(path, config, &unknown) || plane::core::load_config(path, config, &multiple)) {
@@ -448,6 +465,14 @@ int main() {
         uav1 + "[groundstation]\nip = 0.0.0.0\n",
         uav1 + "[groundstation]\nip = 127.0.0.1\n",
         uav1 + uav2 + "[groundstation]\nip = 192.168.1.9\n",
+        uav1 + "[groundstation]\nip = 192.168.1.40,\n",
+        uav1 + "[groundstation]\nip = ,192.168.1.41\n",
+        uav1 + "[groundstation]\nip = 192.168.1.40, , 192.168.1.41\n",
+        uav1 + "[groundstation]\nip = 192.168.1.40, 192.168.1.40\n",
+        uav1 + "[groundstation]\nip = 192.168.1.40, 224.0.0.1\n",
+        uav1 + "[groundstation]\nip = 192.168.1.40, 127.0.0.1\n",
+        uav1 + uav2 + "[groundstation]\nip = 192.168.1.40, 192.168.1.9\n",
+        uav1 + "[groundstation]\nips = 192.168.1.40, 192.168.1.41\n",
     };
     for (const auto& invalid : invalid_profiles) {
         if (!write_profile(invalid) || plane::core::load_config(path, config, &first) || config.plane_id != "uav3" ||
