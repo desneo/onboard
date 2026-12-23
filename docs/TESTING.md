@@ -580,8 +580,9 @@ python3 tools/fleetctl.py test-agent-info --count 1
 
 ## 14. 机载传统末制导（`midcourse_onboard_terminal`）验证
 
-- **自动化单测**：在 ARM64 板端运行 `onboard_terminal_controller_test`、`config_simulation_test`、`midcourse_controller_test`、`e2e_controller_test` 与宿主机 `python3 -m unittest tests/unit/test_fleetctl.py`，核对：
-  1. 捷联（`jielian_a2416a`）与两轴平台（`aisheng-d75`）后台 `Standby` → `ready` → 交班激活 → `50 Hz` `set_acceleration_ned` 闭环；
-  2. `TargetLost`、`SeekerTimeout`、`onboard_terminal.timeout_ms` 超时、`body_rate_valid = false`、未 `ready` 激活及 `seeker_type` 不匹配等异常路径均正确切 `Hold` 并判失败；
-  3. `midcourse_onboard_terminal` 模式 `WaitTarget → Midcourse → OnboardTerminal` 全流程交班不断开 Offboard、不发送飞控 `TUNNEL Start/Stop`，且既有 `midcourse_px4_terminal`、`midcourse_e2e`、`e2e` 三条打击路径零回归。
+- **自动化单测**：在 ARM64 板端运行 `test_terminal_algorithm`、`pod_driver_test`、`onboard_terminal_controller_test`、`config_simulation_test`、`midcourse_controller_test`、`e2e_controller_test` 与宿主机 `python3 -m unittest tests/unit/test_fleetctl.py`，核对：
+  1. 艾晟 D65/D75 104 字节帧 `frame[22..25]` 惯性视线角速度解码（陀螺仪字节置 `0` 仍正确解码），以及捷联（`jielian_a2416a`）与艾晟平台（`aisheng-d65`/`aisheng-d75`）后台 `Standby` → `ready` → 交班激活 → `50 Hz` `set_acceleration_ned` 闭环；
+  2. 艾晟平台在朝天安装（`gimbal_mount_pitch_deg = 90°`）+ 非零 `omega_body_rad_s` 与 `body_rate_valid = false` 下均按惯性视线角速度输出精确 NED 加速度且不受机体角速度干扰；
+  3. `TargetLost`、`SeekerTimeout`、`onboard_terminal.timeout_ms` 超时、捷联 `body_rate_valid = false`、未 `ready` 激活、`seeker_type` 不匹配及非艾晟两轴型号拒收等异常路径均正确切 `Hold` 并判失败；
+  4. `midcourse_onboard_terminal` 模式 `WaitTarget → Midcourse → OnboardTerminal` 全流程交班不断开 Offboard、不发送飞控 `TUNNEL Start/Stop`，且既有 `midcourse_px4_terminal`、`midcourse_e2e`、`e2e` 三条打击路径零回归。
 - **板端部署与依赖检查**：全量部署至 `uav1`（`/home/firefly/plane`）后核对 `lib/libterminal_alg.so`、`lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini` 随包到位、`ldd ./plane` 直连 `libterminal_alg.so` 且无 `not found`、`./plane --deps-check` 输出 `terminal_alg_status=Ok`，切换 `guidance_mode = midcourse_onboard_terminal`（D75 预置自动命中 `lib/terminal_two_axis_gimbal.ini`）时核对飞控建连后 `ATTITUDE` 遥测请求频率提升至 `attitude_rate_hz=100` 及 D75 SITL 闭环表现。

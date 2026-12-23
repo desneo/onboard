@@ -297,7 +297,7 @@ class FakeCameraControl final : public plane::camera::CameraControlApi {
         optical.tracking_valid = tracking;
         optical.yaw_misalignment_deg = yaw_mis_deg;
         optical.pitch_misalignment_deg = pitch_mis_deg;
-        optical.gimbal = plane::camera::PodGimbalState{0.0, -52.0, 0.0, 0.0, 1000};
+        optical.gimbal = plane::camera::PodGimbalState{0.0, -52.0, 0.0, 0.0, 1000, std::nullopt, std::nullopt};
         optical.sample_monotonic_s = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
         ++optical.frame_sequence;
     }

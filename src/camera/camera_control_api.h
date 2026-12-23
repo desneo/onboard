@@ -15,6 +15,10 @@ struct PodGimbalState {
     double yaw_rate_deg_s = 0.0;
     double pitch_rate_deg_s = 0.0;
     std::int64_t timestamp_ms = 0;
+    /// NED 惯性视线方位角变化率（°/s，艾晟 D65/D75 协议字节 24..25，右转为正）。
+    std::optional<double> los_yaw_rate_deg_s;
+    /// NED 惯性视线俯仰角变化率（°/s，艾晟 D65/D75 协议字节 22..23，抬升为正）。
+    std::optional<double> los_pitch_rate_deg_s;
 };
 
 /// AntiUav 制导生成的两轴绝对角度。Camera Control 转换为设备 SetAngles 指令。

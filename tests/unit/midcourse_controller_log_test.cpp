@@ -192,7 +192,7 @@ class FakeCamera final : public plane::camera::CameraControlApi {
     bool tracking = false;
     std::optional<plane::camera::TaskGimbalAngles> last_angles;
     std::optional<plane::camera::PodGimbalState> state =
-        plane::camera::PodGimbalState{15.0, -10.0, 2.0, -4.0, 123456};
+        plane::camera::PodGimbalState{15.0, -10.0, 2.0, -4.0, 123456, std::nullopt, std::nullopt};
 
    private:
     std::vector<std::string>& operations_;

@@ -20,6 +20,10 @@ struct PodGimbalTelemetry {
     double pitch_deg = 0.0;
     double yaw_rate_deg_s = 0.0;
     double pitch_rate_deg_s = 0.0;
+    /// NED 惯性视线方位角变化率（°/s，艾晟 104B 字节 24..25，右转为正）。
+    std::optional<double> los_yaw_rate_deg_s;
+    /// NED 惯性视线俯仰角变化率（°/s，艾晟 104B 字节 22..23，抬升为正）。
+    std::optional<double> los_pitch_rate_deg_s;
 };
 
 using PodFieldsDecoder = void (*)(const PodFrame& frame,

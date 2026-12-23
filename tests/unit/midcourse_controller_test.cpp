@@ -226,7 +226,7 @@ class FakeCamera final : public plane::camera::CameraControlApi {
     bool tracking = false;
     std::optional<plane::camera::TaskGimbalAngles> last_angles;
     std::optional<plane::camera::PodGimbalState> state =
-        plane::camera::PodGimbalState{7.0, -12.0, 1.5, -2.5, 123456};
+        plane::camera::PodGimbalState{7.0, -12.0, 1.5, -2.5, 123456, std::nullopt, std::nullopt};
 };
 
 plane::common::GcsTarget target(const std::string& id, int index) {

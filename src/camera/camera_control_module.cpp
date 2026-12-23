@@ -583,7 +583,9 @@ void CameraControlModule::worker_loop() {
                                                        telemetry->gimbal->pitch_deg,
                                                        telemetry->gimbal->yaw_rate_deg_s,
                                                        telemetry->gimbal->pitch_rate_deg_s,
-                                                       state_->timestamp_ms};
+                                                       state_->timestamp_ms,
+                                                       telemetry->gimbal->los_yaw_rate_deg_s,
+                                                       telemetry->gimbal->los_pitch_rate_deg_s};
                     } else {
                         gimbal_state_.reset();
                     }

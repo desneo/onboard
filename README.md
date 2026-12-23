@@ -59,7 +59,7 @@ cmake --build ../algorithm/midcourse_alg/build -j8
 # 2. 前置交叉构建机载末制导算法动态库（ARM64；若已提供匹配的预编译 .so 可跳过）
 cmake -S ../algorithm/terminal_alg -B ../algorithm/terminal_alg/build \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_TOOLCHAIN_FILE="$(realpath ../algorithm/midcourse_alg/cmake/toolchains/aarch64-linux-gnu.cmake)" \
+  -DCMAKE_TOOLCHAIN_FILE="$(realpath ../algorithm/terminal_alg/cmake/toolchains/aarch64-linux-gnu.cmake)" \
   -DTERMINAL_COMMON_INCLUDE="$(realpath ../common/common_include)" \
   -DTERMINAL_BUILD_PYTHON=OFF \
   -DBUILD_TESTING=OFF

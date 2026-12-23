@@ -6,10 +6,12 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <magic_enum/magic_enum.hpp>
 #include <memory>
@@ -58,9 +60,30 @@ std::string to_lower(std::string text) {
     return text;
 }
 
-/// 从 terminal_algorithm.ini 的 [terminal_algorithm] 节提取 seeker_type，与 terminal_config.cpp 保持同口径。
-/// 省略 seeker_type 键时按库默认值视为 Strapdown。
-bool read_terminal_ini_seeker_type(const std::string& ini_path, plane::common::SeekerType& out, std::string& error) {
+bool parse_ini_double(const std::string& text, double& out) {
+    if (text.empty()) {
+        return false;
+    }
+    errno = 0;
+    const char* begin = text.c_str();
+    char* end = nullptr;
+    const double parsed = std::strtod(begin, &end);
+    if (end == begin || *end != '\0' || errno == ERANGE || !std::isfinite(parsed)) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+struct TerminalIniMetadata {
+    plane::common::SeekerType seeker_type = plane::common::SeekerType::Strapdown;
+    double gimbal_mount_pitch_deg = 0.0;
+    double gimbal_mount_yaw_deg = 0.0;
+};
+
+/// 从末制导分档 INI 的 [terminal_algorithm] 节提取 seeker_type 与平台安装角，与 terminal_config.cpp 保持同口径。
+/// 省略键时按库默认值（Strapdown、安装角 0°）处理。
+bool read_terminal_ini_metadata(const std::string& ini_path, TerminalIniMetadata& out, std::string& error) {
     std::ifstream file(ini_path);
     if (!file.is_open()) {
         error = "无法打开机载末制导算法配置文件: path=" + ini_path;
@@ -68,7 +91,7 @@ bool read_terminal_ini_seeker_type(const std::string& ini_path, plane::common::S
     }
     bool found_section = false;
     bool in_section = false;
-    plane::common::SeekerType parsed = plane::common::SeekerType::Strapdown;
+    TerminalIniMetadata parsed{};
     std::string line;
     int line_no = 0;
     while (std::getline(file, line)) {
@@ -100,17 +123,27 @@ bool read_terminal_ini_seeker_type(const std::string& ini_path, plane::common::S
             continue;
         }
         const std::string key = trim(line.substr(0, eq));
-        if (key != "seeker_type") {
-            continue;
-        }
-        const std::string value = to_lower(trim(strip_inline_comment(line.substr(eq + 1))));
-        if (value == "strapdown") {
-            parsed = plane::common::SeekerType::Strapdown;
-        } else if (value == "two_axis_gimbal") {
-            parsed = plane::common::SeekerType::TwoAxisGimbal;
-        } else {
-            error = ini_path + ":" + std::to_string(line_no) + ": 非法 seeker_type=" + value;
-            return false;
+        const std::string value = trim(strip_inline_comment(line.substr(eq + 1)));
+        if (key == "seeker_type") {
+            const std::string lower = to_lower(value);
+            if (lower == "strapdown") {
+                parsed.seeker_type = plane::common::SeekerType::Strapdown;
+            } else if (lower == "two_axis_gimbal") {
+                parsed.seeker_type = plane::common::SeekerType::TwoAxisGimbal;
+            } else {
+                error = ini_path + ":" + std::to_string(line_no) + ": 非法 seeker_type=" + lower;
+                return false;
+            }
+        } else if (key == "gimbal_mount_pitch_deg") {
+            if (!parse_ini_double(value, parsed.gimbal_mount_pitch_deg)) {
+                error = ini_path + ":" + std::to_string(line_no) + ": 非法 gimbal_mount_pitch_deg=" + value;
+                return false;
+            }
+        } else if (key == "gimbal_mount_yaw_deg") {
+            if (!parse_ini_double(value, parsed.gimbal_mount_yaw_deg)) {
+                error = ini_path + ":" + std::to_string(line_no) + ": 非法 gimbal_mount_yaw_deg=" + value;
+                return false;
+            }
         }
     }
     if (file.bad()) {
@@ -123,6 +156,73 @@ bool read_terminal_ini_seeker_type(const std::string& ini_path, plane::common::S
     }
     out = parsed;
     return true;
+}
+
+bool is_supported_platform_pod_model(const std::string& pod_model) {
+    return pod_model == "aisheng-d65" || pod_model == "aisheng-d75";
+}
+
+std::array<double, 3> quat_rotate(const std::array<double, 4>& q, const std::array<double, 3>& v) {
+    const double tx = 2.0 * (q[2] * v[2] - q[3] * v[1]);
+    const double ty = 2.0 * (q[3] * v[0] - q[1] * v[2]);
+    const double tz = 2.0 * (q[1] * v[1] - q[2] * v[0]);
+    return {v[0] + q[0] * tx + (q[2] * tz - q[3] * ty),
+            v[1] + q[0] * ty + (q[3] * tx - q[1] * tz),
+            v[2] + q[0] * tz + (q[1] * ty - q[2] * tx)};
+}
+
+/// 将艾晟 D65/D75 报文的 NED 惯性球坐标视线角变化率 (los_yaw_rate_rad_s, los_pitch_rate_rad_s)
+/// 还原为三维惯性 LOS 角速率向量 ω_ned，并逆旋转到与 PlatformSeeker::solve 同源的框架系分量。
+std::array<double, 3> ned_spherical_los_rate_to_frame(double az_rad, double el_rad, double mount_pitch_rad,
+                                                      double mount_yaw_rad, const std::array<double, 4>& quat_b2n,
+                                                      double los_yaw_rate_rad_s, double los_pitch_rate_rad_s) {
+    const double ca = std::cos(az_rad);
+    const double sa = std::sin(az_rad);
+    const double ce = std::cos(el_rad);
+    const double se = std::sin(el_rad);
+    const std::array<double, 3> xf{ce * ca, ce * sa, -se};
+    const std::array<double, 3> yf{-sa, ca, 0.0};
+    const std::array<double, 3> zf{se * ca, se * sa, ce};
+
+    const double cy = std::cos(mount_yaw_rad);
+    const double sy = std::sin(mount_yaw_rad);
+    const double cp = std::cos(mount_pitch_rad);
+    const double sp = std::sin(mount_pitch_rad);
+    const double mount[3][3] = {{cy * cp, -sy, cy * sp}, {sy * cp, cy, sy * sp}, {-sp, 0.0, cp}};
+
+    const std::array<double, 3> los_body{
+        mount[0][0] * xf[0] + mount[0][1] * xf[1] + mount[0][2] * xf[2],
+        mount[1][0] * xf[0] + mount[1][1] * xf[1] + mount[1][2] * xf[2],
+        mount[2][0] * xf[0] + mount[2][1] * xf[1] + mount[2][2] * xf[2],
+    };
+    const std::array<double, 3> rhat_ned = quat_rotate(quat_b2n, los_body);
+    const double horiz = std::hypot(rhat_ned[0], rhat_ned[1]);
+    if (!std::isfinite(horiz) || horiz < 1e-6) {
+        return {0.0, 0.0, 0.0};
+    }
+
+    const double cos_psi = rhat_ned[0] / horiz;
+    const double sin_psi = rhat_ned[1] / horiz;
+    const double cos_theta = horiz;
+    const double sin_theta = -rhat_ned[2];
+    const std::array<double, 3> omega_ned{
+        -los_pitch_rate_rad_s * sin_psi + los_yaw_rate_rad_s * cos_theta * sin_theta * cos_psi,
+        los_pitch_rate_rad_s * cos_psi + los_yaw_rate_rad_s * cos_theta * sin_theta * sin_psi,
+        los_yaw_rate_rad_s * cos_theta * cos_theta,
+    };
+
+    const std::array<double, 4> quat_n2b{quat_b2n[0], -quat_b2n[1], -quat_b2n[2], -quat_b2n[3]};
+    const std::array<double, 3> omega_body = quat_rotate(quat_n2b, omega_ned);
+    const std::array<double, 3> omega_mount{
+        mount[0][0] * omega_body[0] + mount[1][0] * omega_body[1] + mount[2][0] * omega_body[2],
+        mount[0][1] * omega_body[0] + mount[1][1] * omega_body[1] + mount[2][1] * omega_body[2],
+        mount[0][2] * omega_body[0] + mount[1][2] * omega_body[1] + mount[2][2] * omega_body[2],
+    };
+    return {
+        xf[0] * omega_mount[0] + xf[1] * omega_mount[1] + xf[2] * omega_mount[2],
+        yf[0] * omega_mount[0] + yf[1] * omega_mount[1] + yf[2] * omega_mount[2],
+        zf[0] * omega_mount[0] + zf[1] * omega_mount[1] + zf[2] * omega_mount[2],
+    };
 }
 
 std::array<double, 4> euler_deg_to_quat_body_to_ned(double roll_deg, double pitch_deg, double yaw_deg) {
@@ -139,8 +239,8 @@ std::array<double, 4> euler_deg_to_quat_body_to_ned(double roll_deg, double pitc
             cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy};
 }
 
-bool build_ego_state(const plane::flight_control::OwnMotionState& motion, plane::common::EgoState& out,
-                     std::string& reason) {
+bool build_ego_state(const plane::flight_control::OwnMotionState& motion, plane::common::SeekerType seeker_type,
+                     plane::common::EgoState& out, std::string& reason) {
     if (!motion.connected) {
         reason = "飞控未连接";
         return false;
@@ -151,8 +251,9 @@ bool build_ego_state(const plane::flight_control::OwnMotionState& motion, plane:
         reason = "飞控位置、速度或姿态欧拉角遥测无效";
         return false;
     }
-    if (!motion.body_rate_valid || !std::isfinite(motion.roll_rate_rad_s) || !std::isfinite(motion.pitch_rate_rad_s) ||
-        !std::isfinite(motion.yaw_rate_rad_s)) {
+    const bool body_rate_ok = motion.body_rate_valid && std::isfinite(motion.roll_rate_rad_s) &&
+                              std::isfinite(motion.pitch_rate_rad_s) && std::isfinite(motion.yaw_rate_rad_s);
+    if (seeker_type == plane::common::SeekerType::Strapdown && !body_rate_ok) {
         reason = "飞控机体角速度 omega_body_rad_s 遥测未就绪或非法";
         return false;
     }
@@ -163,8 +264,10 @@ bool build_ego_state(const plane::flight_control::OwnMotionState& motion, plane:
     out.vd_m_s = motion.vd_m_s;
     out.yaw_rad = motion.yaw_deg * kDegToRad;
     out.quat_body_to_ned = euler_deg_to_quat_body_to_ned(motion.roll_deg, motion.pitch_deg, motion.yaw_deg);
-    out.omega_body_rad_s =
-        std::array<double, 3>{motion.roll_rate_rad_s, motion.pitch_rate_rad_s, motion.yaw_rate_rad_s};
+    if (body_rate_ok) {
+        out.omega_body_rad_s =
+            std::array<double, 3>{motion.roll_rate_rad_s, motion.pitch_rate_rad_s, motion.yaw_rate_rad_s};
+    }
     return true;
 }
 
@@ -181,6 +284,8 @@ struct OnboardTerminalController::Impl {
     struct Session {
         plane::algorithm::TerminalAlgorithm algorithm;
         plane::common::SeekerType seeker_type = plane::common::SeekerType::Unknown;
+        double gimbal_mount_pitch_rad = 0.0;
+        double gimbal_mount_yaw_rad = 0.0;
         double update_dt_s = 0.02;
         std::chrono::microseconds control_period{20000};
         std::atomic<bool> standby_only{true};
@@ -301,18 +406,23 @@ struct OnboardTerminalController::Impl {
             const bool gimbal_ok = optical.connected && optical.gimbal &&
                                    std::isfinite(optical.gimbal->yaw_deg) &&
                                    std::isfinite(optical.gimbal->pitch_deg) &&
-                                   std::isfinite(optical.gimbal->yaw_rate_deg_s) &&
-                                   std::isfinite(optical.gimbal->pitch_rate_deg_s);
+                                   optical.gimbal->los_yaw_rate_deg_s &&
+                                   optical.gimbal->los_pitch_rate_deg_s &&
+                                   std::isfinite(*optical.gimbal->los_yaw_rate_deg_s) &&
+                                   std::isfinite(*optical.gimbal->los_pitch_rate_deg_s) &&
+                                   ego.quat_body_to_ned.has_value();
             frame.valid = gimbal_ok;
             frame.locked = gimbal_ok && optical.tracking_valid;
             if (gimbal_ok) {
                 const double az = optical.gimbal->yaw_deg * kDegToRad;
                 const double el = optical.gimbal->pitch_deg * kDegToRad;
-                const double az_rate = optical.gimbal->yaw_rate_deg_s * kDegToRad;
-                const double el_rate = optical.gimbal->pitch_rate_deg_s * kDegToRad;
+                const double los_yaw_rate = *optical.gimbal->los_yaw_rate_deg_s * kDegToRad;
+                const double los_pitch_rate = *optical.gimbal->los_pitch_rate_deg_s * kDegToRad;
                 frame.frame_angle_rad = {az, el};
-                frame.frame_rate_rad_s = {az_rate, el_rate};
-                frame.los_rate_rad_s = {-az_rate * std::sin(el), el_rate, az_rate * std::cos(el)};
+                frame.frame_rate_rad_s = {0.0, 0.0};
+                frame.los_rate_rad_s = ned_spherical_los_rate_to_frame(
+                    az, el, s.gimbal_mount_pitch_rad, s.gimbal_mount_yaw_rad, *ego.quat_body_to_ned, los_yaw_rate,
+                    los_pitch_rate);
             }
             frame.timestamp_ms = optical_timestamp_ms(optical);
             ok = s.algorithm.updatePlatformSeeker(frame, ego, alg_error);
@@ -394,7 +504,7 @@ struct OnboardTerminalController::Impl {
                 const auto motion = flight_control.own_motion_state();
                 plane::common::EgoState ego{};
                 std::string ego_reason;
-                if (!build_ego_state(motion, ego, ego_reason)) {
+                if (!build_ego_state(motion, s->seeker_type, ego, ego_reason)) {
                     SPDLOG_ERROR("机载末制导激活失败: {}", ego_reason);
                     stop_algorithm_safely(*s);
                     flight_control.clear_offboard();
@@ -512,7 +622,7 @@ struct OnboardTerminalController::Impl {
 
             plane::common::EgoState ego{};
             std::string ego_reason;
-            if (!build_ego_state(motion, ego, ego_reason)) {
+            if (!build_ego_state(motion, s->seeker_type, ego, ego_reason)) {
                 if (!in_standby) {
                     SPDLOG_ERROR("机载末制导打击期间本机遥测异常: {}", ego_reason);
                     stop_algorithm_safely(*s);
@@ -696,20 +806,29 @@ bool OnboardTerminalController::begin_standby(std::string& error) {
         return false;
     }
 
-    plane::common::SeekerType ini_seeker_type = plane::common::SeekerType::Unknown;
-    if (!read_terminal_ini_seeker_type(impl_->config.onboard_terminal_config_file, ini_seeker_type, error)) {
+    if (pod_seeker_type == plane::common::SeekerType::TwoAxisGimbal &&
+        !is_supported_platform_pod_model(impl_->config.pod_model)) {
+        error = "机载末制导两轴平台通道仅支持艾晟 D65/D75（含惯性视线角速度报文），不支持当前型号: pod_model=" +
+                impl_->config.pod_model;
         return false;
     }
-    if (ini_seeker_type != pod_seeker_type) {
+
+    TerminalIniMetadata ini_meta{};
+    if (!read_terminal_ini_metadata(impl_->config.onboard_terminal_config_file, ini_meta, error)) {
+        return false;
+    }
+    if (ini_meta.seeker_type != pod_seeker_type) {
         error = fmt::format("机载末制导配置文件 seeker_type 与本机 pod_model 不一致: ini_seeker_type={} pod_model={} "
                             "pod_seeker_type={}",
-                            magic_enum::enum_name(ini_seeker_type), impl_->config.pod_model,
+                            magic_enum::enum_name(ini_meta.seeker_type), impl_->config.pod_model,
                             magic_enum::enum_name(pod_seeker_type));
         return false;
     }
 
     auto s = std::make_shared<Impl::Session>();
     s->seeker_type = pod_seeker_type;
+    s->gimbal_mount_pitch_rad = ini_meta.gimbal_mount_pitch_deg * kDegToRad;
+    s->gimbal_mount_yaw_rad = ini_meta.gimbal_mount_yaw_deg * kDegToRad;
     s->update_dt_s = 1.0 / static_cast<double>(impl_->config.onboard_terminal_control_rate_hz);
     s->control_period = std::chrono::microseconds(
         std::max<std::int64_t>(1000, std::llround(1e6 / static_cast<double>(impl_->config.onboard_terminal_control_rate_hz))));

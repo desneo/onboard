@@ -298,6 +298,38 @@ void test_aisheng() {
                     fast_sample->yaw_misalignment_deg == 2.35,
                 "艾晟 D75 快速解码失调角错误");
     }
+    {
+        auto los_frame = aisheng_telemetry(false, 0, 0, /*lens=*/1, /*servo_override=*/6);
+        los_frame[4] |= 0x01;
+        // 模拟实机陀螺仪字节为空（0），同时写入字节 22..25 惯性视线角速度（-2.15°/s, +6.40°/s）。
+        los_frame[13] = 0;
+        los_frame[14] = 0;
+        los_frame[15] = 0;
+        los_frame[16] = 0;
+        const auto raw_pitch_los = static_cast<std::uint16_t>(static_cast<std::int16_t>(-215));
+        const auto raw_yaw_los = static_cast<std::uint16_t>(static_cast<std::int16_t>(640));
+        los_frame[22] = static_cast<std::uint8_t>(raw_pitch_los & 0xFF);
+        los_frame[23] = static_cast<std::uint8_t>((raw_pitch_los >> 8) & 0xFF);
+        los_frame[24] = static_cast<std::uint8_t>(raw_yaw_los & 0xFF);
+        los_frame[25] = static_cast<std::uint8_t>((raw_yaw_los >> 8) & 0xFF);
+        seal(los_frame, 3);
+        transport.incoming.push_back(los_frame);
+        const auto full_sample = driver.tick(now + 11500us);
+        require(full_sample && full_sample->gimbal && full_sample->gimbal->pitch_rate_deg_s == 0.0 &&
+                    full_sample->gimbal->yaw_rate_deg_s == 0.0 && full_sample->gimbal->los_pitch_rate_deg_s &&
+                    full_sample->gimbal->los_yaw_rate_deg_s &&
+                    *full_sample->gimbal->los_pitch_rate_deg_s == -2.15 &&
+                    *full_sample->gimbal->los_yaw_rate_deg_s == 6.40 &&
+                    std::get<double>(full_sample->fields.at("俯仰视线角速度（°/s）")) == -2.15 &&
+                    std::get<double>(full_sample->fields.at("偏航视线角速度（°/s）")) == 6.40,
+                "艾晟视线角速度完整解码错误");
+        transport.incoming.push_back(los_frame);
+        const auto fast_los = driver.tick(now + 11600us, /*include_fields=*/false);
+        require(fast_los && fast_los->gimbal && fast_los->gimbal->los_pitch_rate_deg_s &&
+                    fast_los->gimbal->los_yaw_rate_deg_s && *fast_los->gimbal->los_pitch_rate_deg_s == -2.15 &&
+                    *fast_los->gimbal->los_yaw_rate_deg_s == 6.40,
+                "艾晟视线角速度快速解码错误");
+    }
     const PodCommand follow_angles{PodCommandType::SetAngles, 0.0, 0.0, 10.0, -5.0};
     require(driver.apply(follow_angles, now + 12ms, fixture.error), "艾晟随动状态下拒绝角度控制");
     require_aisheng_command(transport, 0, 0x90, static_cast<std::uint16_t>(static_cast<std::int16_t>(-500)), 1000,
@@ -829,7 +861,8 @@ void test_zhongke() {
                 std::get<double>(telemetry->fields.at("偏航角（°）")) == 17.3 &&
                 telemetry->gimbal && telemetry->gimbal->pitch_deg == -10.0 &&
                 telemetry->gimbal->yaw_deg == 17.3 && telemetry->gimbal->pitch_rate_deg_s == -1.06 &&
-                telemetry->gimbal->yaw_rate_deg_s == 2.5 &&
+                telemetry->gimbal->yaw_rate_deg_s == 2.5 && !telemetry->gimbal->los_yaw_rate_deg_s &&
+                !telemetry->gimbal->los_pitch_rate_deg_s &&
                 std::get<double>(telemetry->fields.at("俯仰失调角（°）")) == -1.0 &&
                 std::get<double>(telemetry->fields.at("偏航失调角（°）")) == 2.0 &&
                 telemetry->pitch_misalignment_deg == -1.0 && telemetry->yaw_misalignment_deg == 2.0 &&

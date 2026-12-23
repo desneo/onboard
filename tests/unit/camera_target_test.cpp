@@ -40,7 +40,7 @@ class FakePod final : public plane::camera::PodDriver {
         telemetry.fields.emplace("俯仰角（°）", 5.0);
         telemetry.auto_lock_enabled = auto_lock_enabled;
         telemetry.tracking_valid = tracking_valid;
-        telemetry.gimbal = plane::camera::PodGimbalTelemetry{7.0, 5.0, 1.5, -2.5};
+        telemetry.gimbal = plane::camera::PodGimbalTelemetry{7.0, 5.0, 1.5, -2.5, std::nullopt, std::nullopt};
         return telemetry;
     }
     bool apply(const plane::common::PodCommand& command, Clock::time_point, std::string& error) override {

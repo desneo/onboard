@@ -599,11 +599,12 @@ class MovingPodDriver : public FramePodDriver {
     }
 
    protected:
-    void set_measurement(PodTelemetry& telemetry, double yaw, double pitch, double yaw_rate,
-                         double pitch_rate) {
+    void set_measurement(PodTelemetry& telemetry, double yaw, double pitch, double yaw_rate, double pitch_rate,
+                         std::optional<double> los_yaw_rate = std::nullopt,
+                         std::optional<double> los_pitch_rate = std::nullopt) {
         measured_yaw_ = yaw;
         measured_pitch_ = pitch;
-        telemetry.gimbal = PodGimbalTelemetry{yaw, pitch, yaw_rate, pitch_rate};
+        telemetry.gimbal = PodGimbalTelemetry{yaw, pitch, yaw_rate, pitch_rate, los_yaw_rate, los_pitch_rate};
     }
 
    private:
@@ -671,6 +672,8 @@ class AishengGimbalDriver final : public MovingPodDriver {
         aisheng_frame::populate_shared_fields(frame, aisheng_frame::Variant::AishengGimbal, fields);
         populate_gimbal_fields(read_i16(frame, 7) / 100.0, read_i16(frame, 5) / 100.0,
                                read_i16(frame, 15) / 100.0, read_i16(frame, 13) / 100.0, fields);
+        fields.emplace("俯仰视线角速度（°/s）", read_i16(frame, 22) / 100.0);
+        fields.emplace("偏航视线角速度（°/s）", read_i16(frame, 24) / 100.0);
         const unsigned lens = (frame[4] >> 3) & 0x03;
         const char* lens_name = "未知";
         switch (lens) {
@@ -700,7 +703,8 @@ class AishengGimbalDriver final : public MovingPodDriver {
         }
         auto telemetry = aisheng_frame::decode_shared_fast(frame, aisheng_frame::Variant::AishengGimbal);
         set_measurement(telemetry, read_i16(frame, 7) / 100.0, read_i16(frame, 5) / 100.0,
-                        read_i16(frame, 15) / 100.0, read_i16(frame, 13) / 100.0);
+                        read_i16(frame, 15) / 100.0, read_i16(frame, 13) / 100.0,
+                        read_i16(frame, 24) / 100.0, read_i16(frame, 22) / 100.0);
         const unsigned lens = (frame[4] >> 3) & 0x03;
         if (lens == 1) {
             active_lens_ = LensState::Wide;

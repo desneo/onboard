@@ -246,14 +246,17 @@ class FakeCamera final : public plane::camera::CameraControlApi {
     }
 
     void push_platform_frame(bool connected, bool tracking, double yaw_deg, double pitch_deg, double yaw_rate_deg_s,
-                             double pitch_rate_deg_s, double mono_s) {
+                             double pitch_rate_deg_s, double mono_s,
+                             std::optional<double> los_yaw_rate_deg_s = 0.0,
+                             std::optional<double> los_pitch_rate_deg_s = 0.0) {
         std::lock_guard<std::mutex> lock(mutex_);
         optical_.connected = connected;
         optical_.tracking_valid = tracking;
         optical_.yaw_misalignment_deg = 0.0;
         optical_.pitch_misalignment_deg = 0.0;
         optical_.gimbal = plane::camera::PodGimbalState{
-            yaw_deg, pitch_deg, yaw_rate_deg_s, pitch_rate_deg_s, static_cast<std::int64_t>(mono_s * 1000.0)};
+            yaw_deg, pitch_deg, yaw_rate_deg_s, pitch_rate_deg_s, static_cast<std::int64_t>(mono_s * 1000.0),
+            los_yaw_rate_deg_s, los_pitch_rate_deg_s};
         optical_.sample_monotonic_s = mono_s;
         ++optical_.frame_sequence;
     }
@@ -307,6 +310,15 @@ void test_seeker_type_mismatch_rejected(const std::filesystem::path& dir) {
     std::string error;
     require(!controller.begin_standby(error), "seeker_type 与 pod_model 不一致必须拒绝");
     require(error.find("不一致") != std::string::npos, "错误文案应提示不一致: " + error);
+
+    const std::string gimbal_ini = write_ini_file(dir, "zhongke_gimbal.ini",
+                                                  "seeker_type = two_axis_gimbal\n"
+                                                  "ready_min_height_m = 10.0\n"
+                                                  "ready_lock_frames = 2\n");
+    auto zk_cfg = make_base_config("zhongke_d80", gimbal_ini);
+    plane::task::OnboardTerminalController zk_ctrl(zk_cfg, fc, camera);
+    require(!zk_ctrl.begin_standby(error), "非艾晟两轴导引头（如 zhongke_d80）必须被机载末制导拒绝");
+    require(error.find("艾晟 D65/D75") != std::string::npos, "错误文案应提示仅支持艾晟 D65/D75: " + error);
 }
 
 void test_strapdown_standby_activate_and_timeout(const std::filesystem::path& dir) {
@@ -470,7 +482,113 @@ void test_platform_upward_mount_from_ini(const std::filesystem::path& dir) {
     }
 }
 
+void test_platform_inertial_los_and_body_rate_isolation(const std::filesystem::path& dir) {
+    const std::string ini = write_ini_file(dir, "platform_inertial_los.ini",
+                                           "seeker_type = two_axis_gimbal\n"
+                                           "gimbal_mount_pitch_deg = 90.0\n"
+                                           "gimbal_mount_yaw_deg = 0.0\n"
+                                           "nav_ratio = 4.0\n"
+                                           "a_max_m_s2 = 0.0\n"
+                                           "slew_rate_m_s3 = 0.0\n"
+                                           "a_axial_m_s2 = 5.0\n"
+                                           "vc_mode = geometric\n"
+                                           "seeker_timeout_s = 0.4\n"
+                                           "ready_min_height_m = 10.0\n"
+                                           "ready_lock_frames = 2\n");
+    auto config = make_base_config("aisheng-d65", ini);
+    FakeFlightControl fc;
+    auto motion = fc.own_motion_state();
+    // 注入大幅非零机体角速度，验证新版平台通道完全不叠加 omega_body_rad_s。
+    motion.roll_rate_rad_s = 1.5;
+    motion.pitch_rate_rad_s = -1.2;
+    motion.yaw_rate_rad_s = 2.0;
+    motion.body_rate_valid = true;
+    fc.set_motion(motion);
+
+    FakeCamera camera;
+    plane::task::OnboardTerminalController controller(config, fc, camera);
+    std::string error;
+    require(controller.begin_standby(error), "D65 惯性 LOS begin_standby 失败: " + error);
+
+    // 朝天安装(90°)下框架俯仰 -45°、方位 0° -> rhat_ned = (cos45°, 0, -sin45°)，即正北仰角 45°。
+    // 陀螺仪字段填 0（模拟实机空报文），惯性视线方位变化率 10 deg/s、俯仰变化率 0 deg/s。
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    const double expected_an = 5.0 * std::cos(45.0 * kDegToRad);
+    const double expected_ae = 40.0 * (10.0 * kDegToRad);
+    const double expected_ad = -5.0 * std::sin(45.0 * kDegToRad);
+
+    double mono_s = 26.0;
+    for (int i = 0; i < 4; ++i) {
+        mono_s += 0.02;
+        camera.push_platform_frame(true, true, 0.0, -45.0, 0.0, 0.0, mono_s, 10.0, 0.0);
+        std::this_thread::sleep_for(25ms);
+    }
+    require(wait_until([&]() { return controller.latest_status().ready; }), "D65 惯性 LOS 应进入 ready");
+    require(controller.activate(error), "D65 惯性 LOS activate 失败: " + error);
+
+    mono_s += 0.02;
+    camera.push_platform_frame(true, true, 0.0, -45.0, 0.0, 0.0, mono_s, 10.0, 0.0);
+    std::this_thread::sleep_for(45ms);
+    require(fc.accel_count() >= 1, "D65 惯性 LOS 打击段应下发加速度");
+    const auto accel_with_body_rate = fc.last_accel();
+    require(std::abs(accel_with_body_rate.an_m_s2 - expected_an) < 1e-3 &&
+                std::abs(accel_with_body_rate.ae_m_s2 - expected_ae) < 1e-3 &&
+                std::abs(accel_with_body_rate.ad_m_s2 - expected_ad) < 1e-3,
+            "D65 惯性 LOS 加速度解算与解析真值不符或受 omega_body 干扰");
+
+    // 取消机体角速度有效性后，平台式应继续正常下发一致的加速度指令。
+    motion.body_rate_valid = false;
+    fc.set_motion(motion);
+    const std::size_t before = fc.accel_count();
+    for (int i = 0; i < 4; ++i) {
+        mono_s += 0.02;
+        camera.push_platform_frame(true, true, 0.0, -45.0, 0.0, 0.0, mono_s, 10.0, 0.0);
+        std::this_thread::sleep_for(25ms);
+    }
+    std::string poll_error;
+    require(controller.poll(poll_error) == plane::task::OnboardTerminalController::Status::Running,
+            "平台式在 body_rate_valid=false 时不应失败: " + poll_error);
+    require(fc.accel_count() > before, "平台式在 body_rate_valid=false 时应继续下发加速度");
+    const auto accel_without_body_rate = fc.last_accel();
+    require(std::abs(accel_without_body_rate.an_m_s2 - expected_an) < 1e-3 &&
+                std::abs(accel_without_body_rate.ae_m_s2 - expected_ae) < 1e-3 &&
+                std::abs(accel_without_body_rate.ad_m_s2 - expected_ad) < 1e-3,
+            "平台式去除 body_rate_valid 后加速度输出发生变化");
+    controller.stop();
+}
+
 void test_body_rate_invalid_and_timeout(const std::filesystem::path& dir) {
+    // 1) 捷联式仍强制要求 body_rate_valid=true。
+    {
+        const std::string strapdown_ini = write_ini_file(dir, "strapdown_body_rate.ini",
+                                                         "seeker_type = strapdown\n"
+                                                         "a_axial_m_s2 = 5.0\n"
+                                                         "vc_mode = geometric\n"
+                                                         "seeker_timeout_s = 0.5\n"
+                                                         "ready_min_height_m = 10.0\n"
+                                                         "ready_lock_frames = 1\n");
+        auto config = make_base_config("jielian_a2416a", strapdown_ini);
+        FakeFlightControl fc;
+        FakeCamera camera;
+        auto motion = fc.own_motion_state();
+        motion.body_rate_valid = false;
+        fc.set_motion(motion);
+
+        plane::task::OnboardTerminalController controller(config, fc, camera);
+        std::string error;
+        require(controller.begin_standby(error), "捷联 begin_standby 失败: " + error);
+        camera.push_strapdown_frame(true, true, 0.0, 0.0, 30.0);
+        std::this_thread::sleep_for(60ms);
+        require(!controller.latest_status().ready, "捷联在 body_rate_valid=false 时不应进入 ready");
+
+        motion.body_rate_valid = true;
+        fc.set_motion(motion);
+        camera.push_strapdown_frame(true, true, 0.0, 0.0, 30.05);
+        require(wait_until([&]() { return controller.latest_status().ready; }), "捷联恢复 body_rate_valid 后应进入 ready");
+        controller.stop();
+    }
+
+    // 2) 艾晟两轴平台在 body_rate_valid=false 时仍可就绪打击，并验证 onboard_terminal.timeout_ms 超时退出。
     const std::string ini = write_ini_file(dir, "timeout_case.ini",
                                            "seeker_type = two_axis_gimbal\n"
                                            "a_axial_m_s2 = 5.0\n"
@@ -478,7 +596,7 @@ void test_body_rate_invalid_and_timeout(const std::filesystem::path& dir) {
                                            "seeker_timeout_s = 0.5\n"
                                            "ready_min_height_m = 10.0\n"
                                            "ready_lock_frames = 1\n");
-    auto config = make_base_config("aisheng-d75", ini);
+    auto config = make_base_config("aisheng-d65", ini);
     config.onboard_terminal_timeout_ms = 120;
     FakeFlightControl fc;
     FakeCamera camera;
@@ -488,20 +606,15 @@ void test_body_rate_invalid_and_timeout(const std::filesystem::path& dir) {
 
     plane::task::OnboardTerminalController controller(config, fc, camera);
     std::string error;
-    require(controller.begin_standby(error), "begin_standby 失败: " + error);
-    camera.push_platform_frame(true, true, 0.0, 0.0, 0.0, 0.0, 30.0);
-    std::this_thread::sleep_for(60ms);
-    require(!controller.latest_status().ready, "body_rate_valid=false 时不应进入 ready");
-
-    motion.body_rate_valid = true;
-    fc.set_motion(motion);
-    camera.push_platform_frame(true, true, 0.0, 0.0, 0.0, 0.0, 30.05);
-    require(wait_until([&]() { return controller.latest_status().ready; }), "恢复 body_rate_valid 后应进入 ready");
-    require(controller.activate(error), "activate 失败: " + error);
+    require(controller.begin_standby(error), "平台 begin_standby 失败: " + error);
+    camera.push_platform_frame(true, true, 0.0, 0.0, 0.0, 0.0, 31.0, 0.0, 0.0);
+    require(wait_until([&]() { return controller.latest_status().ready; }),
+            "艾晟平台在 body_rate_valid=false 时应正常进入 ready");
+    require(controller.activate(error), "平台 activate 失败: " + error);
 
     std::string poll_error;
     require(wait_until([&]() {
-                camera.push_platform_frame(true, true, 0.0, 0.0, 0.0, 0.0, plane::core::now_ms() / 1000.0);
+                camera.push_platform_frame(true, true, 0.0, 0.0, 0.0, 0.0, plane::core::now_ms() / 1000.0, 0.0, 0.0);
                 return controller.poll(poll_error) == plane::task::OnboardTerminalController::Status::Failure;
             }, 1500ms),
             "超过 onboard_terminal.timeout_ms 应触发安全退出");
@@ -641,6 +754,7 @@ int main() {
     test_strapdown_standby_activate_and_timeout(temp_dir);
     test_platform_strike_and_target_lost(temp_dir);
     test_platform_upward_mount_from_ini(temp_dir);
+    test_platform_inertial_los_and_body_rate_isolation(temp_dir);
     test_body_rate_invalid_and_timeout(temp_dir);
     test_midcourse_terminal_full_handover(temp_dir);
 
