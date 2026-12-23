@@ -226,7 +226,7 @@
 
 ### 5.5 端到端（E2E）制导与退出清理
 
-- **配置校验与导引头一致性**：当 `[anti-uav].guidance_mode` 为 `e2e` 或 `midcourse_e2e` 时，启动阶段校验 `[e2e].config_file`（默认及随包值为 `config/e2e/config/e2e.json`）非空且可读。进入 `"E2e"`（或在 `midcourse_e2e` 进入 `"Midcourse"` 启动后台预热）首拍要求本机 `pod_model` 属于受支持导引头型号（`aisheng-d75`、`aisheng-d65`、`zhongke_d80` 或 `jielian_a2416a`），且 `e2e.json` 声明的规范导引头型号须与本机 `pod_model` 一致，不一致或本机位置遥测无效时立即判任务失败。黑匣子日志输出至 `<log_dir>/e2e/*.e2elog`。
+- **配置校验与导引头一致性**：当 `[anti-uav].guidance_mode` 为 `e2e` 或 `midcourse_e2e` 时，启动阶段校验 `[e2e].config_file`（默认及随包值为 `config/e2e/config/e2e.ini`）非空、可读且包含 `[e2e]` 节。进入 `"E2e"`（或在 `midcourse_e2e` 进入 `"Midcourse"` 启动后台预热）首拍要求本机 `pod_model` 属于受支持导引头型号（`aisheng-d75`、`aisheng-d65`、`zhongke_d80` 或 `jielian_a2416a`），且 `e2e.ini` 中 `[e2e].seeker` 声明的规范导引头型号须与本机 `pod_model` 一致，不一致或本机位置遥测无效时立即判任务失败。黑匣子日志输出至 `<log_dir>/e2e/*.e2elog`。
 - **预热与 `60` Hz 闭环控制**：
   - 全程 `e2e` 模式：会话以进入 `"E2e"` 时的本机 WGS84 坐标（以海拔高度 `altitude` 为高度基准）锁存局部 `NED` 参考原点，按 `[e2e].v_max_m_s`（范围 `18.0`～`65.0` m/s，默认 `40.0` m/s）设置速度上限，先进入 `Warmup` 悬停预热阶段（持续 `[e2e].warmup_duration_ms`，默认 `2000` ms，正整数），满预热时长后无扰切入 `Active` 闭环追击；
   - `midcourse_e2e` 末端模式：在 `"Midcourse"` 首拍锁存局部 `NED` 参考原点并启动后台静默 `Warmup` 预热（不干预飞控指令、云台角度与 `200` m 距离自动锁定，不计入末端超时也不触发光学失锁保护），满足中制导配置信号、`跟踪有效 = true` 且预热满 `[e2e].warmup_duration_ms` 时无缝激活为 `Active` 接管末端打击，并从接管时刻起算 `[e2e].terminal_timeout_ms` 与光学失锁监测；若预热初始化或运行异常，立即使任务失败。

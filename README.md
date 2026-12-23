@@ -198,7 +198,7 @@ pgrep -a -x plane
 | `onboard_terminal.config_dir` | `lib` | `lib` | 机载末制导算法（`libterminal_alg.so`）分档 INI 目录，按本机 `pod_model` 自动选取 `terminal_strapdown.ini`（捷联）或 `terminal_two_axis_gimbal.ini`（两轴平台） |
 | `onboard_terminal.control_rate_hz` | `50` | `50` | 机载末制导独立控制循环频率（Hz，范围 `1`～`500`） |
 | `onboard_terminal.timeout_ms` | `60000` | `60000` | `midcourse_onboard_terminal` 模式进入 `OnboardTerminal` 后的最长允许运行时间（ms，正整数），超时切回 `Hold` 并判任务失败 |
-| `e2e.config_file` | `config/e2e/config/e2e.json` | `config/e2e/config/e2e.json` | 端到端制导算法唯一顶层装配 JSON 路径（`guidance_mode` 为 `e2e` 或 `midcourse_e2e`，或显式配置时启动期校验可读） |
+| `e2e.config_file` | `config/e2e/config/e2e.ini` | `config/e2e/config/e2e.ini` | 端到端制导算法唯一顶层装配 INI 路径（`guidance_mode` 为 `e2e` 或 `midcourse_e2e`，或显式配置时启动期校验可读且包含 `[e2e]` 节） |
 | `e2e.auto_track_distance_m` | `200.0` | `200.0` | 靶机与本机水平大地线距离小于该阈值（m，有限正数）时开启导引头自动跟踪（`AutoLockTarget`） |
 | `e2e.timeout_ms` | `300000` | `300000` | 全程 `e2e` 模式进入 `E2e` 后的最长允许运行时间（ms，正整数，默认 5 分钟，按 `5000 m` 拦截空域核定），超时切回 `Hold` 并判任务失败 |
 | `e2e.terminal_timeout_ms` | `60000` | `60000` | `midcourse_e2e` 模式进入 `E2e` 末端冲刺节点后的最长允许运行时间（ms，正整数，默认 1 分钟），超时切回 `Hold` 并判任务失败 |
@@ -255,7 +255,7 @@ pgrep -a -x plane
 | --- | --- |
 | `lib/midcourse_algorithm.ini` | `[midcourse_algorithm]` 节集中维护平台速度/指令加速度限幅、质量与最大推力标定、`control_output_mode`（`Velocity`/`VelocityAcceleration`/`Attitude`，随包 `Velocity`）、航向抑制门限（`yaw_v_min_m_s`/`yaw_v_exit_m_s`/`yaw_deadband_deg`）、`target_invalid_grace_s`、捕获窗与交班几何、代价搜索、重规划、交班点平滑、轨迹跟踪、初始高度恢复、跟随段（含 `follow_pos_deadband_m`）、`handover_ready` 判据，以及固定为 `false` 的 `enable_internal_terminal_confirmation`（调用周期 `update_dt_s` 由机载按行为树频率传入覆盖） |
 | `lib/terminal_strapdown.ini` / `lib/terminal_two_axis_gimbal.ini` | `[terminal_algorithm]` 节按导引头类型分档维护 `seeker_type`、安装角（捷联 `strapdown_mount_pitch_deg/yaw_deg`、两轴平台 `gimbal_mount_pitch_deg/yaw_deg`，朝天安装均为 `90.0`）、PNG/APN 导航比、加速度与变化率限幅、`vc_mode` 与状态机 `ready`/超时门限（由 `TerminalAlgorithm::initFromIni` 直接读取，不读取 `config/seekers/*.ini`） |
-| `config/e2e/config/*.json` | 端到端制导四维正交装配入口（`policy` × `aircraft` × `seeker` × `safety`，默认入口 `e2e.json`，随包全量同步自 `../algorithm/e2e_alg/{config,models}`）；所选入口的 `seeker` 须与本机部署预置 `pod_model` 一致（原生读取 `config/seekers/<model>.ini`），具体策略权重与子模块参数以算法仓为准 |
+| `config/e2e/config/*.ini` | 端到端制导四维正交装配入口（`policy` × `aircraft` × `seeker` × `safety`，默认入口 `e2e.ini`，随包全量同步自 `../algorithm/e2e_alg/{config,models}`）；所选入口的 `[e2e].seeker` 须与本机部署预置 `pod_model` 一致（原生读取 `config/seekers/<model>.ini`），具体策略权重与子模块参数以算法仓为准 |
 | `config/zenoh.json5` | 保留 Zenoh `peer` 模式与 gossip，关闭 UDP 组播发现（`scouting.multicast.enabled = false`），设置 `transport.unicast.open_timeout = 2000`（ms）限制单次 TCP 主动建链等待时间（失败后按默认策略重试，不改变 `station/liveliness` 链路状态与业务 `Ack` 超时） |
 
 脱机配置与排障红线：

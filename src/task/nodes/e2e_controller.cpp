@@ -59,97 +59,73 @@ std::array<double, 4> euler_deg_to_quat_frd_to_ned(double roll_deg, double pitch
             cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy};
 }
 
-/// 轻量提取顶层 JSON 对象中的字符串字段（不引入第三方 JSON 库，严格遵循模块边界）。
-std::optional<std::string> extract_top_level_json_string_field(const std::string& json_path,
-                                                               const std::string& field_name, std::string& error) {
-    std::ifstream file(json_path);
+std::string trim_ini_ws(const std::string& input) {
+    std::size_t begin = 0;
+    while (begin < input.size() && std::isspace(static_cast<unsigned char>(input[begin]))) {
+        ++begin;
+    }
+    std::size_t end = input.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(input[end - 1]))) {
+        --end;
+    }
+    return input.substr(begin, end - begin);
+}
+
+std::string strip_ini_inline_comment(const std::string& input) {
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '#' || input[i] == ';') {
+            return input.substr(0, i);
+        }
+    }
+    return input;
+}
+
+/// 从 E2E 装配 INI 指定节中提取字段值。
+std::optional<std::string> extract_ini_section_field(const std::string& ini_path, const std::string& target_section,
+                                                     const std::string& field_name, std::string& error) {
+    std::ifstream file(ini_path);
     if (!file.is_open()) {
-        error = "无法打开 E2E 配置文件: path=" + json_path;
+        error = "无法打开 E2E 配置文件: path=" + ini_path;
         return std::nullopt;
     }
-    std::ostringstream buffer;
-    buffer << file.rdbuf();
-    const std::string text = buffer.str();
-
-    std::size_t pos = 0;
-    auto skip_ws = [&]() {
-        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) {
-            ++pos;
+    std::string section;
+    std::string line;
+    int line_no = 0;
+    while (std::getline(file, line)) {
+        ++line_no;
+        if (line_no == 1 && line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.erase(0, 3);
         }
-    };
-    auto parse_string = [&](std::string& out) -> bool {
-        if (pos >= text.size() || text[pos] != '"') return false;
-        ++pos;
-        out.clear();
-        while (pos < text.size()) {
-            const char ch = text[pos++];
-            if (ch == '"') return true;
-            if (ch == '\\' && pos < text.size()) {
-                out.push_back(text[pos++]);
-            } else {
-                out.push_back(ch);
+        line = trim_ini_ws(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') {
+            continue;
+        }
+        if (line[0] == '[') {
+            const std::size_t close = line.find(']');
+            if (close == std::string::npos) {
+                continue;
             }
-        }
-        return false;
-    };
-
-    skip_ws();
-    if (pos >= text.size() || text[pos] != '{') {
-        return std::nullopt;
-    }
-    int depth = 0;
-    bool in_string = false;
-    bool escaped = false;
-    while (pos < text.size()) {
-        const char ch = text[pos];
-        if (in_string) {
-            ++pos;
-            if (escaped) {
-                escaped = false;
-            } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == '"') {
-                in_string = false;
-            }
+            section = trim_ini_ws(line.substr(1, close - 1));
             continue;
         }
-        if (ch == '{') {
-            ++depth;
-            ++pos;
+        if (section != target_section) {
             continue;
         }
-        if (ch == '}') {
-            --depth;
-            ++pos;
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos) {
             continue;
         }
-        if (ch == '"' && depth == 1) {
-            std::string key;
-            if (!parse_string(key)) return std::nullopt;
-            skip_ws();
-            if (pos < text.size() && text[pos] == ':') {
-                ++pos;
-                skip_ws();
-                if (key == field_name) {
-                    std::string value;
-                    if (parse_string(value)) {
-                        return value;
-                    }
-                    return std::nullopt;
-                }
-            }
-            continue;
+        const std::string key = trim_ini_ws(line.substr(0, eq));
+        if (key == field_name) {
+            return trim_ini_ws(strip_ini_inline_comment(line.substr(eq + 1)));
         }
-        if (ch == '"') {
-            in_string = true;
-        }
-        ++pos;
     }
     return std::nullopt;
 }
 
-bool validate_e2e_seeker_match(const std::string& config_json_path, const std::string& pod_model, std::string& error) {
-    const auto seeker_spec = extract_top_level_json_string_field(config_json_path, "seeker", error);
+bool validate_e2e_seeker_match(const std::string& config_ini_path, const std::string& pod_model, std::string& error) {
+    const auto seeker_spec = extract_ini_section_field(config_ini_path, "e2e", "seeker", error);
     if (!error.empty()) {
         return false;
     }
@@ -161,9 +137,9 @@ bool validate_e2e_seeker_match(const std::string& config_json_path, const std::s
         return value.size() >= suffix.size() &&
                value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
     };
-    if (ends_with(spec, ".json")) {
-        SPDLOG_WARN("E2E 配置使用自定义 JSON 导引头模板: config_file={} seeker={} pod_model={}", config_json_path,
-                    spec, pod_model);
+    if (spec == "gazebo_two_axis.ini" || ends_with(spec, "/gazebo_two_axis.ini")) {
+        SPDLOG_WARN("E2E 配置使用自定义仿真导引头模板: config_file={} seeker={} pod_model={}", config_ini_path, spec,
+                    pod_model);
         return true;
     }
     std::string resolved_model = spec;

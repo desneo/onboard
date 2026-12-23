@@ -38,8 +38,8 @@ if [ ! -f "${E2E_ALG_LIB}" ]; then
   echo "未找到端到端算法库: ${E2E_ALG_LIB}" >&2
   exit 1
 fi
-if [ ! -f "${E2E_ALG_CONFIG_DIR}/e2e.json" ]; then
-  echo "未找到端到端算法配置文件: ${E2E_ALG_CONFIG_DIR}/e2e.json" >&2
+if [ ! -f "${E2E_ALG_CONFIG_DIR}/e2e.ini" ]; then
+  echo "未找到端到端算法配置文件: ${E2E_ALG_CONFIG_DIR}/e2e.ini" >&2
   exit 1
 fi
 if [ ! -d "${E2E_ALG_MODELS_DIR}" ]; then
@@ -94,10 +94,10 @@ install -m 0644 "${ROOT}/config/zenoh.json5" "${PLANE_DIR}/config/zenoh.json5"
 install -m 0644 "${ROOT}/config/profiles/"*.ini "${PLANE_DIR}/config/profiles/"
 
 # 端到端算法配置与模型权重：目录层级保持 config/e2e/{config,models}，
-# 使 policy/*.json 相对 ../../models/*.e2ewgt 与 seeker 相对 ../../seekers/<model>.ini 天然闭合。
+# 使 policy/*.ini 相对 ../../models/*.e2ewgt 与 seeker 相对 ../../seekers/<model>.ini 天然闭合。
 rm -rf -- "${PLANE_DIR}/config/e2e"
 mkdir -p "${PLANE_DIR}/config/e2e/config" "${PLANE_DIR}/config/e2e/models"
-(cd "${E2E_ALG_CONFIG_DIR}" && find . -type f -name '*.json' | while IFS= read -r rel; do
+(cd "${E2E_ALG_CONFIG_DIR}" && find . -type f -name '*.ini' | while IFS= read -r rel; do
   rel="${rel#./}"
   mkdir -p "${PLANE_DIR}/config/e2e/config/$(dirname "${rel}")"
   install -m 0644 "${E2E_ALG_CONFIG_DIR}/${rel}" "${PLANE_DIR}/config/e2e/config/${rel}"

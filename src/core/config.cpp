@@ -75,17 +75,6 @@ bool parse_finite_double(const std::string& value, double& out) {
     }
 }
 
-void require_readable_file(const std::string& path, std::string_view label) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
-        throw std::runtime_error("读取" + std::string(label) + "失败: path=" + path + " 不是有效常规文件");
-    }
-    std::ifstream file(path);
-    if (!file.is_open()) {
-        throw std::runtime_error("读取" + std::string(label) + "失败: path=" + path + " 无法打开文件");
-    }
-}
-
 std::vector<std::string> get_local_ipv4_addresses() {
     ifaddrs* interfaces = nullptr;
     if (getifaddrs(&interfaces) != 0) {
@@ -833,7 +822,7 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& onbo
         if (out.e2e_config_file.empty()) {
             throw std::invalid_argument("e2e.config_file 不能为空");
         }
-        require_readable_file(out.e2e_config_file, "E2E 算法配置文件");
+        require_ini_section(out.e2e_config_file, "e2e", "E2E 算法配置文件");
     }
     return profile;
 }

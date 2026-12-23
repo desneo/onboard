@@ -40,7 +40,7 @@ DEFAULT_MIDCOURSE_CONFIG = "lib/midcourse_algorithm.ini"
 DEFAULT_TERMINAL_CONFIG_DIR = "lib"
 TERMINAL_STRAPDOWN_INI = "terminal_strapdown.ini"
 TERMINAL_GIMBAL_INI = "terminal_two_axis_gimbal.ini"
-DEFAULT_E2E_CONFIG = "config/e2e/config/e2e.json"
+DEFAULT_E2E_CONFIG = "config/e2e/config/e2e.ini"
 SITL_REMOTE_PORT_RANGES = ((14580, 14589), (14280, 14289))
 SERIAL_BAUD_RATES = frozenset(
     (
@@ -1294,7 +1294,16 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
     if guidance_mode in {"e2e", "midcourse_e2e"} or parser.has_option("e2e", "config_file"):
         if not e2e_config_reference:
             raise FleetError(f"运行包 {PLANE_CONFIG} 的 e2e.config_file 不能为空")
-        bundle_config_file(bundle, e2e_config_reference, "e2e.config_file")
+        e2e_file = bundle_config_file(bundle, e2e_config_reference, "e2e.config_file")
+        e2e_parser = configparser.ConfigParser(
+            interpolation=None, delimiters=("=",), inline_comment_prefixes=("#", ";")
+        )
+        try:
+            e2e_parser.read_string(e2e_file.read_text(encoding="utf-8-sig"), source=str(e2e_file))
+        except (configparser.Error, OSError, UnicodeError) as exc:
+            raise FleetError(f"读取端到端算法参数文件失败: {exc}") from exc
+        if not e2e_parser.has_section("e2e"):
+            raise FleetError(f"端到端算法参数文件 {e2e_config_reference} 缺少 [e2e] 章节")
     if parser.has_option("onboard_terminal", "algorithm_config_file"):
         raise FleetError(
             f"运行包 {PLANE_CONFIG} 不支持 onboard_terminal.algorithm_config_file，请使用 onboard_terminal.config_dir"

@@ -332,106 +332,78 @@ std::string resolve_e2e_config_path(int argc, char** argv) {
         return argv[1];
     }
     const std::string found =
-        resolve_existing_file({"config/e2e/config/e2e.json", "../algorithm/e2e_alg/config/e2e.json"});
-    return found.empty() ? "config/e2e/config/e2e.json" : found;
+        resolve_existing_file({"config/e2e/config/e2e.ini", "../algorithm/e2e_alg/config/e2e.ini"});
+    return found.empty() ? "config/e2e/config/e2e.ini" : found;
 }
 
-std::string extract_top_level_json_string(const std::string& json_path, const std::string& field_name) {
-    std::ifstream in(json_path);
-    require(in.is_open(), "无法读取 E2E JSON 文件");
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    const std::string text = buffer.str();
-    std::size_t pos = 0;
-    auto skip_ws = [&]() {
-        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
-    };
-    auto parse_string = [&](std::string& out) -> bool {
-        if (pos >= text.size() || text[pos] != '"') return false;
-        ++pos;
-        out.clear();
-        while (pos < text.size()) {
-            const char ch = text[pos++];
-            if (ch == '"') return true;
-            if (ch == '\\' && pos < text.size()) {
-                out.push_back(text[pos++]);
-            } else {
-                out.push_back(ch);
-            }
+std::string trim_ini_text(const std::string& input) {
+    std::size_t begin = 0;
+    while (begin < input.size() && std::isspace(static_cast<unsigned char>(input[begin]))) ++begin;
+    std::size_t end = input.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(input[end - 1]))) --end;
+    return input.substr(begin, end - begin);
+}
+
+std::string extract_e2e_ini_field(const std::string& ini_path, const std::string& field_name) {
+    std::ifstream in(ini_path);
+    require(in.is_open(), "无法读取 E2E INI 文件");
+    std::string section;
+    std::string line;
+    int line_no = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        if (line_no == 1 && line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.erase(0, 3);
         }
-        return false;
-    };
-    int depth = 0;
-    bool in_string = false;
-    bool escaped = false;
-    while (pos < text.size()) {
-        const char ch = text[pos];
-        if (in_string) {
-            ++pos;
-            if (escaped) {
-                escaped = false;
-            } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == '"') {
-                in_string = false;
+        line = trim_ini_text(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line[0] == '[') {
+            const std::size_t close = line.find(']');
+            if (close != std::string::npos) {
+                section = trim_ini_text(line.substr(1, close - 1));
             }
             continue;
         }
-        if (ch == '{') {
-            ++depth;
-            ++pos;
-            continue;
-        }
-        if (ch == '}') {
-            --depth;
-            ++pos;
-            continue;
-        }
-        if (ch == '"' && depth == 1) {
-            std::string key;
-            if (!parse_string(key)) break;
-            skip_ws();
-            if (pos < text.size() && text[pos] == ':') {
-                ++pos;
-                skip_ws();
-                if (key == field_name) {
-                    std::string value;
-                    if (parse_string(value)) return value;
-                    return {};
+        if (section != "e2e") continue;
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        if (trim_ini_text(line.substr(0, eq)) == field_name) {
+            std::string val = line.substr(eq + 1);
+            for (std::size_t i = 0; i < val.size(); ++i) {
+                if (val[i] == '#' || val[i] == ';') {
+                    val.resize(i);
+                    break;
                 }
             }
-            continue;
+            return trim_ini_text(val);
         }
-        if (ch == '"') in_string = true;
-        ++pos;
     }
     return {};
 }
 
-std::string write_e2e_manifest_for_seeker(const std::string& base_e2e_json, const std::string& seeker_ini_path,
+std::string write_e2e_manifest_for_seeker(const std::string& base_e2e_ini, const std::string& seeker_ini_path,
                                           const std::filesystem::path& out_path) {
-    const auto base_dir = std::filesystem::weakly_canonical(base_e2e_json).parent_path();
-    const std::string policy_rel = extract_top_level_json_string(base_e2e_json, "policy");
-    const std::string aircraft_rel = extract_top_level_json_string(base_e2e_json, "aircraft");
-    const std::string safety_rel = extract_top_level_json_string(base_e2e_json, "safety");
+    const auto base_dir = std::filesystem::weakly_canonical(base_e2e_ini).parent_path();
+    const std::string policy_rel = extract_e2e_ini_field(base_e2e_ini, "policy");
+    const std::string aircraft_rel = extract_e2e_ini_field(base_e2e_ini, "aircraft");
+    const std::string safety_rel = extract_e2e_ini_field(base_e2e_ini, "safety");
     require(!policy_rel.empty() && !aircraft_rel.empty() && !safety_rel.empty(),
-            "基础 e2e.json 缺少 policy/aircraft/safety 字段");
+            "基础 e2e.ini 缺少 policy/aircraft/safety 字段");
     const auto resolve_module = [&](const std::string& spec) {
         const std::filesystem::path p(spec);
         return std::filesystem::weakly_canonical(p.is_absolute() ? p : (base_dir / p)).string();
     };
     const std::string abs_seeker = std::filesystem::weakly_canonical(seeker_ini_path).string();
     std::ofstream out(out_path);
-    require(out.is_open(), "无法写入测试用 E2E 装配 JSON");
-    out << "{\n"
-        << "  \"name\": \"e2e_unit_test_override\",\n"
-        << "  \"policy\": \"" << resolve_module(policy_rel) << "\",\n"
-        << "  \"aircraft\": \"" << resolve_module(aircraft_rel) << "\",\n"
-        << "  \"seeker\": \"" << abs_seeker << "\",\n"
-        << "  \"safety\": \"" << resolve_module(safety_rel) << "\",\n"
-        << "  \"active_ramp_s\": 0.40,\n"
-        << "  \"geo_origin\": null\n"
-        << "}\n";
+    require(out.is_open(), "无法写入测试用 E2E 装配 INI");
+    out << "[e2e]\n"
+        << "name = e2e_unit_test_override\n"
+        << "policy = " << resolve_module(policy_rel) << "\n"
+        << "aircraft = " << resolve_module(aircraft_rel) << "\n"
+        << "seeker = " << abs_seeker << "\n"
+        << "safety = " << resolve_module(safety_rel) << "\n"
+        << "active_ramp_s = 0.40\n";
     out.close();
     return out_path.string();
 }
@@ -514,7 +486,7 @@ void test_seeker_mismatch_rejected(const std::string& aisheng_e2e_config, const 
                 "两轴 E2E 配置与捷联 pod_model 不一致时未拒绝启动");
         target_store.stop();
     }
-    const std::string packaged_seeker = extract_top_level_json_string(packaged_e2e_config, "seeker");
+    const std::string packaged_seeker = extract_e2e_ini_field(packaged_e2e_config, "seeker");
     if (!packaged_seeker.empty()) {
         plane::core::AppConfig config = make_base_config(packaged_e2e_config, log_dir);
         config.pod_model = (packaged_seeker == "aisheng-d75") ? "jielian_a2416a" : "aisheng-d75";
@@ -529,15 +501,15 @@ void test_seeker_mismatch_rejected(const std::string& aisheng_e2e_config, const 
         std::string error;
         const bool started = controller.begin("T1", 0, error);
         require(!started && error.find("导引头型号") != std::string::npos,
-                "随包 e2e.json 与本机 pod_model 不一致时未拒绝启动");
+                "随包 e2e.ini 与本机 pod_model 不一致时未拒绝启动");
         target_store.stop();
     }
 }
 
 void test_strapdown_e2e_configs_load_and_step(const std::string& packaged_e2e_config, const std::string& log_dir) {
     const auto cfg_dir = std::filesystem::weakly_canonical(packaged_e2e_config).parent_path();
-    const std::filesystem::path real_6s_config = cfg_dir / "e2e_real_6s.json";
-    require(std::filesystem::exists(real_6s_config), "未找到随包 6S 真机 E2E 配置文件 e2e_real_6s.json");
+    const std::filesystem::path real_6s_config = cfg_dir / "e2e_real_6s.ini";
+    require(std::filesystem::exists(real_6s_config), "未找到随包 6S 真机 E2E 配置文件 e2e_real_6s.ini");
 
     auto verify_strapdown_bundle = [&](const std::string& config_path, const char* case_name) {
         const auto case_log_dir = std::filesystem::path(log_dir) / case_name;
@@ -574,7 +546,7 @@ void test_strapdown_e2e_configs_load_and_step(const std::string& packaged_e2e_co
         target_store.stop();
     };
 
-    if (extract_top_level_json_string(packaged_e2e_config, "seeker") == "jielian_a2416a") {
+    if (extract_e2e_ini_field(packaged_e2e_config, "seeker") == "jielian_a2416a") {
         verify_strapdown_bundle(packaged_e2e_config, "strapdown_sitl_default");
     }
     verify_strapdown_bundle(real_6s_config.string(), "strapdown_real_6s");
@@ -1292,7 +1264,7 @@ void test_e2e_manual_takeover_stops_immediately_without_false_failure(const std:
 
 int main(int argc, char** argv) {
     const std::string e2e_config_file = resolve_e2e_config_path(argc, argv);
-    require(std::filesystem::exists(e2e_config_file), "未找到测试使用的 e2e.json 配置文件");
+    require(std::filesystem::exists(e2e_config_file), "未找到测试使用的 e2e.ini 配置文件");
 
     const auto temp_dir =
         std::filesystem::temp_directory_path() /
@@ -1303,7 +1275,7 @@ int main(int argc, char** argv) {
         resolve_existing_file({"config/seekers/aisheng-d75.ini", "../common/config/seekers/aisheng-d75.ini"});
     require(!aisheng_seeker_ini.empty(), "缺少 aisheng-d75.ini 测试资产");
     const std::string aisheng_e2e_config =
-        write_e2e_manifest_for_seeker(e2e_config_file, aisheng_seeker_ini, temp_dir / "e2e_aisheng_d75.json");
+        write_e2e_manifest_for_seeker(e2e_config_file, aisheng_seeker_ini, temp_dir / "e2e_aisheng_d75.ini");
 
     test_command_tree_plan();
     test_seeker_mismatch_rejected(aisheng_e2e_config, e2e_config_file, temp_dir.string());

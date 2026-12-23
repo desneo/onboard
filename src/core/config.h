@@ -134,7 +134,7 @@ struct AppConfig {
     int px4_terminal_status_timeout_ms = 1000;
     int px4_terminal_stop_timeout_ms = 200;
 
-    std::string e2e_config_file = "config/e2e/config/e2e.json";
+    std::string e2e_config_file = "config/e2e/config/e2e.ini";
     double e2e_auto_track_distance_m = kDefaultE2eAutoTrackDistanceM;
     int e2e_timeout_ms = kDefaultE2eTimeoutMs;
     int e2e_terminal_timeout_ms = kDefaultE2eTerminalTimeoutMs;

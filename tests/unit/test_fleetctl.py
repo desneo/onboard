@@ -226,7 +226,7 @@ class FleetCtlTest(unittest.TestCase):
             )
         (bundle / "config/profiles/unused.ini").write_text("包内未选中预置", encoding="utf-8")
         (bundle / "config/zenoh.json5").write_text("{}", encoding="utf-8")
-        (bundle / fleetctl.DEFAULT_E2E_CONFIG).write_text("{}", encoding="utf-8")
+        (bundle / fleetctl.DEFAULT_E2E_CONFIG).write_text("[e2e]\nseeker = jielian_a2416a\n", encoding="utf-8")
         (bundle / "config/e2e/models/test.e2ewgt").write_bytes(b"test")
         (bundle / fleetctl.PLANE_CONFIG).write_text(configuration.main, encoding="utf-8")
         (bundle / configuration.profile_path).write_text(configuration.profile_text, encoding="utf-8")
@@ -1133,15 +1133,18 @@ class FleetCtlTest(unittest.TestCase):
                 (bundle / fleetctl.DEFAULT_TERMINAL_CONFIG_DIR / ini_name).write_text(
                     (terminal_cfg_dir / ini_name).read_text(encoding="utf-8"), encoding="utf-8"
                 )
-            e2e_config = ROOT.parent / "algorithm" / "e2e_alg" / "config" / "e2e.json"
+            e2e_config = ROOT.parent / "algorithm" / "e2e_alg" / "config" / "e2e.ini"
             (bundle / fleetctl.DEFAULT_E2E_CONFIG).parent.mkdir(parents=True)
             (bundle / fleetctl.DEFAULT_E2E_CONFIG).write_text(e2e_config.read_text(encoding="utf-8"), encoding="utf-8")
             configuration = fleetctl.read_bundle_config(plane, remote, bundle)
+            remote.run.assert_called_once_with(plane, "ip -j -4 address show up")
+            (bundle / fleetctl.DEFAULT_E2E_CONFIG).write_text("{\"seeker\": \"jielian_a2416a\"}\n", encoding="utf-8")
+            with self.assertRaisesRegex(fleetctl.FleetError, "读取端到端算法参数文件失败|缺少 \\[e2e\\] 章节"):
+                fleetctl.read_bundle_config(plane, remote, bundle)
         self.assertEqual(configuration.get("communication", "plane_id"), "uav1")
         self.assertEqual(configuration.get("system", "board_ip"), plane.host)
         self.assertTrue(configuration.profile_path)
         self.assertIn(f"profile = {configuration.profile_path}", configuration.main)
-        remote.run.assert_called_once_with(plane, "ip -j -4 address show up")
 
     def test_sitl_listener_check_uses_flight_pod_and_status_forward_profile_ports(self):
         config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)

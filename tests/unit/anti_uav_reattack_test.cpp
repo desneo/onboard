@@ -503,78 +503,50 @@ void test_onboard_terminal_reattack_keeps_offboard_alive() {
     }
 }
 
-std::string resolve_manifest_seeker_model(const std::string& json_path) {
-    std::ifstream in(json_path);
+std::string resolve_manifest_seeker_model(const std::string& ini_path) {
+    std::ifstream in(ini_path);
     if (!in.is_open()) return {};
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    const std::string text = buffer.str();
-    std::size_t pos = 0;
-    auto skip_ws = [&]() {
-        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
+    auto trim = [](const std::string& s) {
+        std::size_t b = 0;
+        while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+        std::size_t e = s.size();
+        while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+        return s.substr(b, e - b);
     };
-    auto parse_string = [&](std::string& out) -> bool {
-        if (pos >= text.size() || text[pos] != '"') return false;
-        ++pos;
-        out.clear();
-        while (pos < text.size()) {
-            const char ch = text[pos++];
-            if (ch == '"') return true;
-            if (ch == '\\' && pos < text.size()) {
-                out.push_back(text[pos++]);
-            } else {
-                out.push_back(ch);
-            }
+    std::string section;
+    std::string line;
+    int line_no = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        if (line_no == 1 && line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.erase(0, 3);
         }
-        return false;
-    };
-    int depth = 0;
-    bool in_string = false;
-    bool escaped = false;
-    while (pos < text.size()) {
-        const char ch = text[pos];
-        if (in_string) {
-            ++pos;
-            if (escaped) {
-                escaped = false;
-            } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == '"') {
-                in_string = false;
-            }
+        line = trim(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line[0] == '[') {
+            const std::size_t close = line.find(']');
+            if (close != std::string::npos) section = trim(line.substr(1, close - 1));
             continue;
         }
-        if (ch == '{') {
-            ++depth;
-            ++pos;
-            continue;
-        }
-        if (ch == '}') {
-            --depth;
-            ++pos;
-            continue;
-        }
-        if (ch == '"' && depth == 1) {
-            std::string key;
-            if (!parse_string(key)) break;
-            skip_ws();
-            if (pos < text.size() && text[pos] == ':') {
-                ++pos;
-                skip_ws();
-                if (key == "seeker") {
-                    std::string value;
-                    if (!parse_string(value)) return {};
-                    if (value.find('/') != std::string::npos ||
-                        (value.size() >= 4 && value.compare(value.size() - 4, 4, ".ini") == 0)) {
-                        return std::filesystem::path(value).stem().string();
-                    }
-                    return value;
+        if (section != "e2e") continue;
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        if (trim(line.substr(0, eq)) == "seeker") {
+            std::string value = line.substr(eq + 1);
+            for (std::size_t i = 0; i < value.size(); ++i) {
+                if (value[i] == '#' || value[i] == ';') {
+                    value.resize(i);
+                    break;
                 }
             }
-            continue;
+            value = trim(value);
+            if (value.find('/') != std::string::npos ||
+                (value.size() >= 4 && value.compare(value.size() - 4, 4, ".ini") == 0)) {
+                return std::filesystem::path(value).stem().string();
+            }
+            return value;
         }
-        if (ch == '"') in_string = true;
-        ++pos;
     }
     return {};
 }

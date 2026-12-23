@@ -598,16 +598,21 @@ int main() {
     }
 
     // 校验 [anti-uav].guidance_mode 与 [e2e] 配置解析与非法值拦截。
-    const std::string fake_e2e_json = cleanup.seeker_dir + "/e2e_stub.json";
+    const std::string fake_e2e_ini = cleanup.seeker_dir + "/e2e_stub.ini";
     {
-        std::ofstream out(fake_e2e_json);
+        std::ofstream out(fake_e2e_ini);
+        out << "[e2e]\nseeker = aisheng-d75\n";
+    }
+    const std::string invalid_e2e_no_section = cleanup.seeker_dir + "/e2e_invalid.ini";
+    {
+        std::ofstream out(invalid_e2e_no_section);
         out << "{\"seeker\": \"aisheng-d75\"}\n";
     }
     const std::string valid_midcourse_e2e_extra =
-        "[anti-uav]\nguidance_mode = midcourse_e2e\n[e2e]\nconfig_file = " + fake_e2e_json + '\n';
+        "[anti-uav]\nguidance_mode = midcourse_e2e\n[e2e]\nconfig_file = " + fake_e2e_ini + '\n';
     if (!write_main(valid_midcourse_e2e_extra, tree_options) || !plane::core::load_config(path, config, &first) ||
         config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcourseE2e ||
-        config.e2e_config_file != fake_e2e_json) {
+        config.e2e_config_file != fake_e2e_ini) {
         return 78;
     }
     const std::string fake_terminal_dir = cleanup.seeker_dir + "/terminal_cfg";
@@ -643,17 +648,22 @@ int main() {
         return 85;
     }
     if (!write_profile(uav1)) return 86;
-    const std::string valid_e2e_extra = "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = " + fake_e2e_json +
+    const std::string valid_e2e_extra = "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = " + fake_e2e_ini +
                                         "\nauto_track_distance_m = 180.5\ntimeout_ms = 240000\n"
                                         "terminal_timeout_ms = 45000\noptical_loss_timeout_ms = 1500\n"
                                         "warmup_duration_ms = 1500\nv_max_m_s = 32.5\ngaze_assist_enable = false\n"
                                         "caged_pitch_deg = -45.0\n";
     if (!write_main(valid_e2e_extra, tree_options) || !plane::core::load_config(path, config, &first) ||
         config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::E2e ||
-        config.e2e_config_file != fake_e2e_json || config.e2e_auto_track_distance_m != 180.5 ||
+        config.e2e_config_file != fake_e2e_ini || config.e2e_auto_track_distance_m != 180.5 ||
         config.e2e_timeout_ms != 240000 || config.e2e_terminal_timeout_ms != 45000 ||
         config.e2e_optical_loss_timeout_ms != 1500 || config.e2e_warmup_duration_ms != 1500 ||
         config.e2e_v_max_m_s != 32.5 || config.e2e_gaze_assist_enable || config.e2e_caged_pitch_deg != -45.0) {
+        return 79;
+    }
+    if (!write_main("[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = " + invalid_e2e_no_section + '\n',
+                    tree_options) ||
+        plane::core::load_config(path, config, &first)) {
         return 79;
     }
     for (const auto* invalid_extra : {
@@ -677,7 +687,7 @@ int main() {
              "[e2e]\nv_max_m_s = 80.0\n",
              "[e2e]\ngaze_assist_enable = yes\n",
              "[e2e]\ncaged_pitch_deg = -100.0\n",
-             "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = /nonexistent/path/e2e.json\n",
+             "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = /nonexistent/path/e2e.ini\n",
              "[anti-uav]\nguidance_mode = e2e\n[e2e]\nconfig_file = /tmp\n",
              "[terminal_algorithm]\nseeker_type = strapdown\n",
              "[onboard_terminal]\nalgorithm_config_file = lib/terminal_strapdown.ini\n",

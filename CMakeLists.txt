@@ -352,7 +352,7 @@ if(BUILD_TESTING)
     GeographicLib::GeographicLib
     spdlog::spdlog
   )
-  add_test(NAME e2e_controller COMMAND e2e_controller_test "${PLANE_E2E_ALG_CONFIG_DIR}/e2e.json")
+  add_test(NAME e2e_controller COMMAND e2e_controller_test "${PLANE_E2E_ALG_CONFIG_DIR}/e2e.ini")
   set_tests_properties(e2e_controller PROPERTIES TIMEOUT 30 WORKING_DIRECTORY "${PLANE_PACKAGE_DIR}")
 
   add_executable(onboard_terminal_controller_test tests/unit/onboard_terminal_controller_test.cpp)
@@ -384,7 +384,7 @@ if(BUILD_TESTING)
     GeographicLib::GeographicLib
     spdlog::spdlog
   )
-  add_test(NAME anti_uav_reattack COMMAND anti_uav_reattack_test "${PLANE_E2E_ALG_CONFIG_DIR}/e2e.json")
+  add_test(NAME anti_uav_reattack COMMAND anti_uav_reattack_test "${PLANE_E2E_ALG_CONFIG_DIR}/e2e.ini")
   set_tests_properties(anti_uav_reattack PROPERTIES TIMEOUT 30 WORKING_DIRECTORY "${PLANE_PACKAGE_DIR}")
 endif()
 
