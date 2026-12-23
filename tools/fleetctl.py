@@ -139,6 +139,7 @@ class PlaneConfiguration:
     profile_path: str
     profile_text: str
     settings: tuple[tuple[str, str, str], ...]
+    jielian_mount_pitch_deg: float | None = None
 
     def get(self, section: str, key: str, fallback: str = "") -> str:
         for setting_section, setting_key, value in self.settings:
@@ -723,6 +724,115 @@ def parse_endpoints(text: str, simulator_host: str, flight_ports: Sequence[int])
     return EndpointSet(flight_urls=flight_urls, all_uris=all_uris)
 
 
+def format_mount_pitch_deg(angle: float) -> str:
+    text = f"{float(angle):.6f}".rstrip("0").rstrip(".")
+    return "0" if text in {"", "-0"} else text
+
+
+def parse_mount_pitch_deg(raw: str, source: str) -> float:
+    text = raw.strip()
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise FleetError(f"{source} 的 mount_pitch_deg 不是有效数字: {raw!r}") from exc
+    if not math.isfinite(value) or not 0.0 <= value <= 90.0:
+        raise FleetError(f"{source} 的 mount_pitch_deg 超出合法范围 [0, 90]: {raw!r}")
+    return value
+
+
+def read_jielian_mount_pitch_deg(bundle: Path, seeker_dir: str) -> float:
+    seeker_reference = f"{seeker_dir.rstrip('/')}/jielian_a2416a.ini"
+    seeker_file = bundle_config_file(bundle, seeker_reference, "deployment.seeker_config_dir")
+    seeker_parser = configparser.ConfigParser(
+        interpolation=None, delimiters=("=",), inline_comment_prefixes=("#", ";")
+    )
+    try:
+        seeker_parser.read_string(seeker_file.read_text(encoding="utf-8-sig"), source=str(seeker_file))
+    except (configparser.Error, OSError, UnicodeError) as exc:
+        raise FleetError(f"读取捷联导引头参数文件失败: {exc}") from exc
+    if not seeker_parser.has_section("seeker"):
+        raise FleetError(f"导引头参数文件 {seeker_reference} 缺少 [seeker] 章节")
+    if seeker_parser.items("seeker"):
+        raise FleetError(f"捷联导引头参数文件 {seeker_reference} 的 [seeker] 章节必须留空")
+    if not seeker_parser.has_section("optics"):
+        raise FleetError(f"导引头参数文件 {seeker_reference} 缺少 [optics] 章节")
+    for key in ("hfov_deg", "vfov_deg"):
+        if not seeker_parser.has_option("optics", key):
+            raise FleetError(f"导引头参数文件 {seeker_reference} 缺少 [optics].{key}")
+        try:
+            fov = float(seeker_parser.get("optics", key).strip())
+        except ValueError as exc:
+            raise FleetError(f"导引头参数文件 {seeker_reference} 的 [optics].{key} 无效") from exc
+        if not math.isfinite(fov) or fov <= 0.0:
+            raise FleetError(f"导引头参数文件 {seeker_reference} 的 [optics].{key} 必须为正数")
+    if not seeker_parser.has_section("mount") or not seeker_parser.has_option("mount", "mount_pitch_deg"):
+        raise FleetError(f"捷联导引头参数文件 {seeker_reference} 缺少 [mount].mount_pitch_deg")
+    return parse_mount_pitch_deg(seeker_parser.get("mount", "mount_pitch_deg"), seeker_reference)
+
+
+def configured_jielian_mount_pitch_deg(configurations: Sequence[PlaneConfiguration]) -> float | None:
+    angles = [
+        item.jielian_mount_pitch_deg
+        for item in configurations
+        if item.get("camera", "pod_model") == "jielian_a2416a" and item.jielian_mount_pitch_deg is not None
+    ]
+    if not angles:
+        return None
+    first = angles[0]
+    if any(abs(angle - first) > 1e-6 for angle in angles[1:]):
+        raise FleetError(f"所选捷联飞机的 mount_pitch_deg 不一致: {angles}")
+    return first
+
+
+def build_sitl_start_command(
+    base_command: str,
+    count: int,
+    *,
+    mount_pitch_deg: float | None = None,
+) -> str:
+    tokens = shlex.split(base_command)
+    aircraft_model = None
+    explicit_pitch = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--aircraft-model" and index + 1 < len(tokens):
+            aircraft_model = tokens[index + 1]
+            index += 2
+            continue
+        if token.startswith("--aircraft-model="):
+            aircraft_model = token.split("=", 1)[1]
+            index += 1
+            continue
+        if token == "--mount-pitch-deg" and index + 1 < len(tokens):
+            explicit_pitch = tokens[index + 1]
+            index += 2
+            continue
+        if token.startswith("--mount-pitch-deg="):
+            explicit_pitch = token.split("=", 1)[1]
+            index += 1
+            continue
+        index += 1
+
+    extra = ""
+    if mount_pitch_deg is not None:
+        validated = parse_mount_pitch_deg(str(mount_pitch_deg), "运行包 jielian_a2416a.ini")
+        if aircraft_model is not None and aircraft_model != "rocket_jielian_a2416a":
+            raise FleetError(
+                f"运行包使用捷联导引头 jielian_a2416a，但 SITL start_command 机型为 {aircraft_model}（应为 rocket_jielian_a2416a）"
+            )
+        if explicit_pitch is not None:
+            cmd_pitch = parse_mount_pitch_deg(explicit_pitch, "SITL start_command")
+            if abs(cmd_pitch - validated) > 1e-6:
+                raise FleetError(
+                    f"SITL start_command 中的 --mount-pitch-deg={explicit_pitch} 与运行包 jielian_a2416a.ini "
+                    f"的 mount_pitch_deg={format_mount_pitch_deg(validated)} 不一致"
+                )
+        else:
+            extra = f" --mount-pitch-deg {format_mount_pitch_deg(validated)}"
+    return f"{base_command}{extra} -n {count}"
+
+
 def start_simulator(
     config: FleetConfig,
     flight_ports: Sequence[int],
@@ -730,14 +840,19 @@ def start_simulator(
     run_dir: Path,
     *,
     start_count: int | None = None,
+    mount_pitch_deg: float | None = None,
 ) -> EndpointSet:
     sim = config.simulator
     ports = validate_flight_ports(flight_ports)
     count = len(ports) if start_count is None else start_count
     if count < len(ports):
         raise FleetError("SITL 启动实例数不得少于运行包中的飞控端口数")
-    command = f"cd {shlex.quote(sim.scenario_dir)} && {sim.start_command} -n {count}"
-    print(f"[sitl] 启动 {count} 架仿真飞机")
+    start_cmd = build_sitl_start_command(sim.start_command, count, mount_pitch_deg=mount_pitch_deg)
+    command = f"cd {shlex.quote(sim.scenario_dir)} && {start_cmd}"
+    if mount_pitch_deg is not None:
+        print(f"[sitl] 启动 {count} 架仿真飞机（捷联安装俯仰角={format_mount_pitch_deg(mount_pitch_deg)}°）")
+    else:
+        print(f"[sitl] 启动 {count} 架仿真飞机")
     rc, output = remote.stream(sim, command, label="sitl", timeout=config.startup_timeout_s)
     (run_dir / "sitl-start.log").write_text(output, encoding="utf-8")
     if rc != 0:
@@ -875,6 +990,53 @@ def configured_sitl_pod_status_forward_ports(configurations: Sequence[PlaneConfi
     return ports
 
 
+def check_sitl_jielian_mount_pitch(
+    config: FleetConfig, expected_pitch_deg: float, remote: RemoteExecutor
+) -> None:
+    scenario_runtime = f"/tmp/px4-scenarios/{Path(config.simulator.scenario_dir).name}"
+    probe = (
+        "python3 - " + shlex.quote(scenario_runtime) + " <<'PY_SITL_PITCH'\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "root = Path(sys.argv[1])\n"
+        "model_file = root / 'aircraft_model'\n"
+        "pitch_file = root / 'mount_pitch_deg'\n"
+        "manifest_file = root / 'generated/aircraft_1/rocket_jielian_a2416a/manifest.json'\n"
+        "model = model_file.read_text(encoding='utf-8').strip() if model_file.is_file() else ''\n"
+        "pitch = pitch_file.read_text(encoding='utf-8').strip() if pitch_file.is_file() else ''\n"
+        "if not pitch and manifest_file.is_file():\n"
+        "    data = json.loads(manifest_file.read_text(encoding='utf-8'))\n"
+        "    if 'mount_pitch_deg' in data:\n"
+        "        pitch = str(data['mount_pitch_deg'])\n"
+        "print(json.dumps({'aircraft_model': model, 'mount_pitch_deg': pitch}, ensure_ascii=False))\n"
+        "PY_SITL_PITCH"
+    )
+    output = remote.run(config.simulator, probe, timeout=15).stdout.strip()
+    try:
+        info = json.loads(output.splitlines()[-1]) if output else {}
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise FleetError(f"SITL 主机 {config.simulator.host} 无法解析当前捷联安装俯仰角状态: {output!r}") from exc
+    actual_model = str(info.get("aircraft_model", "")).strip()
+    expected_text = format_mount_pitch_deg(expected_pitch_deg)
+    restart_hint = f"./start.sh --aircraft-model rocket_jielian_a2416a --mount-pitch-deg {expected_text}"
+    if actual_model and actual_model != "rocket_jielian_a2416a":
+        raise FleetError(
+            f"SITL 主机 {config.simulator.host} 当前运行机型为 {actual_model}，与运行包捷联配置不匹配；请使用 `{restart_hint}` 重启 SITL"
+        )
+    raw_pitch = str(info.get("mount_pitch_deg", "")).strip()
+    if not raw_pitch:
+        raise FleetError(
+            f"SITL 主机 {config.simulator.host} 未记录当前捷联安装俯仰角（缺少 {scenario_runtime}/mount_pitch_deg）；"
+            f"运行包配置为 {expected_text}°，请使用 `{restart_hint}` 重启 SITL"
+        )
+    actual_pitch = parse_mount_pitch_deg(raw_pitch, f"SITL 主机 {config.simulator.host} 运行现场")
+    if abs(actual_pitch - expected_pitch_deg) > 1e-3:
+        raise FleetError(
+            f"SITL 主机 {config.simulator.host} 当前捷联安装俯仰角为 {format_mount_pitch_deg(actual_pitch)}°，"
+            f"与运行包 config/seekers/jielian_a2416a.ini 配置的 {expected_text}° 不一致；请使用 `{restart_hint}` 重启 SITL"
+        )
+
+
 def check_sitl_profile_listeners(
     config: FleetConfig, configurations: Sequence[PlaneConfiguration], remote: RemoteExecutor, *,
     check_camera: bool = True,
@@ -915,6 +1077,9 @@ def check_sitl_profile_listeners(
             problems.append(f"未监听预置吊舱 TCP 端口: {missing_tcp}")
     if problems:
         raise FleetError(f"SITL 主机 {config.simulator.host} " + "；".join(problems))
+    expected_pitch = configured_jielian_mount_pitch_deg(configurations) if check_camera else None
+    if expected_pitch is not None:
+        check_sitl_jielian_mount_pitch(config, expected_pitch, remote)
 
 
 def remote_ipv4_addresses(plane: Plane, remote: RemoteExecutor) -> set[str]:
@@ -1179,6 +1344,12 @@ def read_bundle_config(plane: Plane, remote: RemoteExecutor, bundle: Path) -> Pl
             raise FleetError(f"读取导引头参数文件失败: {exc}") from exc
         if not seeker_parser.has_section("seeker"):
             raise FleetError(f"导引头参数文件 {seeker_reference} 缺少 [seeker] 章节")
+    elif configuration.get("camera", "pod_model") == "jielian_a2416a":
+        seeker_dir = configuration.get("deployment", "seeker_config_dir").strip()
+        if not seeker_dir:
+            raise FleetError(f"运行包 {PLANE_CONFIG} 的 deployment.seeker_config_dir 缺失或为空")
+        jielian_pitch = read_jielian_mount_pitch_deg(bundle, seeker_dir)
+        configuration = dataclasses.replace(configuration, jielian_mount_pitch_deg=jielian_pitch)
     return configuration
 
 
@@ -2840,7 +3011,15 @@ def command_test(args: argparse.Namespace, config: FleetConfig, remote: RemoteEx
         endpoints = EndpointSet((), ())
         if flight_ports:
             stop_simulator(config, remote)
-            endpoints = start_simulator(config, flight_ports, remote, run_dir, start_count=len(planes))
+            jielian_pitch = configured_jielian_mount_pitch_deg(tuple(item.configuration for item in deployments))
+            endpoints = start_simulator(
+                config,
+                flight_ports,
+                remote,
+                run_dir,
+                start_count=len(planes),
+                mount_pitch_deg=jielian_pitch,
+            )
         for plane, deployment in zip(planes, deployments):
             deploy_plane_bundle(plane, deployment, remote)
             check_remote_dependencies(plane, remote)

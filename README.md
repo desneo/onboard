@@ -235,7 +235,7 @@ pgrep -a -x plane
 
 ### 导引头静态硬件参数（真源 `../common/config/seekers/*.ini`，随包 `config/seekers/<pod_model>.ini`）
 
-两轴平台式型号（`aisheng-d75`、`aisheng-d65`、`zhongke_d80`）在 `[seeker]` 节维护全部 9 项必填参数，供中制导算法 `initSeekerFromIni` 与机载两轴吊舱驱动共同读取；四款型号均在 `[optics]` 节维护全视场角参数（`aisheng-d75` 与 `aisheng-d65` 广角 `38.0°×22.0°` / 长焦 `12.7°×7.0°`，`zhongke_d80` `7.03°×3.95°`，`jielian_a2416a` `37.0°×21.0°`）。捷联 `jielian_a2416a` 为固定光轴（`[seeker]` 节留空），运行期不要求读取导引头 INI 文件。
+两轴平台式型号（`aisheng-d75`、`aisheng-d65`、`zhongke_d80`）在 `[seeker]` 节维护全部 9 项必填参数，供中制导算法 `initSeekerFromIni` 与机载两轴吊舱驱动共同读取；四款型号均在 `[optics]` 节维护全视场角参数（`aisheng-d75` 与 `aisheng-d65` 广角 `38.0°×22.0°` / 长焦 `12.7°×7.0°`，`zhongke_d80` `7.03°×3.95°`，`jielian_a2416a` `37.0°×21.0°`）。捷联 `jielian_a2416a` 为固定光轴（`[seeker]` 节留空），并在 `[mount]` 节通过 `mount_pitch_deg` 维护相对机体 FLU 坐标系的安装俯仰角（范围 `[0, 90]` 度，`0°` 水平朝前 `+X`，`90°` 竖直朝上 `+Z`），供 `e2e_alg` 与 `fleetctl` 联动 SITL 启动保持一致。
 
 | `[seeker]` 参数 | `aisheng-d75.ini` | `aisheng-d65.ini` | `zhongke_d80.ini` | 说明 |
 | --- | --- | --- | --- | --- |

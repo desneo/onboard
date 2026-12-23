@@ -517,6 +517,94 @@ class FleetCtlTest(unittest.TestCase):
         self.assertEqual(dict(jielian.items("seeker")), {})
         self.assertEqual(jielian.getfloat("optics", "hfov_deg"), 37.0)
         self.assertEqual(jielian.getfloat("optics", "vfov_deg"), 21.0)
+        self.assertTrue(jielian.has_section("mount"))
+        mount_pitch = jielian.getfloat("mount", "mount_pitch_deg")
+        self.assertGreaterEqual(mount_pitch, 0.0)
+        self.assertLessEqual(mount_pitch, 90.0)
+
+    def test_jielian_mount_pitch_read_start_and_reuse_verification(self):
+        config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+        jielian_sim = dataclasses.replace(
+            config.simulator,
+            start_command="./start.sh --aircraft-model rocket_jielian_a2416a",
+        )
+        jielian_config = dataclasses.replace(config, simulator=jielian_sim)
+        plane = config.planes[0]
+
+        with tempfile.TemporaryDirectory(prefix="fleet jielian pitch ") as directory:
+            bundle = self.write_bundle(directory, plane)
+            seeker_ini = bundle / "config/seekers/jielian_a2416a.ini"
+            remote = self.local_remote([plane.host])
+
+            seeker_ini.write_text("[seeker]\n[optics]\nhfov_deg = 37.0\nvfov_deg = 21.0\n[mount]\nmount_pitch_deg = 45.0\n", encoding="utf-8")
+            loaded = fleetctl.read_bundle_config(plane, remote, bundle)
+            self.assertEqual(loaded.jielian_mount_pitch_deg, 45.0)
+
+            for bad_content, pattern in (
+                ("[seeker]\n[optics]\nhfov_deg = 37.0\nvfov_deg = 21.0\n", "缺少 \\[mount\\]\\.mount_pitch_deg"),
+                ("[seeker]\n[optics]\nhfov_deg = 37.0\nvfov_deg = 21.0\n[mount]\nmount_pitch_deg = -1\n", "超出合法范围"),
+                ("[seeker]\n[optics]\nhfov_deg = 37.0\nvfov_deg = 21.0\n[mount]\nmount_pitch_deg = 95\n", "超出合法范围"),
+                ("[seeker]\n[optics]\nhfov_deg = 37.0\nvfov_deg = 21.0\n[mount]\nmount_pitch_deg = abc\n", "不是有效数字"),
+            ):
+                seeker_ini.write_text(bad_content, encoding="utf-8")
+                with self.assertRaisesRegex(fleetctl.FleetError, pattern):
+                    fleetctl.read_bundle_config(plane, remote, bundle)
+
+            # start_simulator 自动附带 --mount-pitch-deg
+            sim_remote = Mock()
+            sim_remote.stream.return_value = (0, "udpout://192.168.1.56:14580\n")
+            sim_remote.run.return_value = Mock(stdout="UNCONN 0 0 0.0.0.0:14580 0.0.0.0:*\n")
+            fleetctl.start_simulator(
+                jielian_config, (14580,), sim_remote, Path(directory), start_count=1, mount_pitch_deg=45.0
+            )
+            self.assertIn("--mount-pitch-deg 45 -n 1", sim_remote.stream.call_args.args[1])
+
+            # 机型不匹配或显式角度冲突直接拒绝
+            with self.assertRaisesRegex(fleetctl.FleetError, "应为 rocket_jielian_a2416a"):
+                fleetctl.start_simulator(
+                    config, (14580,), sim_remote, Path(directory), start_count=1, mount_pitch_deg=45.0
+                )
+            conflict_config = dataclasses.replace(
+                jielian_config,
+                simulator=dataclasses.replace(
+                    jielian_sim,
+                    start_command="./start.sh --aircraft-model rocket_jielian_a2416a --mount-pitch-deg 90",
+                ),
+            )
+            with self.assertRaisesRegex(fleetctl.FleetError, "不一致"):
+                fleetctl.start_simulator(
+                    conflict_config, (14580,), sim_remote, Path(directory), start_count=1, mount_pitch_deg=45.0
+                )
+
+            # 复用既有 SITL 核对运行中角度一致性
+            profile = (
+                f"[{plane.plane_id}]\nboard_ip = {plane.host}\nfc_url = udpout://192.168.1.56:14580\n"
+                "pod_model = jielian_a2416a\npod_control_url = tcp://192.168.1.56:8001\n"
+                "pod_status_forward_enabled = true\npod_status_forward_url = udp://192.168.1.56:9000\n"
+            )
+            cfg_45 = dataclasses.replace(self.configuration(plane, profile=profile), jielian_mount_pitch_deg=45.0)
+            check_remote = Mock()
+
+            def fake_run(_sim, command, **_kwargs):
+                if command == "ss -uln":
+                    return Mock(stdout="UNCONN 0 0 0.0.0.0:14580 0.0.0.0:*\nUNCONN 0 0 0.0.0.0:9000 0.0.0.0:*\n")
+                if command == "ss -tln":
+                    return Mock(stdout="LISTEN 0 128 0.0.0.0:8001 0.0.0.0:*\n")
+                return Mock(stdout='{"aircraft_model": "rocket_jielian_a2416a", "mount_pitch_deg": "45"}\n')
+
+            check_remote.run.side_effect = fake_run
+            fleetctl.check_sitl_profile_listeners(jielian_config, (cfg_45,), check_remote)
+
+            def fake_run_mismatch(_sim, command, **_kwargs):
+                if command == "ss -uln":
+                    return Mock(stdout="UNCONN 0 0 0.0.0.0:14580 0.0.0.0:*\nUNCONN 0 0 0.0.0.0:9000 0.0.0.0:*\n")
+                if command == "ss -tln":
+                    return Mock(stdout="LISTEN 0 128 0.0.0.0:8001 0.0.0.0:*\n")
+                return Mock(stdout='{"aircraft_model": "rocket_jielian_a2416a", "mount_pitch_deg": "90.0"}\n')
+
+            check_remote.run.side_effect = fake_run_mismatch
+            with self.assertRaisesRegex(fleetctl.FleetError, "与运行包 config/seekers/jielian_a2416a.ini 配置的 45° 不一致"):
+                fleetctl.check_sitl_profile_listeners(jielian_config, (cfg_45,), check_remote)
 
     def test_ensure_bundle_runs_package_dependency_check_before_returning(self):
         plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
@@ -1749,7 +1837,7 @@ class FleetCtlTest(unittest.TestCase):
             endpoints = fleetctl.EndpointSet(("udpout://192.168.1.56:14580",), ("udpout://192.168.1.56:14580",))
             ok_result = [fleetctl.PlaneResult(plane_id=plane.plane_id, host=plane.host, process_running=True, flight_connected=True)]
 
-            def fake_start_simulator(_config, _ports, _remote, run_dir, start_count=None):
+            def fake_start_simulator(_config, _ports, _remote, run_dir, start_count=None, mount_pitch_deg=None):
                 (run_dir / "endpoints.json").write_text(
                     json.dumps({"flight_urls": list(endpoints.flight_urls), "all_uris": list(endpoints.all_uris)}),
                     encoding="utf-8",
