@@ -1087,7 +1087,7 @@ class FleetCtlTest(unittest.TestCase):
                 if use_sitl:
                     stop_simulator.assert_called_once()
                     self.assertEqual(start_simulator.call_args.args[1], [14581])
-                    self.assertEqual(start_simulator.call_args.kwargs["start_count"], 2)
+                    self.assertEqual(start_simulator.call_args.kwargs["aircraft_ids"], (2,))
                 else:
                     stop_simulator.assert_not_called()
                     start_simulator.assert_not_called()
@@ -1840,7 +1840,9 @@ class FleetCtlTest(unittest.TestCase):
             endpoints = fleetctl.EndpointSet(("udpout://192.168.1.56:14580",), ("udpout://192.168.1.56:14580",))
             ok_result = [fleetctl.PlaneResult(plane_id=plane.plane_id, host=plane.host, process_running=True, flight_connected=True)]
 
-            def fake_start_simulator(_config, _ports, _remote, run_dir, start_count=None, mount_pitch_deg=None):
+            def fake_start_simulator(
+                _config, _ports, _remote, run_dir, start_count=None, aircraft_ids=None, mount_pitch_deg=None
+            ):
                 (run_dir / "endpoints.json").write_text(
                     json.dumps({"flight_urls": list(endpoints.flight_urls), "all_uris": list(endpoints.all_uris)}),
                     encoding="utf-8",
@@ -1967,6 +1969,109 @@ class FleetCtlTest(unittest.TestCase):
         args = module.build_parser().parse_args(["start", "--station", "192.168.1.100:7790"])
         self.assertEqual(args.model, "xiaobianfu")
         self.assertEqual(args.speed, 10.0)
+
+    def test_planes_selection_and_sitl_aircraft_ids_start_command(self):
+        config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+        parser = fleetctl.build_parser()
+
+        # --planes 支持单机与多机子集，并与 --count 互斥
+        single_args = parser.parse_args(["test", "--planes", "uav2"])
+        self.assertEqual(
+            [plane.plane_id for plane in fleetctl.selected_planes_from_args(config, single_args)],
+            ["uav2"],
+        )
+        subset_args = parser.parse_args(["preflight", "--planes", "uav2,uav4"])
+        self.assertEqual(
+            [plane.plane_id for plane in fleetctl.selected_planes_from_args(config, subset_args)],
+            ["uav2", "uav4"],
+        )
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["test", "--count", "1", "--planes", "uav2"])
+
+        for bad_planes in ("", ",uav2", "uav2,", "uav2,,uav3", "uav2,uav2", "uav9"):
+            with self.subTest(bad_planes=bad_planes), self.assertRaises(fleetctl.FleetError):
+                args = parser.parse_args(["preflight", "--planes", bad_planes])
+                fleetctl.selected_planes_from_args(config, args)
+
+        # 端口到 SITL 编号推导（14580..14589 与 14280..14289）
+        self.assertEqual(fleetctl.sitl_aircraft_ids_from_ports((14580,)), (1,))
+        self.assertEqual(fleetctl.sitl_aircraft_ids_from_ports((14581,)), (2,))
+        self.assertEqual(fleetctl.sitl_aircraft_ids_from_ports((14281,)), (2,))
+        self.assertEqual(fleetctl.sitl_aircraft_ids_from_ports((14583, 14581)), (2, 4))
+        with self.assertRaisesRegex(fleetctl.FleetError, "重复"):
+            fleetctl.sitl_aircraft_ids_from_ports((14581, 14281))
+        with self.assertRaisesRegex(fleetctl.FleetError, "推导"):
+            fleetctl.sitl_aircraft_ids_from_ports((15000,))
+
+        # 连续 1..k 保留 -n k；非连续/单启 2 号机生成 --aircraft-ids
+        base_jielian = "./start.sh --aircraft-model rocket_jielian_a2416a"
+        self.assertEqual(
+            fleetctl.build_sitl_start_command(base_jielian, aircraft_ids=(1,), mount_pitch_deg=45.0),
+            f"{base_jielian} --mount-pitch-deg 45 -n 1",
+        )
+        self.assertEqual(
+            fleetctl.build_sitl_start_command(base_jielian, aircraft_ids=(1, 2), mount_pitch_deg=45.0),
+            f"{base_jielian} --mount-pitch-deg 45 -n 2",
+        )
+        self.assertEqual(
+            fleetctl.build_sitl_start_command(base_jielian, aircraft_ids=(2,), mount_pitch_deg=45.0),
+            f"{base_jielian} --mount-pitch-deg 45 --aircraft-ids 2",
+        )
+        self.assertEqual(
+            fleetctl.build_sitl_start_command(base_jielian, aircraft_ids=(4, 2), mount_pitch_deg=45.0),
+            f"{base_jielian} --mount-pitch-deg 45 --aircraft-ids 2,4",
+        )
+        with self.assertRaisesRegex(fleetctl.FleetError, "不得预写"):
+            fleetctl.build_sitl_start_command(f"{base_jielian} -n 2", aircraft_ids=(2,))
+
+    def test_single_plane_uav2_start_simulator_and_handover_fixture_use_aircraft_2(self):
+        config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+        jielian_sim = dataclasses.replace(
+            config.simulator, start_command="./start.sh --aircraft-model rocket_jielian_a2416a"
+        )
+        jielian_config = dataclasses.replace(config, simulator=jielian_sim)
+        with tempfile.TemporaryDirectory(prefix="fleet uav2 ") as directory:
+            sim_remote = Mock()
+            sim_remote.stream.return_value = (0, "udpout://192.168.1.56:14581\n")
+            sim_remote.run.return_value = Mock(stdout="UNCONN 0 0 0.0.0.0:14581 0.0.0.0:*\n")
+            fleetctl.start_simulator(
+                jielian_config, (14581,), sim_remote, Path(directory), aircraft_ids=(2,), mount_pitch_deg=45.0
+            )
+            self.assertIn("--mount-pitch-deg 45 --aircraft-ids 2", sim_remote.stream.call_args.args[1])
+
+            # 复用既有 SITL 时俯仰角报错提示带 --aircraft-ids 2，且探测脚本不再写死 aircraft_1
+            reuse_remote = Mock()
+            reuse_remote.run.return_value = Mock(
+                stdout='{"aircraft_model": "rocket_jielian_a2416a", "mount_pitch_deg": "90"}\n'
+            )
+            with self.assertRaisesRegex(fleetctl.FleetError, "--aircraft-ids 2"):
+                fleetctl.check_sitl_jielian_mount_pitch(jielian_config, 45.0, reuse_remote, aircraft_ids=(2,))
+            self.assertIn("generated/aircraft_*/rocket_jielian_a2416a/manifest.json", reuse_remote.run.call_args.args[1])
+
+            # 2 号机交班夹具使用 rootfs_2、PX4_SIM_INSTANCE=1 与 bridge_2.log
+            fixture_remote = Mock()
+            fixture_remote.run.side_effect = [
+                Mock(stdout=""),  # mkdir
+                Mock(stdout="geo_32_217857_119_105878\n/assets\n12345\n"),  # discovery (existing radar)
+                Mock(stdout=""),  # px4-dyt_tg_sim start
+                Mock(stdout=""),  # stop scenario control
+                Mock(stdout=""),  # px4-dyt_tg_sim stop
+                Mock(stdout=""),  # radar log
+                Mock(stdout="bridge2"),  # bridge_2.log
+            ]
+            fixture = fleetctl.prepare_sitl_handover_fixture(
+                jielian_config, fixture_remote, "run-uav2", aircraft_id=2
+            )
+            self.assertEqual(fixture.aircraft_id, 2)
+            start_script = fixture_remote.run.call_args_list[2].args[1]
+            self.assertIn("rootfs_2", start_script)
+            self.assertIn("PX4_SIM_INSTANCE=1", start_script)
+            fleetctl.stop_sitl_handover_fixture(jielian_config, fixture, fixture_remote, Path(directory))
+            stop_script = fixture_remote.run.call_args_list[4].args[1]
+            bridge_script = fixture_remote.run.call_args_list[6].args[1]
+            self.assertIn("rootfs_2", stop_script)
+            self.assertIn("PX4_SIM_INSTANCE=1", stop_script)
+            self.assertIn("bridge_2.log", bridge_script)
 
 
 if __name__ == "__main__":

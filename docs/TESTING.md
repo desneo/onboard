@@ -21,7 +21,7 @@
 
 ### 2.1 PX4 SITL 环境
 
-SITL 测试使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.168.1.56`）和 `simulator.scenario_dir`。场景的 `start.sh` 以 `-n` 指定飞机数量，并输出逐机飞控、吊舱视频流和控制端口；捷联机型 `rocket_jielian_a2416a` 另支持 `--mount-pitch-deg <度>`（范围 `[0, 90]`，`0°` 水平朝前 `+X`，`90°` 竖直朝上 `+Z`，默认取模型 `parameters.ini` 的 `90°`）。`fleetctl.py` 针对捷联预置启动 SITL 时自动读取运行包 `config/seekers/jielian_a2416a.ini` 的 `[mount].mount_pitch_deg` 并附带 `--mount-pitch-deg` 传参；复用既有 SITL 时自动核对远端实际运行角度与运行包配置一致，不一致则报错阻止误测。
+SITL 测试使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.168.1.56`）和 `simulator.scenario_dir`。场景的 `start.sh`（含 `--simulink` CJ 模式）支持 `-n <架数>` 连续启动 `1..N` 号机，也支持 `--aircraft-ids <编号列表>`（逗号分隔的 `1～10` 正整数，如 `--aircraft-ids 2` 或 `--aircraft-ids 2,4`，与 `-n/--count` 互斥）按编号单独或子集启动对应 PX4 实例（`instance = aircraft_id - 1`）、飞控/吊舱控制/转发端口及 RTSP 流，不占用未选编号的实例锁和端口；捷联机型 `rocket_jielian_a2416a` 另支持 `--mount-pitch-deg <度>`（范围 `[0, 90]`，`0°` 水平朝前 `+X`，`90°` 竖直朝上 `+Z`，默认取模型 `parameters.ini` 的 `90°`）。`fleetctl.py` 启动 SITL 时按选中飞机的飞控端口自动推导启动编号（非从 `1` 连续时自动传 `--aircraft-ids`），针对捷联预置自动读取运行包 `config/seekers/jielian_a2416a.ini` 的 `[mount].mount_pitch_deg` 并附带 `--mount-pitch-deg` 传参；复用既有 SITL 时自动核对远端实际运行角度与运行包配置一致，不一致则报错阻止误测。
 飞控 UDP 端口以本次运行包内预置为准，主机使用清单中的仿真主机；启动前检查对应端口实际监听，启动后验证实际飞控连接和遥测。
 当需要进行 SITL 验证但仿真环境处于被占用状态（如端口或会话被占、残留进程、导引头型号不匹配或状态不可用）时，默认允许按 `tests/fleet.ini` 的 `stop_command` 与目标机型对应的 `start_command` 自动全量重启 SITL 环境以完成测试（除非用户明确要求复用当前 SITL 现场）；重启后仍须核对目标端口监听、飞控连接与实际遥测。
 在 `192.168.1.56` 仿真环境中开展涉及靶机的 SITL 测试时，除非测试场景明确指定其他型号或速度，默认使用小蝙蝠靶机（`xiaobianfu`）并以 `10 m/s` 速度运行（中制导算法共享配置 `lib/midcourse_algorithm.ini` 默认水平速度上限 `max_horizontal_speed_m_s = 20.0`，靶机速度过高会导致中制导阶段难以追赶并稳定进入交班窗口）。
@@ -37,7 +37,7 @@ SITL 测试使用 `tests/fleet.ini` 的 `simulator.host`（当前为 `192.168.1.
 执行约束：
 
 - 用户要求启动或验证多架飞机时，必须使用 `python3 tools/fleetctl.py`，不得临时拼接远端命令绕过预检。
-- `fleetctl.py` 默认读取 `tests/fleet.ini`，可通过全局选项 `--config <路径>` 指定清单，只使用清单声明的板卡。
+- `fleetctl.py` 默认读取 `tests/fleet.ini`，可通过全局选项 `--config <路径>` 指定清单，只使用清单声明的板卡；各子命令均支持 `--count <架数>`（按清单顺序取前 N 架）或 `--planes <ID列表>`（逗号分隔指定单机或子集，如 `--planes uav2` 或 `--planes uav2,uav4`，二者互斥）。
 - `fleetctl.py` 默认将验收报告与原始日志输出至 `/tmp/onboard_logs/fleet/<run_id>/`（可通过全局选项 `--log-dir <路径>` 覆盖）；单机部署暂存目录在 `/tmp` 下自动创建并在同步完成后即时回收，不向源码工作区写入临时日志或运行包副本。
 - 对已安装自启服务的板卡，执行 `sudo systemctl disable --now plane.service` 后再运行 `fleetctl` 的部署与启停测试。
 - 请求数量超过清单声明数量时，只报告环境不足，不启动部分 SITL 或机载程序。

@@ -404,8 +404,44 @@ def sanitize_output(text: str) -> str:
     return ANSI_RE.sub("", text or "")
 
 
-def selected_planes(config: FleetConfig, count: int) -> tuple[Plane, ...]:
-    if count <= 0:
+def parse_plane_ids(raw: str) -> tuple[str, ...]:
+    text = raw.strip()
+    if not text or text.startswith(",") or text.endswith(",") or ",," in text:
+        raise FleetError(f"--planes 格式无效: {raw!r}（示例：uav2 或 uav2,uav4）")
+    items = [item.strip() for item in text.split(",")]
+    if any(not item or re.search(r"\s", item) for item in items):
+        raise FleetError(f"--planes 格式无效: {raw!r}（示例：uav2 或 uav2,uav4）")
+    duplicates = [item for item, count in Counter(items).items() if count > 1]
+    if duplicates:
+        raise FleetError(f"--planes 包含重复飞机 ID: {', '.join(duplicates)}")
+    return tuple(items)
+
+
+def selected_planes(
+    config: FleetConfig,
+    count: int | None = None,
+    *,
+    plane_ids: Sequence[str] | None = None,
+) -> tuple[Plane, ...]:
+    if plane_ids is not None:
+        if count is not None:
+            raise FleetError("--count 与 --planes 不能同时使用")
+        requested = tuple(plane_ids)
+        if not requested:
+            raise FleetError("--planes 不能为空")
+        duplicates = [item for item, total in Counter(requested).items() if total > 1]
+        if duplicates:
+            raise FleetError(f"--planes 包含重复飞机 ID: {', '.join(duplicates)}")
+        by_id = {plane.plane_id: plane for plane in config.planes}
+        missing = [plane_id for plane_id in requested if plane_id not in by_id]
+        if missing:
+            declared = ", ".join(f"{plane.plane_id}({plane.host})" for plane in config.planes)
+            raise FleetError(
+                f"环境不满足：请求的飞机未在所选测试清单中声明: {', '.join(missing)}。\n"
+                f"已声明: {declared}\n本次不会启动 SITL 或机载程序。"
+            )
+        return tuple(by_id[plane_id] for plane_id in requested)
+    if count is None or count <= 0:
         raise FleetError("飞机数量必须大于 0")
     if count > len(config.planes):
         declared = ", ".join(f"{plane.plane_id}({plane.host})" for plane in config.planes)
@@ -414,6 +450,16 @@ def selected_planes(config: FleetConfig, count: int) -> tuple[Plane, ...]:
             f"已声明: {declared}\n本次不会启动 SITL 或机载程序。"
         )
     return config.planes[:count]
+
+
+def selected_planes_from_args(config: FleetConfig, args: argparse.Namespace) -> tuple[Plane, ...]:
+    raw_planes = getattr(args, "planes", None)
+    count = getattr(args, "count", None)
+    if raw_planes is not None:
+        if count is not None:
+            raise FleetError("--count 与 --planes 不能同时使用")
+        return selected_planes(config, plane_ids=parse_plane_ids(raw_planes))
+    return selected_planes(config, count)
 
 
 def require_local_commands(commands: Iterable[str]) -> None:
@@ -675,6 +721,28 @@ def sitl_remote_port(uri: str) -> int | None:
     return None
 
 
+def sitl_aircraft_id_from_port(port: int) -> int | None:
+    for low, high in SITL_REMOTE_PORT_RANGES:
+        if low <= port <= high:
+            return (port - low) + 1
+    return None
+
+
+def sitl_aircraft_ids_from_ports(flight_ports: Sequence[int]) -> tuple[int, ...]:
+    ports = validate_flight_ports(flight_ports)
+    ids: list[int] = []
+    for port in ports:
+        aircraft_id = sitl_aircraft_id_from_port(port)
+        if aircraft_id is None:
+            raise FleetError(
+                f"无法从飞控端口 {port} 推导 SITL 飞机编号（需位于 14580～14589 或 14280～14289）"
+            )
+        ids.append(aircraft_id)
+    if len(set(ids)) != len(ids):
+        raise FleetError(f"所选飞机预置的飞控端口映射到重复的 SITL 飞机编号: {ids}")
+    return tuple(sorted(ids))
+
+
 def pod_status_forward_endpoint(url: str) -> tuple[str, str, int]:
     scheme, separator, address = url.partition("://")
     host_or_device, number_separator, number_text = address.rpartition(":")
@@ -786,8 +854,9 @@ def configured_jielian_mount_pitch_deg(configurations: Sequence[PlaneConfigurati
 
 def build_sitl_start_command(
     base_command: str,
-    count: int,
+    count: int | None = None,
     *,
+    aircraft_ids: Sequence[int] | None = None,
     mount_pitch_deg: float | None = None,
 ) -> str:
     tokens = shlex.split(base_command)
@@ -796,6 +865,8 @@ def build_sitl_start_command(
     index = 0
     while index < len(tokens):
         token = tokens[index]
+        if token in {"-n", "--count", "--aircraft-ids"} or token.startswith(("--count=", "--aircraft-ids=")):
+            raise FleetError(f"SITL start_command 不得预写飞机数量或编号参数: {token}")
         if token == "--aircraft-model" and index + 1 < len(tokens):
             aircraft_model = tokens[index + 1]
             index += 2
@@ -830,7 +901,22 @@ def build_sitl_start_command(
                 )
         else:
             extra = f" --mount-pitch-deg {format_mount_pitch_deg(validated)}"
-    return f"{base_command}{extra} -n {count}"
+
+    if aircraft_ids is not None:
+        if count is not None:
+            raise FleetError("build_sitl_start_command 不能同时指定 count 与 aircraft_ids")
+        normalized = tuple(sorted(int(item) for item in aircraft_ids))
+        if not normalized or len(set(normalized)) != len(normalized) or any(not 1 <= item <= 10 for item in normalized):
+            raise FleetError(f"SITL 飞机编号集合无效: {aircraft_ids}")
+        if normalized == tuple(range(1, len(normalized) + 1)):
+            selection = f"-n {len(normalized)}"
+        else:
+            selection = "--aircraft-ids " + ",".join(str(item) for item in normalized)
+    else:
+        if count is None or not 1 <= count <= 10:
+            raise FleetError(f"SITL 启动实例数无效: {count}")
+        selection = f"-n {count}"
+    return f"{base_command}{extra} {selection}"
 
 
 def start_simulator(
@@ -840,19 +926,36 @@ def start_simulator(
     run_dir: Path,
     *,
     start_count: int | None = None,
+    aircraft_ids: Sequence[int] | None = None,
     mount_pitch_deg: float | None = None,
 ) -> EndpointSet:
     sim = config.simulator
     ports = validate_flight_ports(flight_ports)
-    count = len(ports) if start_count is None else start_count
-    if count < len(ports):
-        raise FleetError("SITL 启动实例数不得少于运行包中的飞控端口数")
-    start_cmd = build_sitl_start_command(sim.start_command, count, mount_pitch_deg=mount_pitch_deg)
-    command = f"cd {shlex.quote(sim.scenario_dir)} && {start_cmd}"
-    if mount_pitch_deg is not None:
-        print(f"[sitl] 启动 {count} 架仿真飞机（捷联安装俯仰角={format_mount_pitch_deg(mount_pitch_deg)}°）")
+    if aircraft_ids is not None:
+        normalized_ids = tuple(sorted(int(item) for item in aircraft_ids))
+        if len(normalized_ids) < len(ports):
+            raise FleetError("SITL 启动实例数不得少于运行包中的飞控端口数")
+        start_cmd = build_sitl_start_command(
+            sim.start_command, aircraft_ids=normalized_ids, mount_pitch_deg=mount_pitch_deg
+        )
+        ids_label = ",".join(str(item) for item in normalized_ids)
+        if mount_pitch_deg is not None:
+            print(
+                f"[sitl] 启动 {len(normalized_ids)} 架仿真飞机（编号：{ids_label}，"
+                f"捷联安装俯仰角={format_mount_pitch_deg(mount_pitch_deg)}°）"
+            )
+        else:
+            print(f"[sitl] 启动 {len(normalized_ids)} 架仿真飞机（编号：{ids_label}）")
     else:
-        print(f"[sitl] 启动 {count} 架仿真飞机")
+        count = len(ports) if start_count is None else start_count
+        if count < len(ports):
+            raise FleetError("SITL 启动实例数不得少于运行包中的飞控端口数")
+        start_cmd = build_sitl_start_command(sim.start_command, count, mount_pitch_deg=mount_pitch_deg)
+        if mount_pitch_deg is not None:
+            print(f"[sitl] 启动 {count} 架仿真飞机（捷联安装俯仰角={format_mount_pitch_deg(mount_pitch_deg)}°）")
+        else:
+            print(f"[sitl] 启动 {count} 架仿真飞机")
+    command = f"cd {shlex.quote(sim.scenario_dir)} && {start_cmd}"
     rc, output = remote.stream(sim, command, label="sitl", timeout=config.startup_timeout_s)
     (run_dir / "sitl-start.log").write_text(output, encoding="utf-8")
     if rc != 0:
@@ -991,7 +1094,11 @@ def configured_sitl_pod_status_forward_ports(configurations: Sequence[PlaneConfi
 
 
 def check_sitl_jielian_mount_pitch(
-    config: FleetConfig, expected_pitch_deg: float, remote: RemoteExecutor
+    config: FleetConfig,
+    expected_pitch_deg: float,
+    remote: RemoteExecutor,
+    *,
+    aircraft_ids: Sequence[int] | None = None,
 ) -> None:
     scenario_runtime = f"/tmp/px4-scenarios/{Path(config.simulator.scenario_dir).name}"
     probe = (
@@ -1001,13 +1108,14 @@ def check_sitl_jielian_mount_pitch(
         "root = Path(sys.argv[1])\n"
         "model_file = root / 'aircraft_model'\n"
         "pitch_file = root / 'mount_pitch_deg'\n"
-        "manifest_file = root / 'generated/aircraft_1/rocket_jielian_a2416a/manifest.json'\n"
         "model = model_file.read_text(encoding='utf-8').strip() if model_file.is_file() else ''\n"
         "pitch = pitch_file.read_text(encoding='utf-8').strip() if pitch_file.is_file() else ''\n"
-        "if not pitch and manifest_file.is_file():\n"
-        "    data = json.loads(manifest_file.read_text(encoding='utf-8'))\n"
-        "    if 'mount_pitch_deg' in data:\n"
-        "        pitch = str(data['mount_pitch_deg'])\n"
+        "if not pitch:\n"
+        "    for manifest_file in sorted(root.glob('generated/aircraft_*/rocket_jielian_a2416a/manifest.json')):\n"
+        "        data = json.loads(manifest_file.read_text(encoding='utf-8'))\n"
+        "        if 'mount_pitch_deg' in data:\n"
+        "            pitch = str(data['mount_pitch_deg'])\n"
+        "            break\n"
         "print(json.dumps({'aircraft_model': model, 'mount_pitch_deg': pitch}, ensure_ascii=False))\n"
         "PY_SITL_PITCH"
     )
@@ -1018,7 +1126,12 @@ def check_sitl_jielian_mount_pitch(
         raise FleetError(f"SITL 主机 {config.simulator.host} 无法解析当前捷联安装俯仰角状态: {output!r}") from exc
     actual_model = str(info.get("aircraft_model", "")).strip()
     expected_text = format_mount_pitch_deg(expected_pitch_deg)
-    restart_hint = f"./start.sh --aircraft-model rocket_jielian_a2416a --mount-pitch-deg {expected_text}"
+    selection_hint = ""
+    if aircraft_ids:
+        normalized_ids = tuple(sorted(int(item) for item in aircraft_ids))
+        if normalized_ids != tuple(range(1, len(normalized_ids) + 1)):
+            selection_hint = " --aircraft-ids " + ",".join(str(item) for item in normalized_ids)
+    restart_hint = f"./start.sh --aircraft-model rocket_jielian_a2416a --mount-pitch-deg {expected_text}{selection_hint}"
     if actual_model and actual_model != "rocket_jielian_a2416a":
         raise FleetError(
             f"SITL 主机 {config.simulator.host} 当前运行机型为 {actual_model}，与运行包捷联配置不匹配；请使用 `{restart_hint}` 重启 SITL"
@@ -1079,7 +1192,8 @@ def check_sitl_profile_listeners(
         raise FleetError(f"SITL 主机 {config.simulator.host} " + "；".join(problems))
     expected_pitch = configured_jielian_mount_pitch_deg(configurations) if check_camera else None
     if expected_pitch is not None:
-        check_sitl_jielian_mount_pitch(config, expected_pitch, remote)
+        aircraft_ids = sitl_aircraft_ids_from_ports(flight_ports) if flight_ports else None
+        check_sitl_jielian_mount_pitch(config, expected_pitch, remote, aircraft_ids=aircraft_ids)
 
 
 def remote_ipv4_addresses(plane: Plane, remote: RemoteExecutor) -> set[str]:
@@ -1598,7 +1712,7 @@ def write_report(
 
 
 def command_preflight(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
-    planes = selected_planes(config, args.count)
+    planes = selected_planes_from_args(config, args)
     preflight(config, planes, remote)
     problems = bundle_problems(ROOT / "output" / "plane")
     if problems:
@@ -1615,9 +1729,9 @@ def presence_event_counts(text: str, peer_id: str) -> tuple[int, int]:
 
 
 def command_test_presence(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
-    planes = selected_planes(config, args.count)
+    planes = selected_planes_from_args(config, args)
     if len(planes) != 2:
-        raise FleetError("test-presence 当前要求 --count 2")
+        raise FleetError("test-presence 当前要求选中 2 架飞机（例如 --count 2 或 --planes uav1,uav2）")
     run_id = new_run_id()
     run_dir = resolve_log_dir(args) / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -1735,8 +1849,8 @@ def command_test_presence(args: argparse.Namespace, config: FleetConfig, remote:
         passed("双机部署校验及依赖自检")
         for plane in planes:
             start_plane(plane, remote)
-        wait_for_counts(planes[0], planes[1], (1, 0), "initial-uav1")
-        wait_for_counts(planes[1], planes[0], (1, 0), "initial-uav2")
+        wait_for_counts(planes[0], planes[1], (1, 0), f"initial-{planes[0].plane_id}")
+        wait_for_counts(planes[1], planes[0], (1, 0), f"initial-{planes[1].plane_id}")
         quiet_window("initial-quiet", 10)
         restart_cycle(planes[1], planes[0], abrupt=False)
         restart_cycle(planes[0], planes[1], abrupt=False)
@@ -1803,9 +1917,9 @@ def midcourse_gcs_connect_options(plane_endpoint: str, zenoh_config_path: str = 
 
 
 def command_test_agent_info(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
-    planes = selected_planes(config, args.count)
+    planes = selected_planes_from_args(config, args)
     if len(planes) != 1:
-        raise FleetError("test-agent-info 当前要求 --count 1")
+        raise FleetError("test-agent-info 当前要求选中 1 架飞机（例如 --count 1 或 --planes uav2）")
     plane = planes[0]
     preflight(config, planes, remote, include_simulator=False)
     bundle = ensure_bundle()
@@ -2304,10 +2418,11 @@ class SitlHandoverFixture:
     radar_log: str
     radar_pid: str
     owns_radar_manager: bool
+    aircraft_id: int = 1
 
 
 def prepare_sitl_handover_fixture(
-    config: FleetConfig, remote: RemoteExecutor, run_id: str
+    config: FleetConfig, remote: RemoteExecutor, run_id: str, *, aircraft_id: int = 1
 ) -> SitlHandoverFixture:
     """在已运行的 headless 场景中启动正式雷达服务和 PX4 末制导模拟状态源。"""
     simulator = config.simulator
@@ -2361,12 +2476,13 @@ def prepare_sitl_handover_fixture(
 
     px4_root = str(Path(simulator.scenario_dir).parents[1])
     module = shlex.quote(px4_root + "/build/px4_sitl_default/bin/px4-dyt_tg_sim")
-    rootfs = shlex.quote(scenario_runtime + "/rootfs_1")
+    instance = aircraft_id - 1
+    rootfs = shlex.quote(f"{scenario_runtime}/rootfs_{aircraft_id}")
     try:
         remote.run(
             simulator,
-            f"cd {rootfs} && PX4_SIM_INSTANCE=0 {module} stop >/dev/null 2>&1 || true; "
-            f"cd {rootfs} && PX4_SIM_INSTANCE=0 {module} start -m striking",
+            f"cd {rootfs} && PX4_SIM_INSTANCE={instance} {module} stop >/dev/null 2>&1 || true; "
+            f"cd {rootfs} && PX4_SIM_INSTANCE={instance} {module} start -m striking",
             timeout=20,
         )
     except (FleetError, OSError):
@@ -2379,7 +2495,9 @@ def prepare_sitl_handover_fixture(
                 check=False,
             )
         raise
-    return SitlHandoverFixture(directory, scenario_runtime, controller, radar_log, radar_pid, owns_radar)
+    return SitlHandoverFixture(
+        directory, scenario_runtime, controller, radar_log, radar_pid, owns_radar, aircraft_id=aircraft_id
+    )
 
 
 def run_sitl_scenario_control(
@@ -2413,10 +2531,11 @@ def stop_sitl_handover_fixture(
     simulator = config.simulator
     px4_root = str(Path(simulator.scenario_dir).parents[1])
     module = shlex.quote(px4_root + "/build/px4_sitl_default/bin/px4-dyt_tg_sim")
-    rootfs = shlex.quote(fixture.scenario_runtime + "/rootfs_1")
+    instance = fixture.aircraft_id - 1
+    rootfs = shlex.quote(f"{fixture.scenario_runtime}/rootfs_{fixture.aircraft_id}")
     remote.run(
         simulator,
-        f"cd {rootfs} && PX4_SIM_INSTANCE=0 {module} stop >/dev/null 2>&1 || true",
+        f"cd {rootfs} && PX4_SIM_INSTANCE={instance} {module} stop >/dev/null 2>&1 || true",
         timeout=20,
         check=False,
     )
@@ -2426,7 +2545,7 @@ def stop_sitl_handover_fixture(
     (run_dir / "sitl-radar-manager.log").write_text(radar_text, encoding="utf-8")
     bridge_text = remote.run(
         simulator,
-        f"cat {shlex.quote(fixture.scenario_runtime + '/bridge_1.log')} 2>/dev/null",
+        f"cat {shlex.quote(f'{fixture.scenario_runtime}/bridge_{fixture.aircraft_id}.log')} 2>/dev/null",
         check=False,
     ).stdout
     (run_dir / "sitl-pod-bridge.log").write_text(bridge_text, encoding="utf-8")
@@ -2441,10 +2560,10 @@ def stop_sitl_handover_fixture(
 
 
 def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
-    """部署一号板，连接既有 SITL，并通过外部或场景正式雷达完成中制导验收。"""
-    planes = selected_planes(config, args.count)
+    """部署单块机载板，连接既有 SITL，并通过外部或场景正式雷达完成中制导验收。"""
+    planes = selected_planes_from_args(config, args)
     if len(planes) != 1:
-        raise FleetError("test-midcourse 当前要求 --count 1")
+        raise FleetError("test-midcourse 当前要求选中 1 架飞机（例如 --count 1 或 --planes uav2）")
     plane = planes[0]
     run_id = new_run_id()
     manual_task = getattr(args, "manual_task", False)
@@ -2586,7 +2705,11 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
             deploy_plane_bundle(plane, deployment, remote)
         check_remote_dependencies(plane, remote)
         if sitl_auto_target:
-            sitl_fixture = prepare_sitl_handover_fixture(config, remote, run_id)
+            sitl_port = sitl_remote_port(flight_endpoint)
+            sitl_aircraft_id = sitl_aircraft_id_from_port(sitl_port) if sitl_port is not None else 1
+            sitl_fixture = prepare_sitl_handover_fixture(
+                config, remote, run_id, aircraft_id=sitl_aircraft_id or 1
+            )
             report["midcourse_enter_on_handover"] = True
             save()
         remote.run(plane, f"mkdir -p {shlex.quote(test_dir)}")
@@ -3001,7 +3124,7 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
 
 
 def command_test(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
-    planes = selected_planes(config, args.count)
+    planes = selected_planes_from_args(config, args)
     run_id = new_run_id()
     run_dir = resolve_log_dir(args) / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -3021,12 +3144,13 @@ def command_test(args: argparse.Namespace, config: FleetConfig, remote: RemoteEx
         if flight_ports:
             stop_simulator(config, remote)
             jielian_pitch = configured_jielian_mount_pitch_deg(tuple(item.configuration for item in deployments))
+            sitl_aircraft_ids = sitl_aircraft_ids_from_ports(flight_ports)
             endpoints = start_simulator(
                 config,
                 flight_ports,
                 remote,
                 run_dir,
-                start_count=len(planes),
+                aircraft_ids=sitl_aircraft_ids,
                 mount_pitch_deg=jielian_pitch,
             )
         for plane, deployment in zip(planes, deployments):
@@ -3044,14 +3168,17 @@ def command_test(args: argparse.Namespace, config: FleetConfig, remote: RemoteEx
     )
     print(f"[report] {run_dir / 'report.md'}")
     if passed:
-        print("[result] 多机启动与友机上线感知验证通过；环境保持运行。")
+        if len(planes) == 1:
+            print(f"[result] 单机（{planes[0].plane_id}）启动与飞控连接验证通过；环境保持运行。")
+        else:
+            print("[result] 多机启动与友机上线感知验证通过；环境保持运行。")
         return 0
     print("[result] 验证失败；环境保持现场，使用 down 命令停止。", file=sys.stderr)
     return 1
 
 
 def command_down(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
-    planes = selected_planes(config, args.count)
+    planes = selected_planes_from_args(config, args)
     stop_planes(planes, remote)
     stop_simulator(config, remote)
     print("[down] 机载程序和 SITL 已停止")
@@ -3059,7 +3186,7 @@ def command_down(args: argparse.Namespace, config: FleetConfig, remote: RemoteEx
 
 
 def command_verify(args: argparse.Namespace, config: FleetConfig, remote: RemoteExecutor) -> int:
-    planes = selected_planes(config, args.count)
+    planes = selected_planes_from_args(config, args)
     run_id = args.run_id
     run_dir = resolve_log_dir(args) / run_id
     if not run_dir.is_dir():
@@ -3103,15 +3230,17 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (
         ("preflight", "只执行环境和连接预检"),
-        ("test", "启动、同步并验证多机状态互通"),
-        ("test-midcourse", "部署一号机，连接手动 SITL 并等待外部雷达验证中制导"),
-        ("test-agent-info", "部署一号机并验证 AgentInfo 上报、重连和原生查询，不重启 SITL"),
+        ("test", "启动、同步并验证单机或多机状态互通"),
+        ("test-midcourse", "部署单架飞机，连接手动 SITL 并等待外部雷达验证中制导"),
+        ("test-agent-info", "部署单架飞机并验证 AgentInfo 上报、重连和原生查询，不重启 SITL"),
         ("test-presence", "部署双机并验证上线、退出、崩溃和恢复，不重启 SITL"),
-        ("verify", "复核一个已启动运行现场的多机状态互通"),
+        ("verify", "复核一个已启动运行现场的单机或多机状态互通"),
         ("down", "停止机载程序和 SITL"),
     ):
         command = subparsers.add_parser(name, help=help_text)
-        command.add_argument("--count", type=int, required=True, help="请求的飞机数量")
+        selection = command.add_mutually_exclusive_group(required=True)
+        selection.add_argument("--count", type=int, help="请求的飞机数量（从清单开头顺序选取）")
+        selection.add_argument("--planes", help="指定飞机 ID 列表（逗号分隔，如 uav2 或 uav2,uav4）")
         if name == "test-midcourse":
             command.add_argument("--radar-timeout", type=int, default=300, help="等待外部雷达数据的秒数")
             command.add_argument("--target-track-id", default="", help="锁定的雷达 track_id；留空时要求唯一靶机")
