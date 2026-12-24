@@ -177,6 +177,8 @@ class FlightControlApi {
     virtual bool stop_terminal_guidance(std::string&) { return false; }
     /// 停止机载 Offboard 设定值定时重发，但保持 PX4 当前飞行模式，供末制导接管。
     virtual void release_offboard_setpoints() {}
+    /// 仅清理机载本地 Offboard 状态与句柄，不向飞控下发 Hold 或模式切换命令（用于末制导 Stop 确认超时保护）。
+    virtual void discard_offboard_state() {}
     virtual void clear_offboard() = 0;
     virtual void clear_ned_velocity() { clear_offboard(); }
 

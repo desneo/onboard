@@ -139,6 +139,7 @@ void TaskExecutionEngine::launch_tree_locked(std::uint64_t execution_id, BT::Tre
     tree_ready_ = true;
     control_cleaned_ = false;
     current_node_.clear();
+    last_active_node_.clear();
     SPDLOG_INFO("行为树结构: currentBehaviorTree={} tree_structure={}", current_tree_name_, tree_structure);
     execution_id_ = execution_id;
     flight_control_.begin_control(execution_id_);
@@ -372,6 +373,7 @@ bool TaskExecutionEngine::stop_control_locked(bool acknowledge_takeover, bool re
     bool need_cleanup = false;
     bool is_task_tree = false;
     plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal;
+    std::string last_node;
     std::uint64_t exec_id = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -379,10 +381,11 @@ bool TaskExecutionEngine::stop_control_locked(bool acknowledge_takeover, bool re
         control_cleaned_ = true;
         is_task_tree = is_task_tree_;
         guidance_mode = active_guidance_mode_;
+        last_node = last_active_node_;
         exec_id = execution_id_;
     }
     if (need_cleanup) {
-        cleanup_control_for(is_task_tree, guidance_mode);
+        cleanup_control_for(is_task_tree, guidance_mode, last_node);
     }
     if (exec_id != 0 && !flight_control_.end_control(exec_id, acknowledge_takeover)) {
         return false;
@@ -487,6 +490,7 @@ void TaskExecutionEngine::tick_loop() {
                 const bool has_node = blackboard->get("current_node", node);
                 if (has_node && !node.empty() && node != current_node_) {
                     current_node_ = node;
+                    last_active_node_ = node;
                     changed = true;
                 }
                 if (exception_thrown && snapshot.is_self_check) {
@@ -566,7 +570,7 @@ void TaskExecutionEngine::finish(const ExecutionSnapshot& snapshot, plane::commo
         control_cleaned_ = true;
     }
     if (need_cleanup) {
-        cleanup_control_for(snapshot.is_task_tree, snapshot.guidance_mode);
+        cleanup_control_for(snapshot.is_task_tree, snapshot.guidance_mode, snapshot.current_node);
     }
     // 若并发发生人工接管，end_control 返回 false，必须保留 execution_id_ 给后续 abort(true) 确认释放接管门禁。
     if (!flight_control_.end_control(snapshot.execution_id)) {
@@ -589,7 +593,8 @@ void TaskExecutionEngine::finish(const ExecutionSnapshot& snapshot, plane::commo
                 std::string(magic_enum::enum_name(status)), detail);
 }
 
-void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::AntiUavGuidanceMode guidance_mode) {
+void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::AntiUavGuidanceMode guidance_mode,
+                                              const std::string& last_node) {
     if (is_task_tree && plane::core::anti_uav_uses_e2e(guidance_mode)) {
         if (guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseE2e) {
             midcourse_controller_.stop();
@@ -607,53 +612,22 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
         return;
     }
     if (is_task_tree) {
-        std::string stop_error;
         const auto status_before_stop = flight_control_.terminal_guidance_status();
-        const bool initial_state_was_not_started =
+        const bool px4_terminal_reported_active =
             status_before_stop &&
-            status_before_stop->state == plane::flight_control::TerminalGuidanceState::NotStarted;
-        const bool first_stop_sent = flight_control_.stop_terminal_guidance(stop_error);
-        std::optional<std::chrono::steady_clock::time_point> stop_sent_at;
-        if (first_stop_sent) {
-            stop_sent_at = std::chrono::steady_clock::now();
-            SPDLOG_INFO("末制导 Stop 已下发，开始清理自动控制");
-        } else if (!stop_error.empty()) {
-            SPDLOG_WARN("末制导 Stop 首次下发失败: {}", stop_error);
-        }
+            status_before_stop->state != plane::flight_control::TerminalGuidanceState::NotStarted;
+        const bool px4_terminal_may_be_active = px4_terminal_reported_active || last_node == "TerminalGuidance";
+
+        std::string stop_error;
+        const bool stop_confirmed =
+            stop_px4_terminal_and_wait(/*abort_on_interruption=*/false, px4_terminal_may_be_active, stop_error);
         camera_control_.set_task_auto_lock_enabled(false);
         midcourse_controller_.stop();
-        flight_control_.clear_offboard();
-
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(config_.px4_terminal_stop_timeout_ms);
-        bool saw_non_not_started_after_stop = false;
-        while (true) {
-            const auto status = flight_control_.terminal_guidance_status();
-            if (stop_sent_at && status && status->received_at >= *stop_sent_at &&
-                status->state != plane::flight_control::TerminalGuidanceState::NotStarted) {
-                saw_non_not_started_after_stop = true;
-            }
-            if (stop_sent_at && plane::flight_control::terminal_guidance_stop_confirmed(
-                                    status, *stop_sent_at, initial_state_was_not_started,
-                                    saw_non_not_started_after_stop)) {
-                SPDLOG_INFO("末制导清理完成: state=NotStarted");
-                return;
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) {
-                break;
-            }
-            std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(50)));
-            std::string retry_error;
-            if (flight_control_.stop_terminal_guidance(retry_error) && !stop_sent_at) {
-                stop_sent_at = std::chrono::steady_clock::now();
-            }
-        }
-        if (initial_state_was_not_started && !saw_non_not_started_after_stop && stop_sent_at) {
-            SPDLOG_INFO("末制导 Stop 重发窗口完成: stop_timeout_ms={}",
-                        config_.px4_terminal_stop_timeout_ms);
+        if (stop_confirmed) {
+            flight_control_.clear_offboard();
         } else {
-            SPDLOG_WARN("末制导 Stop 确认超时: stop_timeout_ms={}", config_.px4_terminal_stop_timeout_ms);
+            SPDLOG_ERROR("末制导 Stop 确认未完成，禁止向飞控强切 Hold: {}", stop_error);
+            flight_control_.discard_offboard_state();
         }
         return;
     }
@@ -663,24 +637,47 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
     flight_control_.clear_offboard();
 }
 
-bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption, std::string& error) {
+bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption, bool px4_terminal_may_be_active,
+                                                     std::string& error) {
+    constexpr int kStopRetryCount = 3;
+    constexpr auto kStopRetryInterval = std::chrono::milliseconds(50);
+    constexpr int kNotStartedShortWindowMs = 200;
+
     const auto status_before_stop = flight_control_.terminal_guidance_status();
     const bool initial_state_was_not_started =
         status_before_stop &&
         status_before_stop->state == plane::flight_control::TerminalGuidanceState::NotStarted;
-    std::string send_error;
-    const bool first_stop_sent = flight_control_.stop_terminal_guidance(send_error);
+
+    int stop_send_attempts = 0;
     std::optional<std::chrono::steady_clock::time_point> stop_sent_at;
-    if (first_stop_sent) {
-        stop_sent_at = std::chrono::steady_clock::now();
-        SPDLOG_INFO("二次尾追切换：末制导 Stop 已下发，等待飞控复位至 NotStarted");
-    } else if (!send_error.empty()) {
-        SPDLOG_WARN("二次尾追切换：末制导 Stop 首次下发失败: {}", send_error);
+    auto send_stop_once = [&](bool first) {
+        std::string send_error;
+        ++stop_send_attempts;
+        if (flight_control_.stop_terminal_guidance(send_error)) {
+            if (!stop_sent_at) {
+                stop_sent_at = std::chrono::steady_clock::now();
+            }
+            if (first) {
+                SPDLOG_INFO("末制导 Stop 已下发，等待飞控复位至 NotStarted");
+            }
+        } else if (first && !send_error.empty()) {
+            SPDLOG_WARN("末制导 Stop 首次下发失败: {}", send_error);
+        }
+    };
+
+    send_stop_once(/*first=*/true);
+
+    // 未进入末制导且飞控从未上报末制导状态时，尽力发一次 Stop 即可结束清理，不阻塞 4 s。
+    if (!px4_terminal_may_be_active && !status_before_stop) {
+        return true;
     }
 
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.px4_terminal_stop_timeout_ms);
+    const auto start_wait = std::chrono::steady_clock::now();
+    const auto long_deadline = start_wait + std::chrono::milliseconds(config_.px4_terminal_stop_timeout_ms);
+    const int short_window_ms = std::min(config_.px4_terminal_stop_timeout_ms, kNotStartedShortWindowMs);
+    const auto short_deadline = start_wait + std::chrono::milliseconds(short_window_ms);
     bool saw_non_not_started_after_stop = false;
+
     while (true) {
         if (abort_on_interruption && (!ticking_.load() || !flight_control_.control_can_advance())) {
             error = "任务已中止或触发人工接管";
@@ -694,26 +691,35 @@ bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption,
         if (stop_sent_at && plane::flight_control::terminal_guidance_stop_confirmed(
                                 status, *stop_sent_at, initial_state_was_not_started,
                                 saw_non_not_started_after_stop)) {
-            SPDLOG_INFO("二次尾追切换：飞控末制导已确认复位至 NotStarted");
+            SPDLOG_INFO("末制导清理完成: state=NotStarted stop_send_attempts={}", stop_send_attempts);
             return true;
         }
+        const auto active_deadline =
+            (initial_state_was_not_started && !saw_non_not_started_after_stop) ? short_deadline : long_deadline;
         const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
+        if (!flight_control_.flight_status().connected && stop_send_attempts >= kStopRetryCount) {
             break;
         }
-        std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(50)));
-        std::string retry_error;
-        if (flight_control_.stop_terminal_guidance(retry_error) && !stop_sent_at) {
-            stop_sent_at = std::chrono::steady_clock::now();
+        if (now >= active_deadline && (stop_send_attempts >= kStopRetryCount || now >= long_deadline)) {
+            break;
+        }
+        const auto next_wake = std::min(active_deadline, now + kStopRetryInterval);
+        if (next_wake > now) {
+            std::this_thread::sleep_until(next_wake);
+        }
+        if (stop_send_attempts < kStopRetryCount) {
+            send_stop_once(/*first=*/false);
         }
     }
-    if (initial_state_was_not_started && !saw_non_not_started_after_stop && stop_sent_at) {
-        SPDLOG_INFO("二次尾追切换：末制导 Stop 确认窗口完成且未进入打击状态: stop_timeout_ms={}",
-                    config_.px4_terminal_stop_timeout_ms);
+    if (initial_state_was_not_started && !saw_non_not_started_after_stop &&
+        (stop_sent_at || !px4_terminal_may_be_active)) {
+        SPDLOG_INFO("末制导 Stop 短清理窗口完成且未进入打击状态: stop_send_attempts={} window_ms={}",
+                    stop_send_attempts, short_window_ms);
         return true;
     }
     error = "飞控末制导 Stop 复位确认超时（stop_timeout_ms=" + std::to_string(config_.px4_terminal_stop_timeout_ms) +
-            "），禁止并发恢复机载 Offboard";
+            " stop_send_attempts=" + std::to_string(stop_send_attempts) + "）";
+    SPDLOG_WARN("{}", error);
     return false;
 }
 
@@ -729,7 +735,7 @@ bool TaskExecutionEngine::prepare_reattack_to_following(std::string& error) {
     }
 
     if (active_guidance_mode_ == plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal) {
-        if (!stop_px4_terminal_and_wait(/*abort_on_interruption=*/true, error)) {
+        if (!stop_px4_terminal_and_wait(/*abort_on_interruption=*/true, /*px4_terminal_may_be_active=*/true, error)) {
             return false;
         }
         const auto motion = flight_control_.own_motion_state();

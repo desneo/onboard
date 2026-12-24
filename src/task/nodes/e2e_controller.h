@@ -30,7 +30,7 @@ class E2eController {
     /// @param reattack_fallback_armed 为 true 时表示当前处于迎头首轮且允许失败转二次尾追：
     ///        发生越点改平（PassAbortLatched）、光学失锁超时或末端超时时将标记为可重攻失败并保持 Offboard 速度保活。
     bool activate_or_begin(const std::string& target_track_id, std::uint64_t target_revision, std::string& error,
-                           bool reattack_fallback_armed = false);
+                           bool reattack_fallback_armed = false, bool* retryable_out = nullptr);
     /// 查询后台预热会话是否健康且已满 warmup_duration_ms。
     bool prewarm_ready(std::int64_t* elapsed_ms_out = nullptr) const;
     /// 交班前将中制导已触发的导引头自动锁定状态移交给预热会话。

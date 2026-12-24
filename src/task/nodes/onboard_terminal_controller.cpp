@@ -889,6 +889,7 @@ bool OnboardTerminalController::activate(std::string& error, bool reattack_fallb
     impl_->notify_control_thread(/*immediate=*/true);
 
     bool ok = false;
+    bool failed = false;
     bool retryable = false;
     bool rejected = false;
     {
@@ -902,6 +903,7 @@ bool OnboardTerminalController::activate(std::string& error, bool reattack_fallb
             rejected = true;
             error = "当前执行因飞控模式切换已中止";
         } else if (impl_->failed) {
+            failed = true;
             error = impl_->failure_reason.empty() ? "机载末制导激活失败" : impl_->failure_reason;
             retryable = impl_->failure_retryable;
         } else if (!finished) {
@@ -918,6 +920,9 @@ bool OnboardTerminalController::activate(std::string& error, bool reattack_fallb
     }
     if (!ok) {
         impl_->stop_locked();
+        if (!failed && !retryable) {
+            impl_->flight_control.clear_offboard();
+        }
         return false;
     }
     return true;

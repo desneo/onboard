@@ -70,6 +70,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool start_terminal_guidance(std::uint64_t expected_link_generation, std::string& error) override;
     bool stop_terminal_guidance(std::string& error) override;
     void release_offboard_setpoints() override;
+    void discard_offboard_state() override;
     void clear_offboard() override;
 
     std::string link_state() const override;
@@ -257,6 +258,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool offboard_active_ = false;
     bool offboard_start_attempted_ = false;
     bool offboard_handover_ = false;
+    ManualTakeover::Clock::time_point offboard_started_at_{};
     std::uint64_t offboard_generation_ = 0;
 
     mutable std::mutex motion_listener_mutex_;

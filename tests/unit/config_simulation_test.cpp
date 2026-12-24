@@ -110,7 +110,7 @@ int main() {
         defaults.midcourse_config_file != "lib/midcourse_algorithm.ini" ||
         !defaults.midcourse_enter_on_handover || defaults.px4_terminal_status_validity_ms != 200 ||
         defaults.px4_terminal_start_timeout_ms != 200 || defaults.px4_terminal_status_timeout_ms != 1000 ||
-        defaults.px4_terminal_stop_timeout_ms != 200) {
+        defaults.px4_terminal_stop_timeout_ms != 4000) {
         return 28;
     }
 

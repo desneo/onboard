@@ -10,11 +10,12 @@ bool E2eNode::dispatch(std::string& error) {
         app_config_->midcourse_reattack_following_on_failure && app_config_->midcourse_enter_on_handover &&
         context_->attackAttempt == 1 &&
         context_->activeHandoverSignal == plane::core::MidcourseHandoverSignal::HandoverReady;
+    bool retryable = false;
     if (controller_->activate_or_begin(context_->targetTrackId, context_->targetHistoryStartRevision, error,
-                                       reattack_armed)) {
+                                       reattack_armed, &retryable)) {
         return true;
     }
-    record_failure(error);
+    record_failure(error, retryable);
     return false;
 }
 

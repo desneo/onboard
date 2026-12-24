@@ -34,8 +34,10 @@ constexpr int kOffboardIntervalMs = 50;
 constexpr int kWaitLogIntervalMs = 5000;
 constexpr int kFlightControlParamsRetryIntervalMs = 5000;
 constexpr auto kAsyncRpcTimeout = std::chrono::seconds(15);
-constexpr auto kStartOffboardTimeout = std::chrono::seconds(3);
+constexpr auto kStartOffboardTimeout = std::chrono::seconds(2);
 constexpr auto kStopOffboardTimeout = std::chrono::milliseconds(500);
+constexpr int kBodyRatePrestartFrames = 3;
+constexpr auto kBodyRatePrestartInterval = std::chrono::milliseconds(20);
 constexpr double kLandedStateRateHz = 2.0;
 // 场景 02 的机载 MAVLink 链路会按带宽压低遥测速率。
 constexpr double kSimLandedStateRateHz = 10.0;
@@ -403,6 +405,7 @@ void FlightControlModule::reset_offboard_state() {
     offboard_active_ = false;
     offboard_start_attempted_ = false;
     offboard_handover_ = false;
+    offboard_started_at_ = {};
     offboard_setpoint_kind_ = OffboardSetpointKind::None;
     acceleration_setpoint_.reset();
     ++offboard_generation_;
@@ -952,6 +955,7 @@ void FlightControlModule::detach_system() {
         offboard_active_ = false;
         offboard_start_attempted_ = false;
         offboard_handover_ = false;
+        offboard_started_at_ = {};
         offboard_setpoint_kind_ = OffboardSetpointKind::None;
         acceleration_setpoint_.reset();
         ++offboard_generation_;
@@ -2059,6 +2063,7 @@ bool FlightControlModule::start_offboard_and_commit(const OffboardHandle& handle
             return false;
         }
         offboard_start_attempted_ = true;
+        offboard_started_at_ = ManualTakeover::Clock::now();
     }
     report_command_started("OffboardStart");
     const auto start_result = await_offboard_result(
@@ -2299,6 +2304,21 @@ bool FlightControlModule::set_body_rate_thrust(const BodyRateThrustSetpoint& com
         return true;
     }
 
+    // 首次切入 Offboard 前连续预发设定值，降低单帧丢包触发 PX4 NoSetpointSet 的风险。
+    for (int frame = 1; frame < kBodyRatePrestartFrames; ++frame) {
+        std::this_thread::sleep_for(kBodyRatePrestartInterval);
+        if (!running_.load() || !connected_.load() || !control_can_advance() || is_takeover_or_canceled()) {
+            error = "Offboard 角速率启动前状态已失效";
+            return false;
+        }
+        const mavsdk::Offboard::Result pre_result = handle.offboard->set_attitude_rate(setpoint);
+        report_offboard_result("Offboard AttitudeRate", pre_result);
+        if (pre_result != mavsdk::Offboard::Result::Success) {
+            error = "Offboard AttitudeRate 预发设定值失败: " + result_text(pre_result);
+            return false;
+        }
+    }
+
     if (!start_offboard_and_commit(handle, gen, {}, error)) {
         return false;
     }
@@ -2468,6 +2488,34 @@ void FlightControlModule::release_offboard_setpoints() {
     SPDLOG_INFO("中制导设定值重发已停止，保持飞控当前 Offboard 模式等待末制导接管");
 }
 
+void FlightControlModule::discard_offboard_state() {
+    auto plugins = current_plugins();
+    OffboardHandle replacement;
+    if (connected_ && plugins && plugins->system) {
+        replacement =
+            OffboardHandle{plugins->mavsdk, plugins->system, std::make_shared<mavsdk::Offboard>(plugins->system)};
+    }
+    OffboardHandle old_handle;
+    {
+        std::lock_guard<std::mutex> lock(offboard_mutex_);
+        offboard_handover_ = false;
+        offboard_active_ = false;
+        offboard_start_attempted_ = false;
+        offboard_started_at_ = {};
+        offboard_setpoint_kind_ = OffboardSetpointKind::None;
+        acceleration_setpoint_.reset();
+        ++offboard_generation_;
+        old_handle = std::move(offboard_handle_);
+        if (connected_ && replacement.offboard && old_handle.system == replacement.system) {
+            offboard_handle_ = std::move(replacement);
+        }
+    }
+    old_handle = {};
+    replacement = {};
+    diagnostics_.clear_offboard();
+    SPDLOG_WARN("已仅清理机载本地 Offboard 状态，未向飞控下发模式切换指令");
+}
+
 void FlightControlModule::clear_offboard() { clear_offboard_impl(/*during_stop=*/false); }
 
 void FlightControlModule::clear_offboard_impl(bool during_stop) {
@@ -2476,9 +2524,20 @@ void FlightControlModule::clear_offboard_impl(bool during_stop) {
         wait_for_control(error);
     }
     auto plugins = current_plugins();
+    bool mode_known = false;
+    mavsdk::Telemetry::FlightMode observed_mode = mavsdk::Telemetry::FlightMode::Unknown;
+    ManualTakeover::Clock::time_point observed_mode_at{};
+    {
+        std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+        mode_known = cache_.mode_updated != ManualTakeover::Clock::time_point{} &&
+                     cache_.flight_mode != mavsdk::Telemetry::FlightMode::Unknown;
+        observed_mode = cache_.flight_mode;
+        observed_mode_at = cache_.mode_updated;
+    }
     bool handover_cleanup = false;
     bool was_active = false;
     bool was_start_attempted = false;
+    ManualTakeover::Clock::time_point started_at{};
     OffboardHandle handle;
     {
         std::lock_guard<std::mutex> lock(offboard_mutex_);
@@ -2489,23 +2548,32 @@ void FlightControlModule::clear_offboard_impl(bool during_stop) {
         ++offboard_generation_;
         was_active = offboard_active_;
         was_start_attempted = offboard_start_attempted_;
+        started_at = offboard_started_at_;
         offboard_active_ = false;
         offboard_start_attempted_ = false;
+        offboard_started_at_ = {};
         handle = offboard_handle_;
     }
+    const bool confirmed_not_offboard =
+        mode_known && observed_mode != mavsdk::Telemetry::FlightMode::Offboard &&
+        (started_at == ManualTakeover::Clock::time_point{} || observed_mode_at >= started_at);
     const bool stop_required = was_active || was_start_attempted || (handle.offboard && handle.offboard->is_active());
     diagnostics_.clear_offboard();
     if (handover_cleanup) {
         if (!during_stop) {
-            static_cast<void>(hold(error));
+            if (confirmed_not_offboard) {
+                SPDLOG_INFO("飞控当前不在 Offboard 模式（flight_mode={}），跳过末制导退出 Hold 下发",
+                            magic_enum::enum_name(observed_mode));
+            } else {
+                static_cast<void>(hold(error));
+            }
         }
         return;
     }
     if (!stop_required || !handle.offboard) {
         return;
     }
-    if (!expect_action(ManualTakeover::Action::Hold, error)) {
-        // 析构只撤销 MAVSDK 内部定时发送及在途回调，保留飞手选定的飞行模式。
+    auto replace_offboard_handle = [&]() {
         OffboardHandle replacement;
         if (!during_stop && connected_ && plugins && plugins->system) {
             replacement =
@@ -2523,6 +2591,16 @@ void FlightControlModule::clear_offboard_impl(bool during_stop) {
         }
         old_handle = {};
         replacement = {};
+    };
+    if (confirmed_not_offboard) {
+        replace_offboard_handle();
+        SPDLOG_INFO("飞控当前不在 Offboard 模式（flight_mode={}），仅清理本地 Offboard 状态",
+                    magic_enum::enum_name(observed_mode));
+        return;
+    }
+    if (!expect_action(ManualTakeover::Action::Hold, error)) {
+        // 析构只撤销 MAVSDK 内部定时发送及在途回调，保留飞手选定的飞行模式。
+        replace_offboard_handle();
         return;
     }
     report_command_started("OffboardStop");

@@ -23,19 +23,14 @@ struct DecodedStatus {
 };
 
 inline std::optional<DecodedStatus> decode_status(const mavlink_message_t& message, std::uint8_t source_system,
-                                                  std::uint8_t source_component, std::uint8_t own_system,
-                                                  std::uint8_t own_component) {
+                                                  std::uint8_t source_component, std::uint8_t, std::uint8_t) {
     if (message.msgid != MAVLINK_MSG_ID_TUNNEL || message.sysid != source_system ||
         message.compid != source_component) {
         return std::nullopt;
     }
     mavlink_tunnel_t tunnel{};
     mavlink_msg_tunnel_decode(&message, &tunnel);
-    const bool broadcast_target = tunnel.target_system == 0 && tunnel.target_component == 0;
-    const bool directed_target = tunnel.target_system == own_system &&
-                                 (tunnel.target_component == 0 || tunnel.target_component == own_component);
-    if ((!broadcast_target && !directed_target) || tunnel.payload_type != kStatusPayloadType ||
-        tunnel.payload_length != 3 || tunnel.payload[0] > 1 ||
+    if (tunnel.payload_type != kStatusPayloadType || tunnel.payload_length != 3 || tunnel.payload[0] > 1 ||
         tunnel.payload[2] > static_cast<std::uint8_t>(TerminalGuidanceState::Failed)) {
         return std::nullopt;
     }

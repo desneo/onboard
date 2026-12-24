@@ -46,10 +46,10 @@ void test_status_decode() {
             "ready_msg 保留位应保留给诊断层处理");
 
     require(!terminal_protocol::decode_status(message, 2, 1, 245, 190), "错误来源系统不得被接受");
-    require(!terminal_protocol::decode_status(
-                status_message(1, 1, 244, 190, terminal_protocol::kStatusPayloadType, 3, 1, 0x0F, 0), 1, 1, 245,
-                190),
-            "错误目标系统不得被接受");
+    const auto other_target = terminal_protocol::decode_status(
+        status_message(1, 1, 244, 190, terminal_protocol::kStatusPayloadType, 3, 1, 0x0F, 0), 1, 1, 245, 190);
+    require(other_target && other_target->ready && other_target->state == TerminalGuidanceState::NotStarted,
+            "一对一链路不得因 target_system 不同而丢弃合法状态帧");
     require(!terminal_protocol::decode_status(
                 status_message(1, 1, 0, 0, terminal_protocol::kStatusPayloadType, 2, 1, 0x0F, 0), 1, 1, 245,
                 190),

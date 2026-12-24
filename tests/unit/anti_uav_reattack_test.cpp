@@ -1,5 +1,6 @@
 #include <behaviortree_cpp/action_node.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -27,6 +28,7 @@
 #include "task/nodes/flight_action_node.h"
 #include "task/nodes/onboard_terminal_controller.h"
 #include "task/suicide_task_context.h"
+#include "task/task_execution_engine.h"
 
 namespace {
 
@@ -69,10 +71,16 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     }();
     std::atomic<int> set_ned_velocity_calls{0};
     std::atomic<int> clear_offboard_calls{0};
+    std::atomic<int> discard_offboard_calls{0};
     std::atomic<int> set_body_rate_calls{0};
     std::atomic<int> set_accel_calls{0};
+    std::atomic<int> start_terminal_calls{0};
+    std::atomic<int> stop_terminal_calls{0};
     bool fail_set_ned_velocity = false;
     plane::common::NedVelocity last_velocity{};
+    std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_status;
+    std::function<void(int)> on_stop_terminal;
+    std::vector<std::string> timeline;
 
     bool control_can_advance() const override {
         std::lock_guard<std::mutex> lock(mutex);
@@ -112,7 +120,37 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool get_cached_flight_control_params(plane::flight_control::FlightControlParams&, std::string&) const override {
         return true;
     }
-    void clear_offboard() override { ++clear_offboard_calls; }
+    std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_guidance_status() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        return terminal_status;
+    }
+    bool start_terminal_guidance(std::uint64_t, std::string&) override {
+        ++start_terminal_calls;
+        return true;
+    }
+    bool stop_terminal_guidance(std::string&) override {
+        const int count = ++stop_terminal_calls;
+        std::function<void(int)> cb;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            timeline.push_back("stop");
+            cb = on_stop_terminal;
+        }
+        if (cb) {
+            cb(count);
+        }
+        return true;
+    }
+    void discard_offboard_state() override {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++discard_offboard_calls;
+        timeline.push_back("discard_offboard");
+    }
+    void clear_offboard() override {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++clear_offboard_calls;
+        timeline.push_back("clear_offboard");
+    }
     std::string link_state() const override { return "connected"; }
     plane::flight_control::FlightStatus flight_status() const override {
         std::lock_guard<std::mutex> lock(mutex);
@@ -641,6 +679,188 @@ void test_e2e_reattack_keeps_offboard_alive(const std::string& e2e_config_path) 
         require(flight.clear_offboard_calls.load() >= 1, "未武装二次尾追时 E2E 失锁超时应调用 clear_offboard 切 Hold");
         controller.stop();
     }
+
+    // 3) 激活瞬间导引头失锁：武装二次尾追时应返回 retryable=true 且保活；未武装时应显式 clear_offboard 且 retryable=false
+    {
+        FakeFlightControl flight;
+        FakeStateStore states;
+        FakeTargetStore targets;
+        FakeCameraControl camera;
+        camera.optical.connected = true;
+        camera.optical.tracking_valid = false;
+        camera.optical.frame_sequence = 1;
+        camera.optical.sample_monotonic_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        camera.optical.gimbal = plane::camera::PodGimbalState{};
+
+        plane::task::E2eController controller(config, flight, states, targets, camera);
+        std::string error;
+        require(controller.begin_prewarm("T-01", 0, error), "E2E begin_prewarm 失败: " + error);
+        std::this_thread::sleep_for(std::chrono::milliseconds(70));
+        bool retryable = false;
+        require(!controller.activate_or_begin("T-01", 0, error, /*reattack_fallback_armed=*/true, &retryable),
+                "激活瞬间导引头失锁应拒绝激活");
+        require(retryable, "武装二次尾追时 E2E 激活瞬间失锁应返回 retryable=true");
+        require(flight.set_ned_velocity_calls.load() >= 1, "武装二次尾追时激活瞬间失锁应下发速度保活");
+        require(flight.clear_offboard_calls.load() == 0, "武装二次尾追时激活瞬间失锁不得切 Hold");
+        controller.stop();
+    }
+    {
+        FakeFlightControl flight;
+        FakeStateStore states;
+        FakeTargetStore targets;
+        FakeCameraControl camera;
+        camera.optical.connected = true;
+        camera.optical.tracking_valid = false;
+        camera.optical.frame_sequence = 1;
+        camera.optical.sample_monotonic_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        camera.optical.gimbal = plane::camera::PodGimbalState{};
+
+        plane::task::E2eController controller(config, flight, states, targets, camera);
+        std::string error;
+        require(controller.begin_prewarm("T-01", 0, error), "E2E begin_prewarm 失败: " + error);
+        std::this_thread::sleep_for(std::chrono::milliseconds(70));
+        bool retryable = true;
+        require(!controller.activate_or_begin("T-01", 0, error, /*reattack_fallback_armed=*/false, &retryable),
+                "激活瞬间导引头失锁应拒绝激活");
+        require(!retryable, "未武装二次尾追时激活瞬间失锁不得返回 retryable=true");
+        require(flight.clear_offboard_calls.load() >= 1, "未武装二次尾追时激活瞬间失锁应显式调用 clear_offboard");
+        controller.stop();
+    }
+}
+
+class FakeSystemParam final : public plane::core::SystemParamApi {
+   public:
+    plane::common::SystemParam current() const override {
+        plane::common::SystemParam param;
+        param.safeHeight_m = 20.0;
+        return param;
+    }
+};
+
+void test_px4_terminal_cleanup_order_and_timeout() {
+    using plane::flight_control::TerminalGuidanceState;
+    using plane::flight_control::TerminalGuidanceStatus;
+
+    auto make_engine_config = [](int stop_timeout_ms) {
+        plane::core::AppConfig cfg;
+        cfg.anti_uav_guidance_mode = plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal;
+        cfg.pod_model = "jielian_a2416a";
+        cfg.bt_update_rate_hz = 20;
+        cfg.midcourse_target_history_size = 5;
+        cfg.midcourse_target_timeout_ms = 5000;
+        cfg.midcourse_init_timeout_ms = 5000;
+        cfg.px4_terminal_stop_timeout_ms = stop_timeout_ms;
+        return cfg;
+    };
+
+    // 1) 飞控处于 Striking：退出清理必须先发 Stop 并收到新 NotStarted 确认后，才允许调用 clear_offboard（Hold）
+    {
+        plane::core::EventBus bus;
+        const auto cfg = make_engine_config(/*stop_timeout_ms=*/2000);
+        FakeFlightControl flight;
+        FakeStateStore states;
+        FakeSystemParam sys_param;
+        FakeTargetStore targets;
+        FakeCameraControl camera;
+        flight.terminal_status = TerminalGuidanceStatus{true, 0x0F, TerminalGuidanceState::Striking, 1,
+                                                        std::chrono::steady_clock::now()};
+        flight.on_stop_terminal = [&flight](int count) {
+            if (count == 2) {
+                std::lock_guard<std::mutex> lock(flight.mutex);
+                flight.terminal_status = TerminalGuidanceStatus{false, 0, TerminalGuidanceState::NotStarted, 1,
+                                                                std::chrono::steady_clock::now()};
+                flight.timeline.push_back("px4_not_started");
+            }
+        };
+
+        plane::task::TaskExecutionEngine engine(bus, cfg, flight, states, sys_param, targets, camera);
+        engine.start();
+        plane::common::TaskInfo task;
+        task.taskId = "task-cleanup-order";
+        task.taskCode = plane::common::TaskCode::AntiUav;
+        task.taskAction = plane::common::TaskAction::Start;
+        task.targetTrackId = "T-01";
+        std::string error;
+        require(engine.start(1, task, error), "启动反无任务失败: " + error);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        require(engine.abort(false), "中止任务失败");
+        engine.stop();
+
+        require(flight.stop_terminal_calls.load() >= 2, "确认前应继续重发 Stop");
+        require(flight.clear_offboard_calls.load() == 1, "收到 NotStarted 确认后应调用 clear_offboard");
+        require(flight.discard_offboard_calls.load() == 0, "Stop 已确认时不应走 discard_offboard_state");
+        std::lock_guard<std::mutex> lock(flight.mutex);
+        auto it_not_started = std::find(flight.timeline.begin(), flight.timeline.end(), "px4_not_started");
+        auto it_clear = std::find(flight.timeline.begin(), flight.timeline.end(), "clear_offboard");
+        require(it_not_started != flight.timeline.end() && it_clear != flight.timeline.end() &&
+                    it_not_started < it_clear,
+                "必须先收到 NotStarted 确认再调用 clear_offboard 切 Hold");
+    }
+
+    // 2) 飞控持续 Striking 永不回 NotStarted：必须至少重发 3 次 Stop，超时后严禁调用 clear_offboard，只能 discard_offboard_state
+    {
+        plane::core::EventBus bus;
+        const auto cfg = make_engine_config(/*stop_timeout_ms=*/220);
+        FakeFlightControl flight;
+        FakeStateStore states;
+        FakeSystemParam sys_param;
+        FakeTargetStore targets;
+        FakeCameraControl camera;
+        flight.terminal_status = TerminalGuidanceStatus{true, 0x0F, TerminalGuidanceState::Striking, 1,
+                                                        std::chrono::steady_clock::now()};
+
+        plane::task::TaskExecutionEngine engine(bus, cfg, flight, states, sys_param, targets, camera);
+        engine.start();
+        plane::common::TaskInfo task;
+        task.taskId = "task-cleanup-timeout";
+        task.taskCode = plane::common::TaskCode::AntiUav;
+        task.taskAction = plane::common::TaskAction::Start;
+        task.targetTrackId = "T-01";
+        std::string error;
+        require(engine.start(2, task, error), "启动反无任务失败: " + error);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        require(engine.abort(false), "中止任务失败");
+        engine.stop();
+
+        require(flight.stop_terminal_calls.load() >= 3, "超时场景下应重发 3 次 Stop");
+        require(flight.clear_offboard_calls.load() == 0, "Stop 确认超时严禁调用 clear_offboard 强切 Hold");
+        require(flight.discard_offboard_calls.load() == 1, "Stop 确认超时应仅清理本地 Offboard 状态");
+    }
+
+    // 3) 清理前本就为 NotStarted 且 stop_timeout_ms=4000：应走 200 ms 短窗口完成，不得阻塞 4 s
+    {
+        plane::core::EventBus bus;
+        const auto cfg = make_engine_config(/*stop_timeout_ms=*/4000);
+        FakeFlightControl flight;
+        FakeStateStore states;
+        FakeSystemParam sys_param;
+        FakeTargetStore targets;
+        FakeCameraControl camera;
+        flight.terminal_status = TerminalGuidanceStatus{false, 0, TerminalGuidanceState::NotStarted, 1,
+                                                        std::chrono::steady_clock::now()};
+
+        plane::task::TaskExecutionEngine engine(bus, cfg, flight, states, sys_param, targets, camera);
+        engine.start();
+        plane::common::TaskInfo task;
+        task.taskId = "task-cleanup-short-window";
+        task.taskCode = plane::common::TaskCode::AntiUav;
+        task.taskAction = plane::common::TaskAction::Start;
+        task.targetTrackId = "T-01";
+        std::string error;
+        require(engine.start(3, task, error), "启动反无任务失败: " + error);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        const auto t0 = std::chrono::steady_clock::now();
+        require(engine.abort(false), "中止任务失败");
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        engine.stop();
+
+        require(elapsed_ms < 1000, "原态已为 NotStarted 时不得阻塞 4 s，实际耗时=" + std::to_string(elapsed_ms));
+        require(flight.stop_terminal_calls.load() >= 3, "短清理窗口也应发满 3 次 Stop");
+        require(flight.clear_offboard_calls.load() == 1, "短清理窗口完成后应正常调用 clear_offboard");
+    }
 }
 
 }  // namespace
@@ -650,6 +870,7 @@ int main(int argc, char** argv) {
         test_intercept_node_headon_fail_then_following_reattack();
         test_intercept_node_non_retryable_and_midcourse_failure();
         test_onboard_terminal_reattack_keeps_offboard_alive();
+        test_px4_terminal_cleanup_order_and_timeout();
         if (argc > 1 && argv[1][0] != '\0') {
             test_e2e_reattack_keeps_offboard_alive(argv[1]);
         }

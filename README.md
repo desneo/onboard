@@ -160,53 +160,55 @@ pgrep -a -x plane
 
 ### 主配置（`config/plane.ini`）
 
-| 配置项 | 必填 / 代码默认值 | 随包配置值 | 说明 |
-| --- | --- | --- | --- |
-| `deployment.profile` | 必填（非空相对路径） | `config/profiles/sitl_aisheng-d65.ini` | 机群部署预置 INI 路径，缺失、留空或不可读时启动失败 |
-| `deployment.seeker_config_dir` | 两轴必填 / 默认空 | `config/seekers` | 两轴导引头参数目录，自动加载 `<dir>/<pod_model>.ini`；捷联型号不读取 |
-| `system.safe_height_m` | `0.0` | `20.0` | 未指定起飞高度时的安全高度（m），运行期可由 `SystemParam` 更新 |
-| `system.log_dir` | `logs` | `logs` | 运行日志与 `core/` 转储子目录的根目录 |
-| `system.state_report_period_ms` | `1000` | `100` | 本机 `VehicleState` 状态周期广播间隔（ms） |
-| `logging.level` | `info` | `info` | 全局日志级别（`trace`/`debug`/`info`/`warn`/`error`/`critical`/`off`），**唯一支持运行期热加载** |
-| `logging.flush_interval_ms` | `1000` | `1000` | 普通日志批量刷新周期（ms，正整数）；警告、错误与结束摘要立即刷新 |
-| `communication.zenoh_config_file` | 默认空（用库默认） | `config/zenoh.json5` | Zenoh 原生配置文件路径；留空时使用 Zenoh 库默认参数 |
-| `communication.debug_log` | `false` | `false` | 是否记录每条 Zenoh 消息发送的目标端点 |
-| `communication.ack_timeout_ms` | `500` | `500` | 可靠消息等待 `Ack` 的单次超时（ms） |
-| `communication.ack_max_retries` | `3` | `3` | 可靠消息未收到 `Ack` 时的最大重发次数 |
-| `communication.rx_queue_max` | `1024` | `1024` | 通信接收队列容量上限，满时丢弃最旧消息 |
-| `camera.pod_state_report_hz` | 必填（正整数） | `5` | `PodState` 与中制导阶段 `MidcourseState` 的上报频率（Hz） |
-| `flight_control.heartbeat_timeout_ms` | `5000` | `5000` | 飞控 MAVSDK 心跳超时（ms） |
-| `flight_control.telemetry_rate_hz` | `30` | `30` | 飞控核心运动遥测（`position`、`velocity_ned`、`attitude_euler`）请求频率（Hz，正整数） |
-| `flight_control.route_speed_m_s` | `5.0` | `5.0` | 航点、航线及航线开始前临时高度调整的飞行速度（m/s） |
-| `behavior_tree.tree_update_rate_hz` | 必填（正整数） | `20` | 行为树刷新频率（Hz），同时决定中制导调用周期 `update_dt_s = 1 / tree_update_rate_hz` |
-| `behavior_tree.node_timeout_ms` | `600000` | `600000` | 普通行为树节点统一超时（ms，含起飞与航线前调高；正式 `Route` 等待飞控任务完成） |
-| `behavior_tree.mission_start_timeout_ms` | `3000` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |
-| `behavior_tree.height_adjust_tolerance_m` | `1.0` | `1.0` | 航线开始前相对高度调整的到达容差（m） |
-| `safety.alert_voltage_threshold_v` | `21.0` | `21.0` | 实机电池低电压告警阈值（V；命中 SITL 端口时自动禁用） |
-| `anti-uav.guidance_mode` | `midcourse_px4_terminal` | `midcourse_px4_terminal` | 反无任务制导分支（支持 `midcourse_px4_terminal` 中制导+PX4 飞控末制导、`midcourse_e2e` 中制导预热+机载 E2E 末制导、`midcourse_onboard_terminal` 中制导+机载传统末制导或 `e2e` 全程端到端，重启生效） |
-| `midcourse.target_history_size` | 必填（`5`～`30`） | `20` | 单航迹缓存帧数及两阶段 `AntiUav` 中制导初始化所需的严格递增有效雷达帧数 |
-| `midcourse.init_timeout_ms` | `30000` | `30000` | 进入中制导节点后等待集齐 `target_history_size` 帧雷达历史的超时（ms） |
-| `midcourse.target_timeout_ms` | 必填（正整数） | `5000` | `WaitTarget` 首帧门控及中制导阶段当前目标连续无有效更新的失败超时（ms） |
-| `midcourse.handover_signal` | `handover_ready` | `handover_ready` | 触发导引头自动锁定、交接提示及交班判定的算法信号（`handover_ready` 迎头或 `following` 尾追） |
-| `midcourse.reattack_following_on_failure` | `false` | `false` | 首轮迎头（`handover_ready`）交班进入末制导后发生可重攻打击失败时，是否自动切回中制导并以 `following` 执行二次尾追（最多 1 次） |
-| `midcourse.enter_on_handover` | `true` | `true` | 满足完整交班条件后是否进入末制导（适用于所有含中制导的两阶段分支：`true` 交班进入对应末制导；`false` 仅提示并继续中制导） |
-| `midcourse.algorithm_config_file` | `lib/midcourse_algorithm.ini` | `lib/midcourse_algorithm.ini` | 中制导算法与平台共享 INI 路径（显式配置含随包配置时启动期校验非空且含 `[midcourse_algorithm]` 节） |
-| `px4_terminal.status_validity_ms` | `200` | `200` | 交班前飞控末制导状态允许的最大接收间隔（ms，正整数） |
-| `px4_terminal.start_timeout_ms` | `200` | `200` | 首次下发 `Start` 后等待飞控进入 `Striking` 的确认超时（ms，正整数） |
-| `px4_terminal.status_timeout_ms` | `1000` | `1000` | `Striking` 期间允许的最大状态接收间隔（ms，正整数） |
-| `px4_terminal.stop_timeout_ms` | `200` | `200` | 退出清理时按 `50 ms` 周期重发 `Stop` 的最大等待时间（ms，正整数） |
-| `onboard_terminal.config_dir` | `lib` | `lib` | 机载末制导算法（`libterminal_alg.so`）分档 INI 目录，按本机 `pod_model` 自动选取 `terminal_strapdown.ini`（捷联）或 `terminal_two_axis_gimbal.ini`（两轴平台） |
-| `onboard_terminal.control_rate_hz` | `50` | `50` | 机载末制导独立控制循环频率（Hz，范围 `1`～`500`） |
-| `onboard_terminal.timeout_ms` | `60000` | `60000` | `midcourse_onboard_terminal` 模式进入 `OnboardTerminal` 后的最长允许运行时间（ms，正整数），超时切回 `Hold` 并判任务失败 |
-| `e2e.config_file` | `config/e2e/config/e2e.ini` | `config/e2e/config/e2e.ini` | 端到端制导算法唯一顶层装配 INI 路径（`guidance_mode` 为 `e2e` 或 `midcourse_e2e`，或显式配置时启动期校验可读且包含 `[e2e]` 节） |
-| `e2e.auto_track_distance_m` | `200.0` | `200.0` | 靶机与本机水平大地线距离小于该阈值（m，有限正数）时开启导引头自动跟踪（`AutoLockTarget`） |
-| `e2e.timeout_ms` | `300000` | `300000` | 全程 `e2e` 模式进入 `E2e` 后的最长允许运行时间（ms，正整数，默认 5 分钟，按 `5000 m` 拦截空域核定），超时切回 `Hold` 并判任务失败 |
-| `e2e.terminal_timeout_ms` | `60000` | `60000` | `midcourse_e2e` 模式进入 `E2e` 末端冲刺节点后的最长允许运行时间（ms，正整数，默认 1 分钟），超时切回 `Hold` 并判任务失败 |
-| `e2e.optical_loss_timeout_ms` | `2000` | `2000` | `midcourse_e2e` 模式进入 `E2e` 末端节点后导引头连续丢失目标的最大允许时长（ms，正整数，默认 2 秒），超时立即结束任务并切回 `Hold` 悬停 |
-| `e2e.warmup_duration_ms` | `2000` | `2000` | `E2e` 切入 `Active` 闭环追击前的 `Warmup` 悬停预热时长（ms，正整数） |
-| `e2e.v_max_m_s` | `40.0` | `40.0` | `E2e` 闭环追击最大速度上限（m/s，合法范围 `18.0`～`65.0`） |
-| `e2e.gaze_assist_enable` | `true` | `true` | 两轴吊舱是否启用 `E2e` 凝视辅助指向（光学锁定期间暂停让权，失锁确认后自动恢复重捕） |
-| `e2e.caged_pitch_deg` | `-52.0` | `-52.0` | 两轴吊舱 `E2e` `Warmup` 阶段待命固定俯仰角（deg，合法范围 `-90.0`～`90.0`） |
+> 当前随包生效配置值以 [`config/plane.ini`](config/plane.ini) 为唯一事实来源，下表仅记录必填约束、代码缺省值与配置语义。
+
+| 配置项 | 必填 / 代码默认值 | 说明 |
+| --- | --- | --- |
+| `deployment.profile` | 必填（非空相对路径） | 机群部署预置 INI 路径，缺失、留空或不可读时启动失败 |
+| `deployment.seeker_config_dir` | 两轴必填 / 默认空 | 两轴导引头参数目录，自动加载 `<dir>/<pod_model>.ini`；捷联型号不读取 |
+| `system.safe_height_m` | `0.0` | 未指定起飞高度时的安全高度（m），运行期可由 `SystemParam` 更新 |
+| `system.log_dir` | `logs` | 运行日志与 `core/` 转储子目录的根目录 |
+| `system.state_report_period_ms` | `1000` | 本机 `VehicleState` 状态周期广播间隔（ms） |
+| `logging.level` | `info` | 全局日志级别（`trace`/`debug`/`info`/`warn`/`error`/`critical`/`off`），**唯一支持运行期热加载** |
+| `logging.flush_interval_ms` | `1000` | 普通日志批量刷新周期（ms，正整数）；警告、错误与结束摘要立即刷新 |
+| `communication.zenoh_config_file` | 默认空（用库默认） | Zenoh 原生配置文件路径；留空时使用 Zenoh 库默认参数 |
+| `communication.debug_log` | `false` | 是否记录每条 Zenoh 消息发送的目标端点 |
+| `communication.ack_timeout_ms` | `500` | 可靠消息等待 `Ack` 的单次超时（ms） |
+| `communication.ack_max_retries` | `3` | 可靠消息未收到 `Ack` 时的最大重发次数 |
+| `communication.rx_queue_max` | `1024` | 通信接收队列容量上限，满时丢弃最旧消息 |
+| `camera.pod_state_report_hz` | 必填（正整数） | `PodState` 与中制导阶段 `MidcourseState` 的上报频率（Hz） |
+| `flight_control.heartbeat_timeout_ms` | `5000` | 飞控 MAVSDK 心跳超时（ms） |
+| `flight_control.telemetry_rate_hz` | `30` | 飞控核心运动遥测（`position`、`velocity_ned`、`attitude_euler`）请求频率（Hz，正整数） |
+| `flight_control.route_speed_m_s` | `5.0` | 航点、航线及航线开始前临时高度调整的飞行速度（m/s） |
+| `behavior_tree.tree_update_rate_hz` | 必填（正整数） | 行为树刷新频率（Hz），同时决定中制导调用周期 `update_dt_s = 1 / tree_update_rate_hz` |
+| `behavior_tree.node_timeout_ms` | `600000` | 普通行为树节点统一超时（ms，含起飞与航线前调高；正式 `Route` 等待飞控任务完成） |
+| `behavior_tree.mission_start_timeout_ms` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |
+| `behavior_tree.height_adjust_tolerance_m` | `1.0` | 航线开始前相对高度调整的到达容差（m） |
+| `safety.alert_voltage_threshold_v` | `21.0` | 实机电池低电压告警阈值（V；命中 SITL 端口时自动禁用） |
+| `anti-uav.guidance_mode` | `midcourse_px4_terminal` | 反无任务制导分支（支持 `midcourse_px4_terminal`、`midcourse_e2e`、`midcourse_onboard_terminal` 或 `e2e`，重启生效） |
+| `midcourse.target_history_size` | 必填（`5`～`30`） | 单航迹缓存帧数及两阶段 `AntiUav` 中制导初始化所需的严格递增有效雷达帧数 |
+| `midcourse.init_timeout_ms` | `30000` | 进入中制导节点后等待集齐 `target_history_size` 帧雷达历史的超时（ms） |
+| `midcourse.target_timeout_ms` | 必填（正整数） | `WaitTarget` 首帧门控及中制导阶段当前目标连续无有效更新的失败超时（ms） |
+| `midcourse.handover_signal` | `handover_ready` | 触发导引头自动锁定、交接提示及交班判定的算法信号（`handover_ready` 迎头或 `following` 尾追） |
+| `midcourse.reattack_following_on_failure` | `false` | 首轮迎头（`handover_ready`）交班进入末制导后发生可重攻打击失败时，是否自动切回中制导并以 `following` 执行二次尾追（最多 1 次） |
+| `midcourse.enter_on_handover` | `true` | 满足完整交班条件后是否进入末制导（适用于所有含中制导的两阶段分支：`true` 交班；`false` 仅提示并继续中制导） |
+| `midcourse.algorithm_config_file` | `lib/midcourse_algorithm.ini` | 中制导算法与平台共享 INI 路径（显式配置时启动期校验非空且含 `[midcourse_algorithm]` 节） |
+| `px4_terminal.status_validity_ms` | `200` | 交班前飞控末制导状态允许的最大接收间隔（ms，正整数） |
+| `px4_terminal.start_timeout_ms` | `200` | 首次下发 `Start` 后等待飞控进入 `Striking` 的确认超时（ms，正整数） |
+| `px4_terminal.status_timeout_ms` | `1000` | `Striking` 期间允许的最大状态接收间隔（ms，正整数） |
+| `px4_terminal.stop_timeout_ms` | `4000` | 退出清理时重发 `3` 次 `Stop` 后等待飞控复位至 `NotStarted` 的最大等待时间（ms，正整数；覆盖飞控 `3 s` 内部平滑，清理前已为 `NotStarted` 走 `200 ms` 短窗口） |
+| `onboard_terminal.config_dir` | `lib` | 机载末制导算法（`libterminal_alg.so`）分档 INI 目录，按本机 `pod_model` 自动选取 `terminal_strapdown.ini` 或 `terminal_two_axis_gimbal.ini` |
+| `onboard_terminal.control_rate_hz` | `50` | 机载末制导独立控制循环频率（Hz，范围 `1`～`500`） |
+| `onboard_terminal.timeout_ms` | `60000` | `midcourse_onboard_terminal` 模式进入 `OnboardTerminal` 后的最长允许运行时间（ms，正整数），超时切回 `Hold` 并判任务失败 |
+| `e2e.config_file` | `config/e2e/config/e2e.ini` | 端到端制导算法唯一顶层装配 INI 路径（`guidance_mode` 为 `e2e` 或 `midcourse_e2e`，或显式配置时启动期校验可读且包含 `[e2e]` 节） |
+| `e2e.auto_track_distance_m` | `200.0` | 靶机与本机水平大地线距离小于该阈值（m，有限正数）时开启导引头自动跟踪（`AutoLockTarget`） |
+| `e2e.timeout_ms` | `300000` | 全程 `e2e` 模式进入 `E2e` 后的最长允许运行时间（ms，正整数），超时切回 `Hold` 并判任务失败 |
+| `e2e.terminal_timeout_ms` | `60000` | `midcourse_e2e` 模式进入 `E2e` 末端冲刺节点后的最长允许运行时间（ms，正整数），超时切回 `Hold` 并判任务失败 |
+| `e2e.optical_loss_timeout_ms` | `2000` | `midcourse_e2e` 模式进入 `E2e` 末端节点后导引头连续丢失目标的最大允许时长（ms，正整数），超时立即结束任务并切回 `Hold` 悬停 |
+| `e2e.warmup_duration_ms` | `2000` | `E2e` 切入 `Active` 闭环追击前的 `Warmup` 悬停预热时长（ms，正整数） |
+| `e2e.v_max_m_s` | `40.0` | `E2e` 闭环追击最大速度上限（m/s，合法范围 `18.0`～`65.0`） |
+| `e2e.gaze_assist_enable` | `true` | 两轴吊舱是否启用 `E2e` 凝视辅助指向（光学锁定期间暂停让权，失锁确认后自动恢复重捕） |
+| `e2e.caged_pitch_deg` | `-52.0` | 两轴吊舱 `E2e` `Warmup` 阶段待命固定俯仰角（deg，合法范围 `-90.0`～`90.0`） |
 
 ### 机群部署预置（`config/profiles/*.ini`）
 

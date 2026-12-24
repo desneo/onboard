@@ -37,6 +37,7 @@ constexpr double kMinStepDtS = 0.002;
 constexpr double kMaxStepDtS = 0.20;
 constexpr std::int64_t kSummaryLogIntervalMs = 1000;
 constexpr std::int64_t kWarmupGimbalRefreshMs = 100;
+constexpr std::int64_t kPassAbortSettleMs = 3000;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kRadToDeg = 180.0 / kPi;
@@ -293,6 +294,7 @@ struct E2eController::Impl {
         std::optional<std::int64_t> last_cue_warn_ms;
         std::optional<std::int64_t> last_optical_warn_ms;
         std::optional<Clock::time_point> optical_loss_since;
+        std::optional<Clock::time_point> pass_abort_since;
         plane::algorithm::E2eSafetyState last_safety_state = plane::algorithm::E2eSafetyState::Nominal;
     };
 
@@ -541,8 +543,17 @@ struct E2eController::Impl {
                     sleep_until_next_tick(next_tick);
                     continue;
                 }
+                const auto activation_optical = camera_control.optical_state();
                 const bool already_tracking =
-                    camera_control.tracking_valid() || camera_control.optical_state().tracking_valid;
+                    (activation_optical.connected && activation_optical.tracking_valid) ||
+                    camera_control.tracking_valid();
+                if (!already_tracking) {
+                    SPDLOG_ERROR("midcourse_e2e 激活瞬间导引头未处于有效跟踪状态，中止交班: connected={} tracking_valid={}",
+                                 activation_optical.connected, activation_optical.tracking_valid);
+                    const auto activation_motion = flight_control.own_motion_state();
+                    finish_retryable_strike_failure(*s, activation_motion, "E2E 激活瞬间导引头失锁");
+                    return;
+                }
                 {
                     std::lock_guard<std::mutex> gimbal_lock(s->gimbal_mutex);
                     if (s->seeker_type == plane::common::SeekerType::TwoAxisGimbal && config.e2e_gaze_assist_enable) {
@@ -554,6 +565,7 @@ struct E2eController::Impl {
                     }
                 }
                 s->optical_loss_since.reset();
+                s->pass_abort_since.reset();
                 s->session_start_ms.store(now_ms, std::memory_order_release);
                 s->active_entered.store(true, std::memory_order_release);
                 s->algorithm.set_mode(plane::algorithm::E2eMode::Active);
@@ -707,11 +719,31 @@ struct E2eController::Impl {
             }
 
             if (active_now && out.mode == plane::algorithm::E2eMode::Active &&
-                out.safety_state == plane::algorithm::E2eSafetyState::PassAbortLatched &&
-                s->reattack_fallback_armed.load(std::memory_order_acquire)) {
-                SPDLOG_WARN("midcourse_e2e 首轮迎头触发 PassAbortLatched 越点改平保护，立即判定迎头失败并转入二次尾追");
-                finish_retryable_strike_failure(*s, motion, "E2E 迎头打击触发越点改平保护（PassAbortLatched）");
-                return;
+                out.safety_state == plane::algorithm::E2eSafetyState::PassAbortLatched) {
+                if (s->reattack_fallback_armed.load(std::memory_order_acquire)) {
+                    SPDLOG_WARN("midcourse_e2e 首轮迎头触发 PassAbortLatched 越点改平保护，立即判定迎头失败并转入二次尾追");
+                    finish_retryable_strike_failure(*s, motion, "E2E 迎头打击触发越点改平保护（PassAbortLatched）");
+                    return;
+                }
+                if (!s->pass_abort_since) {
+                    s->pass_abort_since = tick_now;
+                    SPDLOG_WARN("E2E 触发 PassAbortLatched 越点改平保护，开始 {} 毫秒改平稳定窗口", kPassAbortSettleMs);
+                } else {
+                    const auto settle_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(tick_now - *s->pass_abort_since).count();
+                    if (settle_ms >= kPassAbortSettleMs) {
+                        SPDLOG_ERROR("E2E PassAbortLatched 越点改平稳定窗口完成，结束任务并切回 Hold: settle_ms={}",
+                                     settle_ms);
+                        release_task_gimbal(*s);
+                        flight_control.clear_offboard();
+                        record_failure(
+                            fmt::format("E2E 越点改平保护（PassAbortLatched）改平完成: settle_ms={}", settle_ms),
+                            /*retryable=*/false);
+                        return;
+                    }
+                }
+            } else {
+                s->pass_abort_since.reset();
             }
 
             if (active_now && out.mode == plane::algorithm::E2eMode::Active &&
@@ -1010,7 +1042,10 @@ bool E2eController::begin_prewarm(const std::string& target_track_id, std::uint6
 }
 
 bool E2eController::activate_or_begin(const std::string& target_track_id, std::uint64_t target_revision,
-                                      std::string& error, bool reattack_fallback_armed) {
+                                      std::string& error, bool reattack_fallback_armed, bool* retryable_out) {
+    if (retryable_out) {
+        *retryable_out = false;
+    }
     bool wait_for_activation = false;
     {
         std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
@@ -1018,6 +1053,9 @@ bool E2eController::activate_or_begin(const std::string& target_track_id, std::u
             std::lock_guard<std::mutex> state_lock(impl_->state_mutex);
             if (impl_->failed) {
                 error = impl_->failure_reason;
+                if (retryable_out) {
+                    *retryable_out = impl_->failure_retryable;
+                }
                 return false;
             }
             if (!impl_->loop_exited) {
@@ -1033,6 +1071,7 @@ bool E2eController::activate_or_begin(const std::string& target_track_id, std::u
         impl_->notify_control_thread(/*immediate=*/true);
         bool activated = false;
         bool failed = false;
+        bool retryable = false;
         bool rejected = false;
         {
             std::unique_lock<std::mutex> state_lock(impl_->state_mutex);
@@ -1042,6 +1081,7 @@ bool E2eController::activate_or_begin(const std::string& target_track_id, std::u
             });
             activated = impl_->activated;
             failed = impl_->failed;
+            retryable = impl_->failure_retryable;
             rejected = impl_->activation_rejected;
             if (!activated) {
                 impl_->activate_requested = false;
@@ -1049,6 +1089,9 @@ bool E2eController::activate_or_begin(const std::string& target_track_id, std::u
                     error = impl_->failure_reason;
                 }
             }
+        }
+        if (retryable_out) {
+            *retryable_out = retryable;
         }
         if (activated) {
             return true;
@@ -1060,6 +1103,9 @@ bool E2eController::activate_or_begin(const std::string& target_track_id, std::u
         {
             std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
             impl_->stop_locked();
+        }
+        if (!failed && !retryable) {
+            impl_->flight_control.clear_offboard();
         }
         if (!failed) {
             error = "E2E 预热会话激活失败或控制线程已退出";
