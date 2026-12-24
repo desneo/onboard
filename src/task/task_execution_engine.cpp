@@ -368,6 +368,8 @@ bool TaskExecutionEngine::abort(bool acknowledge_takeover) {
     return stop_control_locked(acknowledge_takeover, false);
 }
 
+void TaskExecutionEngine::cancel_cleanup() { flight_control_.abort_smooth_brake(); }
+
 bool TaskExecutionEngine::stop_control_locked(bool acknowledge_takeover, bool restore_self_check) {
     halt_tree_locked(restore_self_check);
     bool need_cleanup = false;

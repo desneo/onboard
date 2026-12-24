@@ -132,6 +132,8 @@ class FlightControlApi {
     virtual void begin_control(std::uint64_t) {}
     /// 立即中断当前执行在途的异步飞控 RPC 等待，避免停树或接管清理等待阻塞。
     virtual void cancel_execution(std::uint64_t) {}
+    /// 紧急指令（StopMotor/Disarm）无锁即时打断在途高速缓减速清理。
+    virtual void abort_smooth_brake() {}
     /// 接管已触发时须由调度器确认清理完成，才能解除旧执行的飞控发送限制。
     virtual bool end_control(std::uint64_t, bool = false) { return true; }
     virtual bool control_can_advance() const { return true; }

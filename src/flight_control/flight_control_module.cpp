@@ -18,6 +18,7 @@
 #include "flight_control/attitude_conversion.h"
 #include "flight_control/flight_control_events.h"
 #include "flight_control/px4_flight_mode.h"
+#include "flight_control/smooth_brake.h"
 #include "flight_control/terminal_guidance_diagnostics.h"
 #include "flight_control/terminal_guidance_protocol.h"
 #include "state/state_events.h"
@@ -239,6 +240,7 @@ void FlightControlModule::begin_control(std::uint64_t execution_id) {
     std::lock_guard<std::mutex> lock(control_mutex_);
     execution_id_ = execution_id;
     canceled_execution_id_.store(0, std::memory_order_release);
+    smooth_brake_aborted_.store(false, std::memory_order_release);
     active_execution_id_.store(execution_id, std::memory_order_release);
     control_mission_total_ = 0;
     manual_takeover_.start();
@@ -250,8 +252,15 @@ void FlightControlModule::cancel_execution(std::uint64_t execution_id) {
     }
     if (active_execution_id_.load(std::memory_order_acquire) == execution_id) {
         canceled_execution_id_.store(execution_id, std::memory_order_release);
+        control_cv_.notify_all();
         await_hub_.notify_all();
     }
+}
+
+void FlightControlModule::abort_smooth_brake() {
+    smooth_brake_aborted_.store(true, std::memory_order_release);
+    control_cv_.notify_all();
+    await_hub_.notify_all();
 }
 
 bool FlightControlModule::end_control(std::uint64_t execution_id, bool acknowledge_takeover) {
@@ -412,10 +421,18 @@ void FlightControlModule::reset_offboard_state() {
 }
 
 mavsdk::Action::Result FlightControlModule::await_action_result(
-    const std::function<void(mavsdk::Action::ResultCallback)>& register_callback) {
+    const std::function<void(mavsdk::Action::ResultCallback)>& register_callback, bool allow_when_canceled) {
     return await_hub_.await<mavsdk::Action::Result>(
         register_callback, mavsdk::Action::Result::ConnectionError, mavsdk::Action::Result::Timeout, kAsyncRpcTimeout,
-        [this]() { return !running_.load() || !connected_.load() || is_takeover_or_canceled(); });
+        [this, allow_when_canceled]() {
+            if (!running_.load() || !connected_.load() || control_gate_.load() == ControlGate::Takeover) {
+                return true;
+            }
+            if (allow_when_canceled) {
+                return smooth_brake_aborted_.load(std::memory_order_acquire);
+            }
+            return is_takeover_or_canceled();
+        });
 }
 
 mavsdk::Mission::Result FlightControlModule::await_mission_result(
@@ -1875,14 +1892,15 @@ bool FlightControlModule::return_to_launch(std::string& error) {
     return true;
 }
 
-bool FlightControlModule::hold(std::string& error) {
+bool FlightControlModule::send_hold_command(bool allow_when_canceled, std::string& error) {
     auto plugins = ensure_connected_plugins(error, "Hold");
     if (!plugins || !expect_action(ManualTakeover::Action::Hold, error)) {
         return false;
     }
     report_command_started("Hold");
     const auto result = await_action_result(
-        [action = plugins->action](mavsdk::Action::ResultCallback cb) { action->hold_async(std::move(cb)); });
+        [action = plugins->action](mavsdk::Action::ResultCallback cb) { action->hold_async(std::move(cb)); },
+        allow_when_canceled);
     if (result != mavsdk::Action::Result::Success) {
         action_failed(ManualTakeover::Action::Hold);
         error = "下发飞控Hold 失败: " + result_text(result);
@@ -1891,6 +1909,29 @@ bool FlightControlModule::hold(std::string& error) {
     }
     SPDLOG_INFO("下发飞控指令成功: 保持（Hold）");
     return true;
+}
+
+bool FlightControlModule::hold(std::string& error) {
+    auto plugins = ensure_connected_plugins(error, "Hold");
+    if (!plugins || !wait_for_control(error)) {
+        return false;
+    }
+    OffboardHandle current_handle;
+    {
+        std::lock_guard<std::mutex> lock(offboard_mutex_);
+        current_handle = offboard_handle_;
+    }
+    std::string brake_error;
+    const auto brake_outcome = run_smooth_brake(/*allow_start_offboard=*/true, /*allow_when_canceled=*/false,
+                                                current_handle, {}, brake_error);
+    if (brake_outcome == SmoothBrakeOutcome::Interrupted) {
+        error = brake_error.empty() ? "高速悬停缓减速被接管或新指令中止" : brake_error;
+        return false;
+    }
+    if (brake_outcome == SmoothBrakeOutcome::StartFailed) {
+        SPDLOG_WARN("高速悬停切入 Offboard 缓减速失败，降级直接下发 Hold: {}", brake_error);
+    }
+    return send_hold_command(/*allow_when_canceled=*/false, error);
 }
 
 bool FlightControlModule::stop_motor(std::string& error) {
@@ -2516,6 +2557,236 @@ void FlightControlModule::discard_offboard_state() {
     SPDLOG_WARN("已仅清理机载本地 Offboard 状态，未向飞控下发模式切换指令");
 }
 
+void FlightControlModule::replace_offboard_handle_if_matching(const OffboardHandle& handle, bool during_stop) {
+    auto plugins = current_plugins();
+    OffboardHandle replacement;
+    if (!during_stop && connected_ && plugins && plugins->system) {
+        replacement =
+            OffboardHandle{plugins->mavsdk, plugins->system, std::make_shared<mavsdk::Offboard>(plugins->system)};
+    }
+    OffboardHandle old_handle;
+    {
+        std::lock_guard<std::mutex> lock(offboard_mutex_);
+        if (offboard_handle_.offboard == handle.offboard) {
+            old_handle = std::move(offboard_handle_);
+            if (!during_stop && connected_ && replacement.offboard && old_handle.system == replacement.system) {
+                offboard_handle_ = std::move(replacement);
+            }
+        }
+    }
+    old_handle = {};
+    replacement = {};
+}
+
+FlightControlModule::SmoothBrakeOutcome FlightControlModule::run_smooth_brake(
+    bool allow_start_offboard, bool allow_when_canceled, const OffboardHandle& existing_handle,
+    ManualTakeover::Clock::time_point offboard_started_at, std::string& error) {
+    auto interrupted = [this, allow_when_canceled]() {
+        if (!running_.load() || !connected_.load() || control_gate_.load() == ControlGate::Takeover ||
+            smooth_brake_aborted_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        return !allow_when_canceled && is_takeover_or_canceled();
+    };
+    if (interrupted()) {
+        error = "缓减速启动前已触发接管、急停或中止";
+        return SmoothBrakeOutcome::Interrupted;
+    }
+
+    SmoothBrakeConfig brake_cfg{};
+    brake_cfg.enter_xy_speed_m_s = config_.fc_smooth_hover_enter_xy_speed_m_s;
+    brake_cfg.enter_z_speed_m_s = config_.fc_smooth_hover_enter_z_speed_m_s;
+    brake_cfg.enter_tilt_deg = config_.fc_smooth_hover_enter_tilt_deg;
+    brake_cfg.exit_xy_speed_m_s = config_.fc_smooth_hover_exit_xy_speed_m_s;
+    brake_cfg.exit_z_speed_m_s = config_.fc_smooth_hover_exit_z_speed_m_s;
+    brake_cfg.exit_tilt_deg = config_.fc_smooth_hover_exit_tilt_deg;
+    brake_cfg.settle_ms = config_.fc_smooth_hover_settle_ms;
+    brake_cfg.decel_xy_m_s2 = config_.fc_smooth_hover_decel_xy_m_s2;
+    brake_cfg.decel_z_m_s2 = config_.fc_smooth_hover_decel_z_m_s2;
+    brake_cfg.max_duration_ms = config_.fc_smooth_hover_max_duration_ms;
+
+    SmoothBrakeController controller(brake_cfg);
+    const OwnMotionState initial_motion = own_motion_state();
+    if (!controller.needs_brake(initial_motion)) {
+        return SmoothBrakeOutcome::NotNeeded;
+    }
+
+    OffboardHandle handle = existing_handle;
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(offboard_mutex_);
+        if (!handle.offboard) {
+            handle = offboard_handle_;
+        }
+        gen = offboard_generation_;
+        offboard_setpoint_kind_ = OffboardSetpointKind::None;
+        acceleration_setpoint_.reset();
+    }
+    if (!handle.offboard) {
+        error = "Offboard 控制句柄不可用";
+        return SmoothBrakeOutcome::StartFailed;
+    }
+
+    const auto now_start = SmoothBrakeController::Clock::now();
+    controller.reset(initial_motion, now_start);
+    const auto first_step = controller.step(initial_motion, 0.0, now_start);
+    if (first_step.telemetry_invalid) {
+        return SmoothBrakeOutcome::NotNeeded;
+    }
+
+    auto to_mavsdk_vel = [](const plane::common::NedVelocity& vel) {
+        mavsdk::Offboard::VelocityNedYaw sp{};
+        sp.north_m_s = static_cast<float>(vel.north_m_s);
+        sp.east_m_s = static_cast<float>(vel.east_m_s);
+        sp.down_m_s = static_cast<float>(vel.down_m_s);
+        sp.yaw_deg = static_cast<float>(vel.yaw_deg);
+        return sp;
+    };
+
+    bool started_offboard_here = false;
+    bool in_offboard_now = false;
+    {
+        std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+        in_offboard_now = cache_.mode_updated != ManualTakeover::Clock::time_point{} &&
+                          cache_.flight_mode == mavsdk::Telemetry::FlightMode::Offboard;
+    }
+    if (allow_start_offboard && !in_offboard_now) {
+        const auto init_sp = to_mavsdk_vel(first_step.setpoint);
+        for (int frame = 0; frame < 2; ++frame) {
+            if (frame > 0) {
+                std::unique_lock<std::mutex> lock(control_mutex_);
+                control_cv_.wait_for(lock, kBodyRatePrestartInterval, interrupted);
+                if (interrupted()) {
+                    error = "高速悬停预发 Offboard 设定值期间被中止";
+                    return SmoothBrakeOutcome::Interrupted;
+                }
+            }
+            const auto send_res = send_velocity_setpoint_on(handle.offboard, init_sp, std::nullopt);
+            report_offboard_result("Offboard 缓减速", send_res);
+            if (send_res != mavsdk::Offboard::Result::Success) {
+                error = "高速悬停预发 Offboard 速度失败: " + result_text(send_res);
+                return SmoothBrakeOutcome::StartFailed;
+            }
+        }
+        if (!start_offboard_and_commit(
+                handle, gen,
+                [this]() {
+                    offboard_setpoint_kind_ = OffboardSetpointKind::None;
+                    acceleration_setpoint_.reset();
+                },
+                error)) {
+            return interrupted() ? SmoothBrakeOutcome::Interrupted : SmoothBrakeOutcome::StartFailed;
+        }
+        started_offboard_here = true;
+    }
+
+    struct StartedOffboardCleanup {
+        FlightControlModule& self;
+        const OffboardHandle& handle;
+        bool active;
+        ~StartedOffboardCleanup() {
+            if (!active) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(self.offboard_mutex_);
+                self.offboard_active_ = false;
+                self.offboard_start_attempted_ = false;
+                self.offboard_started_at_ = {};
+                self.offboard_setpoint_kind_ = OffboardSetpointKind::None;
+                self.acceleration_setpoint_.reset();
+                ++self.offboard_generation_;
+            }
+            self.replace_offboard_handle_if_matching(handle, /*during_stop=*/false);
+        }
+    } started_cleanup{*this, handle, started_offboard_here};
+
+    SPDLOG_INFO(
+        "启动高速受控缓减速: v_xy={:.2f} m/s vd={:.2f} m/s tilt={:.1f} deg decel_xy={:.1f} m/s^2 "
+        "decel_z={:.1f} m/s^2 max_duration_ms={}",
+        normalize_log_zero(first_step.measured_xy_speed_m_s, 2),
+        normalize_log_zero(first_step.measured_z_speed_m_s, 2), normalize_log_zero(first_step.measured_tilt_deg, 1),
+        normalize_log_zero(brake_cfg.decel_xy_m_s2, 1), normalize_log_zero(brake_cfg.decel_z_m_s2, 1),
+        brake_cfg.max_duration_ms);
+
+    const auto step_period = std::chrono::milliseconds(kOffboardIntervalMs);
+    auto last_tick = now_start;
+    auto next_tick = now_start;
+    int consecutive_send_failures = 0;
+
+    while (true) {
+        if (interrupted()) {
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(SmoothBrakeController::Clock::now() - now_start)
+                    .count();
+            SPDLOG_WARN("高速受控缓减速被接管、急停或取消中断: elapsed_ms={}", elapsed_ms);
+            error = "高速受控缓减速被中断";
+            return SmoothBrakeOutcome::Interrupted;
+        }
+
+        if (!allow_start_offboard) {
+            std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+            const bool mode_known = cache_.mode_updated != ManualTakeover::Clock::time_point{} &&
+                                    cache_.flight_mode != mavsdk::Telemetry::FlightMode::Unknown &&
+                                    (offboard_started_at == ManualTakeover::Clock::time_point{} ||
+                                     cache_.mode_updated >= offboard_started_at);
+            if (mode_known && cache_.flight_mode != mavsdk::Telemetry::FlightMode::Offboard) {
+                SPDLOG_WARN("高速受控缓减速期间飞控已离开 Offboard 模式（flight_mode={}），停止缓减速",
+                            magic_enum::enum_name(cache_.flight_mode));
+                error = "飞控已离开 Offboard 模式";
+                return SmoothBrakeOutcome::Interrupted;
+            }
+        }
+
+        const auto now = SmoothBrakeController::Clock::now();
+        const double dt_s = std::chrono::duration<double>(now - last_tick).count();
+        last_tick = now;
+
+        const OwnMotionState motion = own_motion_state();
+        const auto step = controller.step(motion, dt_s, now);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - now_start).count();
+        if (step.telemetry_invalid) {
+            SPDLOG_WARN("高速受控缓减速期间运动遥测失效，结束缓减速并转入 Hold: elapsed_ms={}", elapsed_ms);
+            return SmoothBrakeOutcome::Completed;
+        }
+        if (step.settled) {
+            SPDLOG_INFO(
+                "高速受控缓减速达标，准备切入 Hold: elapsed_ms={} v_xy={:.2f} m/s vd={:.2f} m/s tilt={:.1f} deg",
+                elapsed_ms, normalize_log_zero(step.measured_xy_speed_m_s, 2),
+                normalize_log_zero(step.measured_z_speed_m_s, 2), normalize_log_zero(step.measured_tilt_deg, 1));
+            return SmoothBrakeOutcome::Completed;
+        }
+        if (step.timed_out) {
+            SPDLOG_WARN(
+                "高速受控缓减速达到最大保护时长，强制切入 Hold: elapsed_ms={} v_xy={:.2f} m/s vd={:.2f} m/s "
+                "tilt={:.1f} deg",
+                elapsed_ms, normalize_log_zero(step.measured_xy_speed_m_s, 2),
+                normalize_log_zero(step.measured_z_speed_m_s, 2), normalize_log_zero(step.measured_tilt_deg, 1));
+            return SmoothBrakeOutcome::Completed;
+        }
+
+        const auto send_res = send_velocity_setpoint_on(handle.offboard, to_mavsdk_vel(step.setpoint), std::nullopt);
+        report_offboard_result("Offboard 缓减速", send_res);
+        if (send_res != mavsdk::Offboard::Result::Success) {
+            if (++consecutive_send_failures >= 3) {
+                SPDLOG_WARN("高速受控缓减速设定值连续下发失败，结束缓减速并切入 Hold: result={}",
+                            result_text(send_res));
+                return SmoothBrakeOutcome::Completed;
+            }
+        } else {
+            consecutive_send_failures = 0;
+        }
+
+        next_tick += step_period;
+        const auto after_send = SmoothBrakeController::Clock::now();
+        if (next_tick < after_send) {
+            next_tick = after_send + step_period;
+        }
+        std::unique_lock<std::mutex> lock(control_mutex_);
+        control_cv_.wait_until(lock, next_tick, interrupted);
+    }
+}
+
 void FlightControlModule::clear_offboard() { clear_offboard_impl(/*during_stop=*/false); }
 
 void FlightControlModule::clear_offboard_impl(bool during_stop) {
@@ -2523,7 +2794,6 @@ void FlightControlModule::clear_offboard_impl(bool during_stop) {
     if (!during_stop) {
         wait_for_control(error);
     }
-    auto plugins = current_plugins();
     bool mode_known = false;
     mavsdk::Telemetry::FlightMode observed_mode = mavsdk::Telemetry::FlightMode::Unknown;
     ManualTakeover::Clock::time_point observed_mode_at{};
@@ -2565,7 +2835,14 @@ void FlightControlModule::clear_offboard_impl(bool during_stop) {
                 SPDLOG_INFO("飞控当前不在 Offboard 模式（flight_mode={}），跳过末制导退出 Hold 下发",
                             magic_enum::enum_name(observed_mode));
             } else {
-                static_cast<void>(hold(error));
+                std::string brake_error;
+                const auto outcome = run_smooth_brake(/*allow_start_offboard=*/false, /*allow_when_canceled=*/true,
+                                                      handle, started_at, brake_error);
+                if (outcome == SmoothBrakeOutcome::Interrupted) {
+                    replace_offboard_handle_if_matching(handle, /*during_stop=*/false);
+                    return;
+                }
+                static_cast<void>(send_hold_command(/*allow_when_canceled=*/true, error));
             }
         }
         return;
@@ -2573,34 +2850,24 @@ void FlightControlModule::clear_offboard_impl(bool during_stop) {
     if (!stop_required || !handle.offboard) {
         return;
     }
-    auto replace_offboard_handle = [&]() {
-        OffboardHandle replacement;
-        if (!during_stop && connected_ && plugins && plugins->system) {
-            replacement =
-                OffboardHandle{plugins->mavsdk, plugins->system, std::make_shared<mavsdk::Offboard>(plugins->system)};
-        }
-        OffboardHandle old_handle;
-        {
-            std::lock_guard<std::mutex> lock(offboard_mutex_);
-            if (offboard_handle_.offboard == handle.offboard) {
-                old_handle = std::move(offboard_handle_);
-                if (!during_stop && connected_ && replacement.offboard && old_handle.system == replacement.system) {
-                    offboard_handle_ = std::move(replacement);
-                }
-            }
-        }
-        old_handle = {};
-        replacement = {};
-    };
     if (confirmed_not_offboard) {
-        replace_offboard_handle();
+        replace_offboard_handle_if_matching(handle, during_stop);
         SPDLOG_INFO("飞控当前不在 Offboard 模式（flight_mode={}），仅清理本地 Offboard 状态",
                     magic_enum::enum_name(observed_mode));
         return;
     }
+    if (!during_stop) {
+        std::string brake_error;
+        const auto outcome = run_smooth_brake(/*allow_start_offboard=*/false, /*allow_when_canceled=*/true, handle,
+                                              started_at, brake_error);
+        if (outcome == SmoothBrakeOutcome::Interrupted) {
+            replace_offboard_handle_if_matching(handle, /*during_stop=*/false);
+            return;
+        }
+    }
     if (!expect_action(ManualTakeover::Action::Hold, error)) {
         // 析构只撤销 MAVSDK 内部定时发送及在途回调，保留飞手选定的飞行模式。
-        replace_offboard_handle();
+        replace_offboard_handle_if_matching(handle, during_stop);
         return;
     }
     report_command_started("OffboardStop");

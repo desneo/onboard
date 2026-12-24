@@ -44,6 +44,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
 
     void begin_control(std::uint64_t execution_id) override;
     void cancel_execution(std::uint64_t execution_id) override;
+    void abort_smooth_brake() override;
     bool end_control(std::uint64_t execution_id, bool acknowledge_takeover = false) override;
     bool control_can_advance() const override;
 
@@ -155,6 +156,12 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::shared_ptr<const PluginSet> current_plugins() const;
     void reset_offboard_state();
     void clear_offboard_impl(bool during_stop);
+    enum class SmoothBrakeOutcome { NotNeeded, Completed, Interrupted, StartFailed };
+    SmoothBrakeOutcome run_smooth_brake(bool allow_start_offboard, bool allow_when_canceled,
+                                        const OffboardHandle& existing_handle,
+                                        ManualTakeover::Clock::time_point offboard_started_at, std::string& error);
+    bool send_hold_command(bool allow_when_canceled, std::string& error);
+    void replace_offboard_handle_if_matching(const OffboardHandle& handle, bool during_stop);
     void request_landed_state_stream_if_needed();
     void request_motion_telemetry_rates_if_needed();
     void request_current_mode_stream_if_needed();
@@ -187,7 +194,8 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool start_offboard_and_commit(const OffboardHandle& handle, std::uint64_t gen,
                                    const std::function<void()>& commit_setpoint_locked, std::string& error);
     mavsdk::Action::Result await_action_result(
-        const std::function<void(mavsdk::Action::ResultCallback)>& register_callback);
+        const std::function<void(mavsdk::Action::ResultCallback)>& register_callback,
+        bool allow_when_canceled = false);
     mavsdk::Mission::Result await_mission_result(
         const std::function<void(mavsdk::Mission::ResultCallback)>& register_callback);
     mavsdk::Offboard::Result await_offboard_result(
@@ -236,6 +244,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::uint64_t execution_id_ = 0;
     std::atomic<std::uint64_t> active_execution_id_{0};
     std::atomic<std::uint64_t> canceled_execution_id_{0};
+    std::atomic<bool> smooth_brake_aborted_{false};
     ManualTakeover::Clock::time_point mission_requested_at_{};
     int control_mission_total_ = 0;
     std::optional<ManualTakeoverEvent> takeover_event_;

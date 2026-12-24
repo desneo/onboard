@@ -51,6 +51,7 @@ class TaskExecutionEngine final : public plane::core::IModule,
     bool start_command(std::uint64_t execution_id, const plane::common::Command& command,
                        std::string& error) override;
     bool abort(bool acknowledge_takeover = false) override;
+    void cancel_cleanup() override;
     bool control_can_advance() const override;
     std::optional<plane::common::MidcourseState> midcourse_state() const override;
 

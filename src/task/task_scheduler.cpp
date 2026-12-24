@@ -243,10 +243,14 @@ void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTim
 
 void TaskScheduler::on_command(const plane::common::Command& command, ControlTime received_at) {
     using plane::common::CommandType;
+    const bool priority = command.type == CommandType::Disarm || command.type == CommandType::StopMotor;
+    if (priority && engine_ != nullptr) {
+        // 紧急指令在获取 dispatch_mutex_ 前无锁打断在途高速缓减速，防止急停被清理等待阻塞。
+        engine_->cancel_cleanup();
+    }
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
     if (!running_) return;
     const bool self_check = command.type == CommandType::SelfCheck;
-    const bool priority = command.type == CommandType::Disarm || command.type == CommandType::StopMotor;
     ControlKind current;
     {
         std::lock_guard<std::mutex> lock(mutex_);

@@ -192,6 +192,12 @@ if(BUILD_TESTING)
   target_link_libraries(manual_takeover_test PRIVATE MAVSDK::mavsdk)
   add_test(NAME manual_takeover COMMAND manual_takeover_test)
 
+  add_executable(smooth_brake_test tests/unit/smooth_brake_test.cpp)
+  target_include_directories(smooth_brake_test PRIVATE src)
+  target_compile_options(smooth_brake_test PRIVATE -Wall -Wextra)
+  target_link_libraries(smooth_brake_test PRIVATE plane::common_include)
+  add_test(NAME smooth_brake COMMAND smooth_brake_test)
+
   add_executable(task_scheduler_takeover_test tests/unit/task_scheduler_takeover_test.cpp)
   target_compile_options(task_scheduler_takeover_test PRIVATE -Wall -Wextra)
   target_link_libraries(task_scheduler_takeover_test PRIVATE

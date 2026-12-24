@@ -110,7 +110,17 @@ int main() {
         defaults.midcourse_config_file != "lib/midcourse_algorithm.ini" ||
         !defaults.midcourse_enter_on_handover || defaults.px4_terminal_status_validity_ms != 200 ||
         defaults.px4_terminal_start_timeout_ms != 200 || defaults.px4_terminal_status_timeout_ms != 1000 ||
-        defaults.px4_terminal_stop_timeout_ms != 4000) {
+        defaults.px4_terminal_stop_timeout_ms != 4000 ||
+        defaults.fc_smooth_hover_enter_xy_speed_m_s != 8.0 ||
+        defaults.fc_smooth_hover_enter_z_speed_m_s != 2.5 ||
+        defaults.fc_smooth_hover_enter_tilt_deg != 18.0 ||
+        defaults.fc_smooth_hover_exit_xy_speed_m_s != 5.0 ||
+        defaults.fc_smooth_hover_exit_z_speed_m_s != 1.0 ||
+        defaults.fc_smooth_hover_exit_tilt_deg != 12.0 ||
+        defaults.fc_smooth_hover_settle_ms != 100 ||
+        defaults.fc_smooth_hover_decel_xy_m_s2 != 5.5 ||
+        defaults.fc_smooth_hover_decel_z_m_s2 != 4.0 ||
+        defaults.fc_smooth_hover_max_duration_ms != 10000) {
         return 28;
     }
 
@@ -706,6 +716,15 @@ int main() {
              "[flight_control]\nheartbeat_timeout_ms = 0\n",
              "[flight_control]\nroute_speed_m_s = 0\n",
              "[flight_control]\nroute_speed_m_s = inf\n",
+             "[flight_control]\nsmooth_hover_enter_xy_speed_m_s = 0\n",
+             "[flight_control]\nsmooth_hover_exit_xy_speed_m_s = 8.0\n",
+             "[flight_control]\nsmooth_hover_exit_z_speed_m_s = 2.5\n",
+             "[flight_control]\nsmooth_hover_enter_tilt_deg = 90.0\n",
+             "[flight_control]\nsmooth_hover_exit_tilt_deg = 18.0\n",
+             "[flight_control]\nsmooth_hover_settle_ms = -1\n",
+             "[flight_control]\nsmooth_hover_decel_xy_m_s2 = 0\n",
+             "[flight_control]\nsmooth_hover_decel_z_m_s2 = -2\n",
+             "[flight_control]\nsmooth_hover_max_duration_ms = 0\n",
              "[behavior_tree]\nnode_timeout_ms = 0\n",
              "[behavior_tree]\nheight_adjust_tolerance_m = 0\n",
              "[behavior_tree]\nheight_adjust_tolerance_m = -0.1\n",
@@ -717,6 +736,31 @@ int main() {
             config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::E2e) {
             return 81;
         }
+    }
+    if (!write_main("[flight_control]\n"
+                    "smooth_hover_enter_xy_speed_m_s = 6.5\n"
+                    "smooth_hover_enter_z_speed_m_s = 2.5\n"
+                    "smooth_hover_enter_tilt_deg = 18.0\n"
+                    "smooth_hover_exit_xy_speed_m_s = 1.5\n"
+                    "smooth_hover_exit_z_speed_m_s = 0.6\n"
+                    "smooth_hover_exit_tilt_deg = 8.0\n"
+                    "smooth_hover_settle_ms = 0\n"
+                    "smooth_hover_decel_xy_m_s2 = 2.5\n"
+                    "smooth_hover_decel_z_m_s2 = 2.0\n"
+                    "smooth_hover_max_duration_ms = 12000\n",
+                    tree_options) ||
+        !plane::core::load_config(path, config, &first) ||
+        config.fc_smooth_hover_enter_xy_speed_m_s != 6.5 ||
+        config.fc_smooth_hover_enter_z_speed_m_s != 2.5 ||
+        config.fc_smooth_hover_enter_tilt_deg != 18.0 ||
+        config.fc_smooth_hover_exit_xy_speed_m_s != 1.5 ||
+        config.fc_smooth_hover_exit_z_speed_m_s != 0.6 ||
+        config.fc_smooth_hover_exit_tilt_deg != 8.0 ||
+        config.fc_smooth_hover_settle_ms != 0 ||
+        config.fc_smooth_hover_decel_xy_m_s2 != 2.5 ||
+        config.fc_smooth_hover_decel_z_m_s2 != 2.0 ||
+        config.fc_smooth_hover_max_duration_ms != 12000) {
+        return 83;
     }
     if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
         config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal ||

@@ -180,6 +180,16 @@ pgrep -a -x plane
 | `flight_control.heartbeat_timeout_ms` | `5000` | 飞控 MAVSDK 心跳超时（ms） |
 | `flight_control.telemetry_rate_hz` | `30` | 飞控核心运动遥测（`position`、`velocity_ned`、`attitude_euler`）请求频率（Hz，正整数） |
 | `flight_control.route_speed_m_s` | `5.0` | 航点、航线及航线开始前临时高度调整的飞行速度（m/s） |
+| `flight_control.smooth_hover_enter_xy_speed_m_s` | `8.0` | 触发高速受控缓减速的水平速度进入阈值（m/s，有限正数） |
+| `flight_control.smooth_hover_enter_z_speed_m_s` | `2.5` | 触发高速受控缓减速的垂向速度进入阈值（m/s，有限正数） |
+| `flight_control.smooth_hover_enter_tilt_deg` | `18.0` | 触发高速受控缓减速的姿态倾角进入阈值（deg，`(0, 90)`） |
+| `flight_control.smooth_hover_exit_xy_speed_m_s` | `5.0` | 缓减速达标切 `Hold` 的水平速度退出阈值（m/s，须 `< enter_xy`） |
+| `flight_control.smooth_hover_exit_z_speed_m_s` | `1.0` | 缓减速达标切 `Hold` 的垂向速度退出阈值（m/s，须 `< enter_z`） |
+| `flight_control.smooth_hover_exit_tilt_deg` | `12.0` | 缓减速达标切 `Hold` 的姿态倾角退出阈值（deg，须 `< enter_tilt`） |
+| `flight_control.smooth_hover_settle_ms` | `100` | 缓减速满足退出阈值后的连续稳定去抖时长（ms，非负整数） |
+| `flight_control.smooth_hover_decel_xy_m_s2` | `5.5` | 高速受控缓减速的水平最大减速度（m/s²，有限正数） |
+| `flight_control.smooth_hover_decel_z_m_s2` | `4.0` | 高速受控缓减速的垂向最大减速度（m/s²，有限正数） |
+| `flight_control.smooth_hover_max_duration_ms` | `10000` | 高速受控缓减速最长保护时长（ms，正整数），超时告警并切 `Hold` |
 | `behavior_tree.tree_update_rate_hz` | 必填（正整数） | 行为树刷新频率（Hz），同时决定中制导调用周期 `update_dt_s = 1 / tree_update_rate_hz` |
 | `behavior_tree.node_timeout_ms` | `600000` | 普通行为树节点统一超时（ms，含起飞与航线前调高；正式 `Route` 等待飞控任务完成） |
 | `behavior_tree.mission_start_timeout_ms` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |

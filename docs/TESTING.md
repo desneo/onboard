@@ -586,3 +586,8 @@ python3 tools/fleetctl.py test-agent-info --count 1
   3. `TargetLost`、`SeekerTimeout`、`onboard_terminal.timeout_ms` 超时、捷联 `body_rate_valid = false`、未 `ready` 激活、`seeker_type` 不匹配及非艾晟两轴型号拒收等异常路径均正确切 `Hold` 并判失败；
   4. `midcourse_onboard_terminal` 模式 `WaitTarget → Midcourse → OnboardTerminal` 全流程交班不断开 Offboard、不发送飞控 `TUNNEL Start/Stop`，且既有 `midcourse_px4_terminal`、`midcourse_e2e`、`e2e` 三条打击路径零回归。
 - **板端部署与依赖检查**：全量部署至 `uav1`（`/home/firefly/plane`）后核对 `lib/libterminal_alg.so`、`lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini` 随包到位、`ldd ./plane` 直连 `libterminal_alg.so` 且无 `not found`、`./plane --deps-check` 输出 `terminal_alg_status=Ok`，切换 `guidance_mode = midcourse_onboard_terminal`（D75 预置自动命中 `lib/terminal_two_axis_gimbal.ini`）时核对飞控建连后 `ATTITUDE` 遥测请求频率提升至 `attitude_rate_hz=100` 及 D75 SITL 闭环表现。
+
+## 15. 高速受控缓减速悬停验证
+
+- **自动化单测**：在 ARM64 板端运行 `smooth_brake_test`、`config_simulation_test` 与 `task_scheduler_takeover_test`，核对低速平飞直通（0 ms 不触发）、高速水平/垂向双边钳位斜坡（强风阻不反推加速、顺风大惯性 `v_lead_cap` 误差封顶）、`smooth_hover_settle_ms` 去抖、最大时长超时兜底、10 项 `[flight_control].smooth_hover_*` 配置校验，以及 `StopMotor`/`Disarm` 触发 `cancel_cleanup()` 无锁打断。
+- **板端 + SITL 实飞全矩阵**：覆盖低速 `Mission`/`Hover` 0 ms 直通、高速 `Route`/`Waypoint` 下发 `Hover` 切 `Offboard` 缓减速达标切 `Hold`、全部 4 种 `AntiUav` 制导分支（`midcourse_px4_terminal` 含 3 s 平滑无 `ALTCTL` 退场、`e2e`、`midcourse_e2e`、`midcourse_onboard_terminal`）高低速中止，以及缓减速期间人工接管（保留飞手模式不发 `Hold`）与 `StopMotor` 急停打断。

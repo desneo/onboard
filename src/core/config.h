@@ -105,6 +105,16 @@ struct AppConfig {
     int fc_heartbeat_timeout_ms = 5000;
     int fc_telemetry_rate_hz = 30;  ///< 飞控核心运动遥测（位置、NED 速度、欧拉角姿态）请求频率（Hz）。
     double fc_route_speed_m_s = 5.0;
+    double fc_smooth_hover_enter_xy_speed_m_s = 8.0;
+    double fc_smooth_hover_enter_z_speed_m_s = 2.5;
+    double fc_smooth_hover_enter_tilt_deg = 18.0;
+    double fc_smooth_hover_exit_xy_speed_m_s = 5.0;
+    double fc_smooth_hover_exit_z_speed_m_s = 1.0;
+    double fc_smooth_hover_exit_tilt_deg = 12.0;
+    int fc_smooth_hover_settle_ms = 100;
+    double fc_smooth_hover_decel_xy_m_s2 = 5.5;
+    double fc_smooth_hover_decel_z_m_s2 = 4.0;
+    int fc_smooth_hover_max_duration_ms = 10000;
 
     /// 是否仿真飞机：udp 链路且 fc_udp_url 端口处于当前 SITL 的 14580-14589，
     /// 或兼容的旧端口 14280-14289 时置为 true，同时用于 AgentInfo.isSim。

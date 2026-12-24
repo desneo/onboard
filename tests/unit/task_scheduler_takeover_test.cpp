@@ -118,6 +118,7 @@ class TestEngine final : public task::TaskExecutionEngineApi {
     }
 
     bool control_can_advance() const override { return gate_open; }
+    void cancel_cleanup() override { ++cleanup_cancels; }
 
     std::vector<std::uint64_t> starts;
     std::vector<common::CommandType> commands;
@@ -131,6 +132,7 @@ class TestEngine final : public task::TaskExecutionEngineApi {
     bool takeover_during_abort = false;
     int aborts = 0;
     int takeover_aborts = 0;
+    int cleanup_cancels = 0;
 };
 
 class TestCommunication final : public communication::CommunicationApi {
@@ -620,6 +622,33 @@ void task_scheduler_flushes_terminal_summaries() {
     }
 }
 
+void task_scheduler_cancels_cleanup_on_emergency_commands() {
+    core::AppConfig config;
+    core::EventBus bus;
+    TestEngine engine;
+    TestCommunication communication;
+    task::TaskScheduler scheduler(bus, config, &engine);
+    scheduler.set_communication(communication);
+    require(scheduler.start(), "任务调度器启动失败");
+
+    auto send_cmd = [&](const std::string& id, common::CommandType type) {
+        common::Command cmd;
+        cmd.commandId = id;
+        cmd.type = type;
+        bus.publish(communication::events::kCommandReceived,
+                    communication::ReceivedControl<common::Command>{cmd, Clock::now()});
+    };
+
+    send_cmd("cmd-hover", common::CommandType::Hover);
+    require(engine.cleanup_cancels == 0, "普通 Hover 指令不应触发紧急清理打断");
+
+    send_cmd("cmd-stop-motor", common::CommandType::StopMotor);
+    require(engine.cleanup_cancels == 1, "StopMotor 必须触发无锁清理打断");
+
+    send_cmd("cmd-disarm", common::CommandType::Disarm);
+    require(engine.cleanup_cancels == 2, "Disarm 必须触发无锁清理打断");
+}
+
 }  // namespace
 
 int main() {
@@ -630,6 +659,7 @@ int main() {
         task_scheduler_reports_complete_lifecycles();
         task_scheduler_handles_synchronous_results_and_abort_races();
         task_scheduler_flushes_terminal_summaries();
+        task_scheduler_cancels_cleanup_on_emergency_commands();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

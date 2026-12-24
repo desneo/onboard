@@ -20,6 +20,8 @@ class TaskExecutionEngineApi {
 
     /// 已进入接管时，正常中止保留该次执行，等待调度器处理接管结果。
     virtual bool abort(bool acknowledge_takeover = false) = 0;
+    /// 紧急指令（StopMotor/Disarm）无锁即时打断在途退出清理（如高速缓减速）。
+    virtual void cancel_cleanup() {}
     virtual bool control_can_advance() const = 0;
 };
 

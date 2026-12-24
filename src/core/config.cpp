@@ -417,6 +417,16 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"flight_control.heartbeat_timeout_ms", "fc_heartbeat_timeout_ms"},
         {"flight_control.telemetry_rate_hz", "fc_telemetry_rate_hz"},
         {"flight_control.route_speed_m_s", "fc_route_speed_m_s"},
+        {"flight_control.smooth_hover_enter_xy_speed_m_s", "fc_smooth_hover_enter_xy_speed_m_s"},
+        {"flight_control.smooth_hover_enter_z_speed_m_s", "fc_smooth_hover_enter_z_speed_m_s"},
+        {"flight_control.smooth_hover_enter_tilt_deg", "fc_smooth_hover_enter_tilt_deg"},
+        {"flight_control.smooth_hover_exit_xy_speed_m_s", "fc_smooth_hover_exit_xy_speed_m_s"},
+        {"flight_control.smooth_hover_exit_z_speed_m_s", "fc_smooth_hover_exit_z_speed_m_s"},
+        {"flight_control.smooth_hover_exit_tilt_deg", "fc_smooth_hover_exit_tilt_deg"},
+        {"flight_control.smooth_hover_settle_ms", "fc_smooth_hover_settle_ms"},
+        {"flight_control.smooth_hover_decel_xy_m_s2", "fc_smooth_hover_decel_xy_m_s2"},
+        {"flight_control.smooth_hover_decel_z_m_s2", "fc_smooth_hover_decel_z_m_s2"},
+        {"flight_control.smooth_hover_max_duration_ms", "fc_smooth_hover_max_duration_ms"},
         {"behavior_tree.tree_update_rate_hz", "bt_update_rate_hz"},
         {"behavior_tree.node_timeout_ms", "bt_node_timeout_ms"},
         {"behavior_tree.mission_start_timeout_ms", "bt_mission_start_timeout_ms"},
@@ -605,6 +615,66 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& onbo
                 throw std::invalid_argument("flight_control.route_speed_m_s 必须为有限正数");
             }
             out.fc_route_speed_m_s = speed;
+        } else if (key == "fc_smooth_hover_enter_xy_speed_m_s") {
+            double speed = 0.0;
+            if (!parse_finite_double(value, speed) || speed <= 0.0) {
+                throw std::invalid_argument("flight_control.smooth_hover_enter_xy_speed_m_s 必须为有限正数");
+            }
+            out.fc_smooth_hover_enter_xy_speed_m_s = speed;
+        } else if (key == "fc_smooth_hover_enter_z_speed_m_s") {
+            double speed = 0.0;
+            if (!parse_finite_double(value, speed) || speed <= 0.0) {
+                throw std::invalid_argument("flight_control.smooth_hover_enter_z_speed_m_s 必须为有限正数");
+            }
+            out.fc_smooth_hover_enter_z_speed_m_s = speed;
+        } else if (key == "fc_smooth_hover_enter_tilt_deg") {
+            double tilt = 0.0;
+            if (!parse_finite_double(value, tilt) || tilt <= 0.0 || tilt >= 90.0) {
+                throw std::invalid_argument("flight_control.smooth_hover_enter_tilt_deg 必须为 (0, 90) 之间的有限数值");
+            }
+            out.fc_smooth_hover_enter_tilt_deg = tilt;
+        } else if (key == "fc_smooth_hover_exit_xy_speed_m_s") {
+            double speed = 0.0;
+            if (!parse_finite_double(value, speed) || speed <= 0.0) {
+                throw std::invalid_argument("flight_control.smooth_hover_exit_xy_speed_m_s 必须为有限正数");
+            }
+            out.fc_smooth_hover_exit_xy_speed_m_s = speed;
+        } else if (key == "fc_smooth_hover_exit_z_speed_m_s") {
+            double speed = 0.0;
+            if (!parse_finite_double(value, speed) || speed <= 0.0) {
+                throw std::invalid_argument("flight_control.smooth_hover_exit_z_speed_m_s 必须为有限正数");
+            }
+            out.fc_smooth_hover_exit_z_speed_m_s = speed;
+        } else if (key == "fc_smooth_hover_exit_tilt_deg") {
+            double tilt = 0.0;
+            if (!parse_finite_double(value, tilt) || tilt <= 0.0 || tilt >= 90.0) {
+                throw std::invalid_argument("flight_control.smooth_hover_exit_tilt_deg 必须为 (0, 90) 之间的有限数值");
+            }
+            out.fc_smooth_hover_exit_tilt_deg = tilt;
+        } else if (key == "fc_smooth_hover_settle_ms") {
+            int settle_ms = 0;
+            if (!parse_non_negative_int(value, settle_ms)) {
+                throw std::invalid_argument("flight_control.smooth_hover_settle_ms 必须为非负整数");
+            }
+            out.fc_smooth_hover_settle_ms = settle_ms;
+        } else if (key == "fc_smooth_hover_decel_xy_m_s2") {
+            double decel = 0.0;
+            if (!parse_finite_double(value, decel) || decel <= 0.0) {
+                throw std::invalid_argument("flight_control.smooth_hover_decel_xy_m_s2 必须为有限正数");
+            }
+            out.fc_smooth_hover_decel_xy_m_s2 = decel;
+        } else if (key == "fc_smooth_hover_decel_z_m_s2") {
+            double decel = 0.0;
+            if (!parse_finite_double(value, decel) || decel <= 0.0) {
+                throw std::invalid_argument("flight_control.smooth_hover_decel_z_m_s2 必须为有限正数");
+            }
+            out.fc_smooth_hover_decel_z_m_s2 = decel;
+        } else if (key == "fc_smooth_hover_max_duration_ms") {
+            const int duration_ms = parse_positive_int(value);
+            if (duration_ms == 0) {
+                throw std::invalid_argument("flight_control.smooth_hover_max_duration_ms 必须为正整数");
+            }
+            out.fc_smooth_hover_max_duration_ms = duration_ms;
         } else if (key == "bt_update_rate_hz") {
             const int rate_hz = parse_positive_int(value);
             if (rate_hz == 0) {
@@ -817,6 +887,18 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& onbo
         if (value == 0) {
             throw std::invalid_argument(std::string("缺少必填配置项 ") + key);
         }
+    }
+    if (out.fc_smooth_hover_exit_xy_speed_m_s >= out.fc_smooth_hover_enter_xy_speed_m_s) {
+        throw std::invalid_argument(
+            "flight_control.smooth_hover_exit_xy_speed_m_s 必须小于 smooth_hover_enter_xy_speed_m_s");
+    }
+    if (out.fc_smooth_hover_exit_z_speed_m_s >= out.fc_smooth_hover_enter_z_speed_m_s) {
+        throw std::invalid_argument(
+            "flight_control.smooth_hover_exit_z_speed_m_s 必须小于 smooth_hover_enter_z_speed_m_s");
+    }
+    if (out.fc_smooth_hover_exit_tilt_deg >= out.fc_smooth_hover_enter_tilt_deg) {
+        throw std::invalid_argument(
+            "flight_control.smooth_hover_exit_tilt_deg 必须小于 smooth_hover_enter_tilt_deg");
     }
     if (anti_uav_uses_e2e(out.anti_uav_guidance_mode)) {
         if (out.e2e_config_file.empty()) {
