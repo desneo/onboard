@@ -13,18 +13,9 @@ namespace plane::core {
 
 inline constexpr int kMinMidcourseTargetHistorySize = 5;
 inline constexpr int kMaxMidcourseTargetHistorySize = 30;
-inline constexpr double kDefaultE2eAutoTrackDistanceM = 200.0;
-inline constexpr int kDefaultE2eTimeoutMs = 300000;
-inline constexpr int kDefaultE2eTerminalTimeoutMs = 60000;
-inline constexpr int kDefaultE2eOpticalLossTimeoutMs = 2000;
-inline constexpr int kDefaultE2eWarmupDurationMs = 2000;
-inline constexpr double kDefaultE2eVMaxMS = 40.0;
 inline constexpr double kMinE2eVMaxMS = 18.0;
 inline constexpr double kMaxE2eVMaxMS = 65.0;
-inline constexpr double kDefaultE2eCagedPitchDeg = -52.0;
-inline constexpr int kDefaultOnboardTerminalControlRateHz = 50;
 inline constexpr int kMaxOnboardTerminalControlRateHz = 500;
-inline constexpr int kDefaultOnboardTerminalTimeoutMs = 60000;
 
 /// 反无任务制导分支：中制导+PX4 飞控末制导、中制导+机载 E2E 末制导、中制导+机载传统末制导，或全程端到端（E2E）。
 enum class AntiUavGuidanceMode {
@@ -103,7 +94,8 @@ struct AppConfig {
     std::string fc_serial_device;
     int fc_serial_baud = 0;
     int fc_heartbeat_timeout_ms = 5000;
-    int fc_telemetry_rate_hz = 30;  ///< 飞控核心运动遥测（位置、NED 速度、欧拉角姿态）请求频率（Hz）。
+    int fc_telemetry_rate_hz = 30;       ///< 飞控核心运动遥测（位置、NED 速度、欧拉角姿态）基础请求频率（Hz）。
+    int fc_high_rate_attitude_hz = 100;  ///< 高响应机载制导分支（e2e/midcourse_e2e/midcourse_onboard_terminal）的 ATTITUDE 请求频率（Hz）。
     double fc_route_speed_m_s = 5.0;
     double fc_smooth_hover_enter_xy_speed_m_s = 8.0;
     double fc_smooth_hover_enter_z_speed_m_s = 2.5;
@@ -145,20 +137,30 @@ struct AppConfig {
     int px4_terminal_stop_timeout_ms = 4000;
 
     std::string e2e_config_file = "config/e2e/config/e2e.ini";
-    double e2e_auto_track_distance_m = kDefaultE2eAutoTrackDistanceM;
-    int e2e_timeout_ms = kDefaultE2eTimeoutMs;
-    int e2e_terminal_timeout_ms = kDefaultE2eTerminalTimeoutMs;
-    int e2e_optical_loss_timeout_ms = kDefaultE2eOpticalLossTimeoutMs;
-    int e2e_warmup_duration_ms = kDefaultE2eWarmupDurationMs;
-    double e2e_v_max_m_s = kDefaultE2eVMaxMS;
+    double e2e_auto_track_distance_m = 200.0;
+    int e2e_timeout_ms = 300000;
+    int e2e_terminal_timeout_ms = 60000;
+    int e2e_optical_loss_timeout_ms = 2000;
+    int e2e_warmup_duration_ms = 2000;
+    double e2e_v_max_m_s = 40.0;
     bool e2e_gaze_assist_enable = true;
-    double e2e_caged_pitch_deg = kDefaultE2eCagedPitchDeg;
+    double e2e_caged_pitch_deg = -52.0;
 
     std::string onboard_terminal_config_dir = "lib";
     std::string onboard_terminal_config_file;
-    int onboard_terminal_control_rate_hz = kDefaultOnboardTerminalControlRateHz;
-    int onboard_terminal_timeout_ms = kDefaultOnboardTerminalTimeoutMs;
+    int onboard_terminal_control_rate_hz = 50;
+    int onboard_terminal_timeout_ms = 60000;
 };
+
+/// 计算飞控建连时实际请求的 ATTITUDE 遥测频率（Hz）。
+/// 高响应机载制导分支取 max(fc_telemetry_rate_hz, fc_high_rate_attitude_hz)，其余分支取 fc_telemetry_rate_hz。
+inline constexpr int effective_fc_attitude_rate_hz(const AppConfig& config) {
+    if (!anti_uav_uses_high_rate_attitude(config.anti_uav_guidance_mode)) {
+        return config.fc_telemetry_rate_hz;
+    }
+    return config.fc_high_rate_attitude_hz > config.fc_telemetry_rate_hz ? config.fc_high_rate_attitude_hz
+                                                                         : config.fc_telemetry_rate_hz;
+}
 
 /// 根据吊舱型号（pod_model）解析公共导引头类型。
 /// 未知或未配置型号返回 plane::common::SeekerType::Unknown。

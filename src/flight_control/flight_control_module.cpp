@@ -180,8 +180,9 @@ bool FlightControlModule::start() {
         report_command_failed("飞控连接初始化失败: " + url + " (" + result_text(result) + ")");
         return false;
     }
-    SPDLOG_INFO("飞控连接参数: url={} fc_heartbeat_timeout_ms={} telemetry_rate_hz={}", url,
-                config_.fc_heartbeat_timeout_ms, config_.fc_telemetry_rate_hz);
+    SPDLOG_INFO("飞控连接参数: url={} fc_heartbeat_timeout_ms={} telemetry_rate_hz={} attitude_rate_hz={}", url,
+                config_.fc_heartbeat_timeout_ms, config_.fc_telemetry_rate_hz,
+                plane::core::effective_fc_attitude_rate_hz(config_));
 
     {
         std::lock_guard<std::mutex> lock(plugin_set_mutex_);
@@ -1131,16 +1132,13 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
                                             (need_unused_suppression ? 10U : 0U);
     }
 
-    const int configured_rate_hz = config_.fc_telemetry_rate_hz > 0 ? config_.fc_telemetry_rate_hz : 30;
-    const int attitude_rate_hz =
-        plane::core::anti_uav_uses_high_rate_attitude(config_.anti_uav_guidance_mode)
-            ? std::max(configured_rate_hz, 100)
-            : configured_rate_hz;
+    const int configured_rate_hz = config_.fc_telemetry_rate_hz;
+    const int attitude_rate_hz = plane::core::effective_fc_attitude_rate_hz(config_);
     const double rate_hz = static_cast<double>(configured_rate_hz);
     const double attitude_hz = static_cast<double>(attitude_rate_hz);
     auto make_motion_callback = [this, generation, link_gen, configured_rate_hz, attitude_rate_hz](
-                                    const char* stream_name, bool FlightControlModule::*flag) {
-        return [this, generation, link_gen, configured_rate_hz, attitude_rate_hz, stream_name,
+                                    const char* stream_name, int requested_rate_hz, bool FlightControlModule::*flag) {
+        return [this, generation, link_gen, configured_rate_hz, attitude_rate_hz, stream_name, requested_rate_hz,
                 flag](mavsdk::Telemetry::Result result) {
             if (!running_) {
                 return;
@@ -1163,7 +1161,7 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
                 }
             }
             if (result != mavsdk::Telemetry::Result::Success) {
-                SPDLOG_WARN("请求飞控 {} 遥测速率失败: telemetry_rate_hz={} ({})", stream_name, configured_rate_hz,
+                SPDLOG_WARN("请求飞控 {} 遥测速率失败: rate_hz={} ({})", stream_name, requested_rate_hz,
                             result_text(result));
                 return;
             }
@@ -1180,11 +1178,12 @@ void FlightControlModule::request_motion_telemetry_rates_if_needed() {
     // 仅请求一次 set_rate_position_async 即可同时驱动位置与速度遥测。
     if (need_position) {
         plugins->telemetry->set_rate_position_async(
-            rate_hz, make_motion_callback("position", &FlightControlModule::position_rate_configured_));
+            rate_hz, make_motion_callback("position", configured_rate_hz, &FlightControlModule::position_rate_configured_));
     }
     if (need_attitude) {
         plugins->telemetry->set_rate_attitude_euler_async(
-            attitude_hz, make_motion_callback("attitude_euler", &FlightControlModule::attitude_rate_configured_));
+            attitude_hz,
+            make_motion_callback("attitude_euler", attitude_rate_hz, &FlightControlModule::attitude_rate_configured_));
     }
 
     if (!need_unused_suppression) {

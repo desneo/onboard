@@ -585,7 +585,7 @@ python3 tools/fleetctl.py test-agent-info --count 1
   2. 艾晟平台在朝天安装（`gimbal_mount_pitch_deg = 90°`）+ 非零 `omega_body_rad_s` 与 `body_rate_valid = false` 下均按惯性视线角速度输出精确 NED 加速度且不受机体角速度干扰；
   3. `TargetLost`、`SeekerTimeout`、`onboard_terminal.timeout_ms` 超时、捷联 `body_rate_valid = false`、未 `ready` 激活、`seeker_type` 不匹配及非艾晟两轴型号拒收等异常路径均正确切 `Hold` 并判失败；
   4. `midcourse_onboard_terminal` 模式 `WaitTarget → Midcourse → OnboardTerminal` 全流程交班不断开 Offboard、不发送飞控 `TUNNEL Start/Stop`，且既有 `midcourse_px4_terminal`、`midcourse_e2e`、`e2e` 三条打击路径零回归。
-- **板端部署与依赖检查**：全量部署至 `uav1`（`/home/firefly/plane`）后核对 `lib/libterminal_alg.so`、`lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini` 随包到位、`ldd ./plane` 直连 `libterminal_alg.so` 且无 `not found`、`./plane --deps-check` 输出 `terminal_alg_status=Ok`，切换 `guidance_mode = midcourse_onboard_terminal`（D75 预置自动命中 `lib/terminal_two_axis_gimbal.ini`）时核对飞控建连后 `ATTITUDE` 遥测请求频率提升至 `attitude_rate_hz=100` 及 D75 SITL 闭环表现。
+- **板端部署与依赖检查**：全量部署至 `uav1`（`/home/firefly/plane`）后核对 `lib/libterminal_alg.so`、`lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini` 随包到位、`ldd ./plane` 直连 `libterminal_alg.so` 且无 `not found`、`./plane --deps-check` 输出 `terminal_alg_status=Ok`，切换 `guidance_mode = midcourse_onboard_terminal`（D75 预置自动命中 `lib/terminal_two_axis_gimbal.ini`）时核对飞控建连后 `ATTITUDE` 遥测请求频率按 `[flight_control].high_rate_attitude_hz` 提升（默认 `attitude_rate_hz=100`）及 D75 SITL 闭环表现。
 
 ## 15. 高速受控缓减速悬停验证
 

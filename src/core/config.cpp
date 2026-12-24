@@ -416,6 +416,7 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"communication.rx_queue_max", "comm_rx_queue_max"},
         {"flight_control.heartbeat_timeout_ms", "fc_heartbeat_timeout_ms"},
         {"flight_control.telemetry_rate_hz", "fc_telemetry_rate_hz"},
+        {"flight_control.high_rate_attitude_hz", "fc_high_rate_attitude_hz"},
         {"flight_control.route_speed_m_s", "fc_route_speed_m_s"},
         {"flight_control.smooth_hover_enter_xy_speed_m_s", "fc_smooth_hover_enter_xy_speed_m_s"},
         {"flight_control.smooth_hover_enter_z_speed_m_s", "fc_smooth_hover_enter_z_speed_m_s"},
@@ -609,6 +610,12 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& onbo
                 throw std::invalid_argument("flight_control.telemetry_rate_hz 必须为正整数");
             }
             out.fc_telemetry_rate_hz = rate_hz;
+        } else if (key == "fc_high_rate_attitude_hz") {
+            const int rate_hz = parse_positive_int(value);
+            if (rate_hz == 0) {
+                throw std::invalid_argument("flight_control.high_rate_attitude_hz 必须为正整数");
+            }
+            out.fc_high_rate_attitude_hz = rate_hz;
         } else if (key == "fc_route_speed_m_s") {
             double speed = 0.0;
             if (!parse_finite_double(value, speed) || speed <= 0.0) {

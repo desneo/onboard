@@ -600,11 +600,44 @@ int main() {
         }
     }
     if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
-        config.fc_telemetry_rate_hz != 30 ||
+        config.fc_telemetry_rate_hz != 30 || config.fc_high_rate_attitude_hz != 100 ||
+        plane::core::effective_fc_attitude_rate_hz(config) != 30 ||
         config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal ||
         config.e2e_auto_track_distance_m != 200.0 || config.e2e_timeout_ms != 300000 ||
         config.e2e_terminal_timeout_ms != 60000 || config.e2e_optical_loss_timeout_ms != 2000) {
         return 78;
+    }
+    if (!write_main("[flight_control]\nhigh_rate_attitude_hz = 120\n", tree_options) ||
+        !plane::core::load_config(path, config, &first) || config.fc_high_rate_attitude_hz != 120 ||
+        plane::core::effective_fc_attitude_rate_hz(config) != 30) {
+        return 84;
+    }
+    for (const auto* invalid : {"0", "-10", "100.5", "100Hz", "", "9999999999999999999"}) {
+        if (!write_main(std::string("[flight_control]\nhigh_rate_attitude_hz = ") + invalid + '\n', tree_options)) {
+            return 85;
+        }
+        if (plane::core::load_config(path, config, &first) || config.fc_high_rate_attitude_hz != 120) {
+            return 86;
+        }
+    }
+    {
+        plane::core::AppConfig rate_cfg;
+        rate_cfg.fc_telemetry_rate_hz = 30;
+        rate_cfg.fc_high_rate_attitude_hz = 120;
+        rate_cfg.anti_uav_guidance_mode = plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal;
+        if (plane::core::effective_fc_attitude_rate_hz(rate_cfg) != 30) return 87;
+        for (const auto mode : {plane::core::AntiUavGuidanceMode::E2e, plane::core::AntiUavGuidanceMode::MidcourseE2e,
+                                plane::core::AntiUavGuidanceMode::MidcourseOnboardTerminal}) {
+            rate_cfg.anti_uav_guidance_mode = mode;
+            if (plane::core::effective_fc_attitude_rate_hz(rate_cfg) != 120) return 88;
+        }
+        rate_cfg.fc_telemetry_rate_hz = 150;
+        rate_cfg.fc_high_rate_attitude_hz = 80;
+        for (const auto mode : {plane::core::AntiUavGuidanceMode::E2e, plane::core::AntiUavGuidanceMode::MidcourseE2e,
+                                plane::core::AntiUavGuidanceMode::MidcourseOnboardTerminal}) {
+            rate_cfg.anti_uav_guidance_mode = mode;
+            if (plane::core::effective_fc_attitude_rate_hz(rate_cfg) != 150) return 89;
+        }
     }
 
     // 校验 [anti-uav].guidance_mode 与 [e2e] 配置解析与非法值拦截。

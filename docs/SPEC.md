@@ -41,7 +41,7 @@
 ### 3.1 飞控连接
 
 - 支持 UDP 与串口连接 PX4（心跳超时由 `[flight_control].heartbeat_timeout_ms` 配置），监测建连、断连与重连，屏蔽底层通信细节。
-- 建连后按 `[flight_control].telemetry_rate_hz` 请求核心运动遥测（`position`、`velocity_ned`、`attitude_euler`），重连或失败自动重试；着地与空速保持低频请求，并停发未使用的冗余高频流。飞行模式优先采用高响应 `CURRENT_MODE` 通道（`3 s` 有效期内屏蔽低频迟到 `HEARTBEAT`），超时或不支持时无缝回退 `HEARTBEAT`。
+- 建连后按 `[flight_control].telemetry_rate_hz` 请求核心运动遥测（`position`、`velocity_ned`、`attitude_euler`；高响应机载制导分支下 `attitude_euler` 按 `max(telemetry_rate_hz, high_rate_attitude_hz)` 请求），重连或失败自动重试；着地与空速保持低频请求，并停发未使用的冗余高频流。飞行模式优先采用高响应 `CURRENT_MODE` 通道（`3 s` 有效期内屏蔽低频迟到 `HEARTBEAT`），超时或不支持时无缝回退 `HEARTBEAT`。
 - 建连后缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 四项 PX4 参数并输出诊断日志（断连失效、重连重读，不覆盖中制导算法限值）；持续采集飞控 `STATUSTEXT` 原级原文写入日志。
 
 ### 3.2 飞机状态
@@ -142,7 +142,7 @@
 ### 5.6 机载传统末制导（`onboard_terminal`）与退出清理
 
 - **配置与型号约束**：主配置拒绝 `[terminal_algorithm]` 节；按 `pod_model` 从 `[onboard_terminal].config_dir` 自动选取 `terminal_strapdown.ini` 或 `terminal_two_axis_gimbal.ini`（两轴通道仅支持具备惯性视线角速度的 `aisheng-d65`/`aisheng-d75`），进入 `"Midcourse"` 首拍二次校验 `seeker_type` 一致，不匹配立即判败。
-- **后台监测与闭环打击**：独立线程按 `[onboard_terminal].control_rate_hz`（`1`～`500 Hz`）运行，飞控姿态遥测自动提频至 `max(telemetry_rate_hz, 100) Hz`（捷联强依赖 `omega_body_rad_s`，艾晟两轴不强依赖）。满足中制导信号且 `state = NotStarted && ready = true` 时按 `enter_on_handover` 决定保持中制导或原子切入 `"OnboardTerminal"` 直发 NED 加速度（激活拍二次校验光学锁定）。
+- **后台监测与闭环打击**：独立线程按 `[onboard_terminal].control_rate_hz`（`1`～`500 Hz`）运行，飞控姿态遥测自动提频至 `max(telemetry_rate_hz, high_rate_attitude_hz)`（默认 `100 Hz`，捷联强依赖 `omega_body_rad_s`，艾晟两轴不强依赖）。满足中制导信号且 `state = NotStarted && ready = true` 时按 `enter_on_handover` 决定保持中制导或原子切入 `"OnboardTerminal"` 直发 NED 加速度（激活拍二次校验光学锁定）。
 - **失败与退出清理**：进入 `"OnboardTerminal"` 后取消本地 `2 s` 目标缺失提示并起算 `[onboard_terminal].timeout_ms`。激活失败、算法 `Failed`（`TargetLost`/`SeekerTimeout`/`InvalidInput`）、异常退回 `NotStarted`、超时、断连、必需遥测无效或下发失败时，立即向算法发 `Stop`、按需 `UnlockTarget`，并在实际处于 `Offboard` 时退出切 `Hold`（人工接管保留飞控模式；不发 PX4 `TUNNEL Stop`）。
 
 ## 6. 吊舱控制与目标管理

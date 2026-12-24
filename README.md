@@ -178,7 +178,8 @@ pgrep -a -x plane
 | `communication.rx_queue_max` | `1024` | 通信接收队列容量上限，满时丢弃最旧消息 |
 | `camera.pod_state_report_hz` | 必填（正整数） | `PodState` 与中制导阶段 `MidcourseState` 的上报频率（Hz） |
 | `flight_control.heartbeat_timeout_ms` | `5000` | 飞控 MAVSDK 心跳超时（ms） |
-| `flight_control.telemetry_rate_hz` | `30` | 飞控核心运动遥测（`position`、`velocity_ned`、`attitude_euler`）请求频率（Hz，正整数） |
+| `flight_control.telemetry_rate_hz` | `30` | 飞控核心运动遥测（`position`、`velocity_ned`、`attitude_euler`）基础请求频率（Hz，正整数） |
+| `flight_control.high_rate_attitude_hz` | `100` | 高响应机载制导分支（`e2e`、`midcourse_e2e`、`midcourse_onboard_terminal`）建连时的 `ATTITUDE` 遥测请求频率（Hz，正整数；实际取 `max(telemetry_rate_hz, high_rate_attitude_hz)`，重启生效） |
 | `flight_control.route_speed_m_s` | `5.0` | 航点、航线及航线开始前临时高度调整的飞行速度（m/s） |
 | `flight_control.smooth_hover_enter_xy_speed_m_s` | `8.0` | 触发高速受控缓减速的水平速度进入阈值（m/s，有限正数） |
 | `flight_control.smooth_hover_enter_z_speed_m_s` | `2.5` | 触发高速受控缓减速的垂向速度进入阈值（m/s，有限正数） |
