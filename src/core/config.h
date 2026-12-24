@@ -121,6 +121,9 @@ struct AppConfig {
 
     double alert_voltage_threshold_v = 21.0;
 
+    bool geofence_enabled = true;
+    double geofence_max_height_m = 250.0;
+
     AntiUavGuidanceMode anti_uav_guidance_mode = AntiUavGuidanceMode::MidcoursePx4Terminal;
 
     int midcourse_init_timeout_ms = 30000;

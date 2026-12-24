@@ -12,6 +12,18 @@ class TaskExecutionEngineApi {
    public:
     virtual ~TaskExecutionEngineApi() = default;
 
+    /// 校验任务启动前是否满足地理围栏限制；返回 false 表示拒绝并通过 reason 返回中文原因。
+    virtual bool allow_task_start(const plane::common::TaskInfo&, std::string& reason) const {
+        reason.clear();
+        return true;
+    }
+
+    /// 校验指令启动前是否满足地理围栏限制；返回 false 表示拒绝并通过 reason 返回中文原因。
+    virtual bool allow_command_start(const plane::common::Command&, std::string& reason) const {
+        reason.clear();
+        return true;
+    }
+
     virtual bool start(std::uint64_t execution_id, const plane::common::TaskInfo& task, std::string& error) = 0;
 
     /// 启动基础指令行为树；成功表示指令已被接受并开始执行。

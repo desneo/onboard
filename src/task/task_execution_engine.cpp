@@ -91,7 +91,8 @@ TaskExecutionEngine::TaskExecutionEngine(plane::core::EventBus& event_bus, const
               },
               /*latest_status=*/[this]() { return onboard_terminal_controller_.latest_status(); },
               /*stop_standby=*/[this]() { onboard_terminal_controller_.stop(); },
-          }) {}
+          }),
+      geofence_(GeofenceConfig{config.geofence_enabled, config.geofence_max_height_m}) {}
 
 TaskExecutionEngine::~TaskExecutionEngine() {
     {
@@ -130,6 +131,20 @@ void TaskExecutionEngine::release() {}
 
 std::optional<plane::common::MidcourseState> TaskExecutionEngine::midcourse_state() const {
     return midcourse_controller_.latest_state();
+}
+
+bool TaskExecutionEngine::allow_task_start(const plane::common::TaskInfo& task, std::string& reason) const {
+    const auto flight_status = flight_control_.flight_status();
+    const auto motion = flight_control_.own_motion_state();
+    const double safe_height_m = system_param_.current().safeHeight_m;
+    return geofence_.check_task_start(task, flight_status, motion, safe_height_m, reason);
+}
+
+bool TaskExecutionEngine::allow_command_start(const plane::common::Command& command, std::string& reason) const {
+    const auto flight_status = flight_control_.flight_status();
+    const auto motion = flight_control_.own_motion_state();
+    const double safe_height_m = system_param_.current().safeHeight_m;
+    return geofence_.check_command_start(command, flight_status, motion, safe_height_m, reason);
 }
 
 void TaskExecutionEngine::launch_tree_locked(std::uint64_t execution_id, BT::Tree tree, const std::string& tree_name,
@@ -188,6 +203,7 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
     command_context_.takeoffHeight_m = static_cast<float>(system_param_.current().safeHeight_m);
     is_task_tree_ = true;
     active_guidance_mode_ = guidance_mode;
+    geofence_.begin_task();
     target_store_.set_required_gcs_target(task.targetTrackId);
     target_requirement_active_ = true;
     launch_tree_locked(execution_id, std::move(tree), "AntiUav", sequence_structure(node_names));
@@ -242,6 +258,7 @@ bool TaskExecutionEngine::start_command(std::uint64_t execution_id, const plane:
     if (tick_thread_.joinable()) {
         halt_tree_locked();
     }
+    const auto motion = flight_control_.own_motion_state();
     cancel_target_requirement();
     std::lock_guard<std::mutex> lock(mutex_);
     command_context_.commandId = command.commandId;
@@ -250,6 +267,12 @@ bool TaskExecutionEngine::start_command(std::uint64_t execution_id, const plane:
     command_context_.takeoffHeight_m = height;
     is_task_tree_ = false;
     active_guidance_mode_ = plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal;
+    const auto geofence_policy = geofence_.begin_command(command.type, motion);
+    if (geofence_policy == Geofence::RuntimePolicy::ReturningBelow) {
+        SPDLOG_INFO(
+            "当前处于地理围栏上限以上（geoPos.height={:.1f} geofence.max_height_m={:.1f}），放行 {} 下降返回安全空域",
+            motion.geoPos.height, config_.geofence_max_height_m, type_name);
+    }
     launch_tree_locked(execution_id, std::move(tree), std::string("cmd-") + std::string(type_name),
                        sequence_structure(node_names));
     SPDLOG_INFO("指令行为树已创建: currentBehaviorTree={} commandId={}", current_tree_name_, command.commandId);
@@ -449,6 +472,7 @@ void TaskExecutionEngine::halt_tree_locked(bool restore_self_check) {
         }
         tree_ready_ = false;
         current_node_.clear();
+        geofence_.reset();
     }
     if (had_tree) {
         SPDLOG_INFO("任务中止，行为树已停止");
@@ -462,11 +486,14 @@ void TaskExecutionEngine::tick_loop() {
             std::this_thread::sleep_for(interval);
             continue;
         }
+        const auto motion = flight_control_.own_motion_state();
         BT::NodeStatus status = BT::NodeStatus::IDLE;
         bool changed = false;
         bool exception_thrown = false;
         std::string exception_text;
         std::string result_detail;
+        std::string geofence_detail;
+        Geofence::EvalResult geofence_eval = Geofence::EvalResult::Ok;
         std::string node;
         ExecutionSnapshot snapshot;
         SelfCheckNode* self_check_on_exception = nullptr;
@@ -480,44 +507,59 @@ void TaskExecutionEngine::tick_loop() {
             snapshot.is_self_check = is_self_check_tree_locked();
             snapshot.guidance_mode = active_guidance_mode_;
             snapshot.tree_name = current_tree_name_;
-            try {
-                status = tree_.tickOnce();
-            } catch (const std::exception& e) {
-                exception_thrown = true;
-                exception_text = e.what();
-                SPDLOG_ERROR("行为树执行抛出异常: currentBehaviorTree={} 原因={}", current_tree_name_, exception_text);
-            }
-            if (!tree_.subtrees.empty() && tree_.subtrees.front() && tree_.subtrees.front()->blackboard) {
-                const auto& blackboard = tree_.subtrees.front()->blackboard;
-                const bool has_node = blackboard->get("current_node", node);
-                if (has_node && !node.empty() && node != current_node_) {
-                    current_node_ = node;
-                    last_active_node_ = node;
-                    changed = true;
-                }
-                if (exception_thrown && snapshot.is_self_check) {
-                    for (const auto& bt_node : tree_.subtrees.front()->nodes) {
-                        if (auto* self_check = dynamic_cast<SelfCheckNode*>(bt_node.get())) {
-                            self_check_on_exception = self_check;
-                            break;
-                        }
-                    }
-                } else if (!exception_thrown && snapshot.is_self_check &&
-                           (status == BT::NodeStatus::SUCCESS || status == BT::NodeStatus::FAILURE)) {
-                    if (!blackboard->get(SelfCheckNode::kResultDetail, result_detail)) {
-                        status = BT::NodeStatus::FAILURE;
-                        result_detail = "未获得自检结果详情，未确认恢复上锁";
-                    }
-                } else if (!exception_thrown && status == BT::NodeStatus::FAILURE) {
-                    static_cast<void>(blackboard->get(FlightActionNode::kFailureDetail, result_detail));
-                }
-            }
             snapshot.current_node = current_node_;
+            geofence_eval = geofence_.evaluate(motion, geofence_detail);
+            if (geofence_eval != Geofence::EvalResult::Breached) {
+                try {
+                    status = tree_.tickOnce();
+                } catch (const std::exception& e) {
+                    exception_thrown = true;
+                    exception_text = e.what();
+                    SPDLOG_ERROR("行为树执行抛出异常: currentBehaviorTree={} 原因={}", current_tree_name_,
+                                 exception_text);
+                }
+                if (!tree_.subtrees.empty() && tree_.subtrees.front() && tree_.subtrees.front()->blackboard) {
+                    const auto& blackboard = tree_.subtrees.front()->blackboard;
+                    const bool has_node = blackboard->get("current_node", node);
+                    if (has_node && !node.empty() && node != current_node_) {
+                        current_node_ = node;
+                        last_active_node_ = node;
+                        changed = true;
+                    }
+                    if (exception_thrown && snapshot.is_self_check) {
+                        for (const auto& bt_node : tree_.subtrees.front()->nodes) {
+                            if (auto* self_check = dynamic_cast<SelfCheckNode*>(bt_node.get())) {
+                                self_check_on_exception = self_check;
+                                break;
+                            }
+                        }
+                    } else if (!exception_thrown && snapshot.is_self_check &&
+                               (status == BT::NodeStatus::SUCCESS || status == BT::NodeStatus::FAILURE)) {
+                        if (!blackboard->get(SelfCheckNode::kResultDetail, result_detail)) {
+                            status = BT::NodeStatus::FAILURE;
+                            result_detail = "未获得自检结果详情，未确认恢复上锁";
+                        }
+                    } else if (!exception_thrown && status == BT::NodeStatus::FAILURE) {
+                        static_cast<void>(blackboard->get(FlightActionNode::kFailureDetail, result_detail));
+                    }
+                }
+                snapshot.current_node = current_node_;
+            }
         }
         if (exception_thrown && self_check_on_exception != nullptr) {
             self_check_on_exception->restore_on_shutdown();
         }
         if (!ticking_) {
+            return;
+        }
+        if (geofence_eval == Geofence::EvalResult::ReenteredSafeZone) {
+            SPDLOG_INFO(
+                "已回落至地理围栏安全高度内: geoPos.height={:.1f} geofence.max_height_m={:.1f}，恢复高度上限监控",
+                motion.geoPos.height, config_.geofence_max_height_m);
+        }
+        if (geofence_eval == Geofence::EvalResult::Breached) {
+            SPDLOG_WARN("{}", geofence_detail);
+            finish(snapshot, plane::common::TaskStatus::Aborted, geofence_detail, /*geofence_triggered=*/true);
             return;
         }
         if (changed) publish_progress(snapshot, node);
@@ -557,7 +599,7 @@ void TaskExecutionEngine::publish_progress(const ExecutionSnapshot& snapshot, co
 }
 
 void TaskExecutionEngine::finish(const ExecutionSnapshot& snapshot, plane::common::TaskStatus status,
-                                 const std::string& detail) {
+                                 const std::string& detail, bool geofence_triggered) {
     ticking_ = false;
     cancel_target_requirement();
     bool need_cleanup = false;
@@ -568,11 +610,13 @@ void TaskExecutionEngine::finish(const ExecutionSnapshot& snapshot, plane::commo
             tree_ready_ = false;
         }
         current_node_.clear();
+        geofence_.reset();
         need_cleanup = !control_cleaned_ && !snapshot.is_self_check;
         control_cleaned_ = true;
     }
     if (need_cleanup) {
-        cleanup_control_for(snapshot.is_task_tree, snapshot.guidance_mode, snapshot.current_node);
+        cleanup_control_for(snapshot.is_task_tree, snapshot.guidance_mode, snapshot.current_node,
+                            /*force_hold_on_geofence=*/geofence_triggered);
     }
     // 若并发发生人工接管，end_control 返回 false，必须保留 execution_id_ 给后续 abort(true) 确认释放接管门禁。
     if (!flight_control_.end_control(snapshot.execution_id)) {
@@ -590,13 +634,29 @@ void TaskExecutionEngine::finish(const ExecutionSnapshot& snapshot, plane::commo
     result.detail = detail;
     result.currentBehaviorTree = snapshot.tree_name;
     result.currentNode = snapshot.current_node;
+    result.geofence_triggered = geofence_triggered;
     event_bus_.publish(events::kEngineResult, result);
     SPDLOG_INFO("行为树结束: currentBehaviorTree={} status={} detail={}", snapshot.tree_name,
                 std::string(magic_enum::enum_name(status)), detail);
 }
 
 void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::AntiUavGuidanceMode guidance_mode,
-                                              const std::string& last_node) {
+                                              const std::string& last_node, bool force_hold_on_geofence) {
+    auto hold_if_non_offboard_in_air = [&]() {
+        if (!force_hold_on_geofence || last_node == "AdjustHeight" || !flight_control_.control_can_advance()) {
+            return;
+        }
+        const auto status = flight_control_.flight_status();
+        if (!status.connected || !status.in_air || status.flight_mode == "Offboard" ||
+            status.flight_mode == "Hold") {
+            return;
+        }
+        std::string hold_error;
+        if (!flight_control_.hold(hold_error)) {
+            SPDLOG_WARN("地理围栏中止后切入 Hold 失败: flight_mode={} 原因={}", status.flight_mode, hold_error);
+        }
+    };
+
     if (is_task_tree && plane::core::anti_uav_uses_e2e(guidance_mode)) {
         if (guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseE2e) {
             midcourse_controller_.stop();
@@ -604,6 +664,7 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
         e2e_controller_.stop();
         camera_control_.set_task_auto_lock_enabled(false);
         flight_control_.clear_offboard();
+        hold_if_non_offboard_in_air();
         return;
     }
     if (is_task_tree && plane::core::anti_uav_uses_onboard_terminal(guidance_mode)) {
@@ -611,6 +672,7 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
         onboard_terminal_controller_.stop();
         camera_control_.set_task_auto_lock_enabled(false);
         flight_control_.clear_offboard();
+        hold_if_non_offboard_in_air();
         return;
     }
     if (is_task_tree) {
@@ -627,6 +689,7 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
         midcourse_controller_.stop();
         if (stop_confirmed) {
             flight_control_.clear_offboard();
+            hold_if_non_offboard_in_air();
         } else {
             SPDLOG_ERROR("末制导 Stop 确认未完成，禁止向飞控强切 Hold: {}", stop_error);
             flight_control_.discard_offboard_state();
@@ -637,6 +700,7 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
     onboard_terminal_controller_.stop();
     e2e_controller_.stop();
     flight_control_.clear_offboard();
+    hold_if_non_offboard_in_air();
 }
 
 bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption, bool px4_terminal_may_be_active,

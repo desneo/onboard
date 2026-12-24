@@ -762,6 +762,12 @@ int main() {
              "[behavior_tree]\nheight_adjust_tolerance_m = 0\n",
              "[behavior_tree]\nheight_adjust_tolerance_m = -0.1\n",
              "[safety]\nalert_voltage_threshold_v = -1\n",
+             "[geofence]\nenabled = yes\n",
+             "[geofence]\nmax_height_m = 0\n",
+             "[geofence]\nmax_height_m = -10\n",
+             "[geofence]\nmax_height_m = nan\n",
+             "[geofence]\nmax_height_m = abc\n",
+             "[geofence]\nunknown_key = 1\n",
              "[midcourse]\ninit_timeout_ms = 0\n",
          }) {
         if (!write_main(invalid_extra, tree_options)) return 80;
@@ -798,8 +804,18 @@ int main() {
     if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
         config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal ||
         config.e2e_timeout_ms != 300000 || config.e2e_terminal_timeout_ms != 60000 ||
-        config.e2e_optical_loss_timeout_ms != 2000) {
+        config.e2e_optical_loss_timeout_ms != 2000 || !config.geofence_enabled ||
+        config.geofence_max_height_m != 250.0) {
         return 82;
+    }
+    if (!write_main("[geofence]\nenabled = false\nmax_height_m = 180.5\n", tree_options) ||
+        !plane::core::load_config(path, config, &first) || config.geofence_enabled ||
+        config.geofence_max_height_m != 180.5) {
+        return 84;
+    }
+    if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
+        !config.geofence_enabled || config.geofence_max_height_m != 250.0) {
+        return 85;
     }
     for (const auto member : {&RequiredOptions::pod_state_report_hz, &RequiredOptions::tree_update_rate_hz,
                               &RequiredOptions::target_history_size, &RequiredOptions::target_timeout_ms}) {

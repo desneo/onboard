@@ -196,6 +196,8 @@ pgrep -a -x plane
 | `behavior_tree.mission_start_timeout_ms` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |
 | `behavior_tree.height_adjust_tolerance_m` | `1.0` | 航线开始前相对高度调整的到达容差（m） |
 | `safety.alert_voltage_threshold_v` | `21.0` | 实机电池低电压告警阈值（V；命中 SITL 端口时自动禁用） |
+| `geofence.enabled` | `true` | 是否启用机载地理围栏安全限制（`true` 或 `false`，重启生效） |
+| `geofence.max_height_m` | `250.0` | 相对起飞点高度上限（m，有限正数，重启生效）；超限时中止受限任务/指令切 `Hold` 并放行返回安全空域的控制 |
 | `anti-uav.guidance_mode` | `midcourse_px4_terminal` | 反无任务制导分支（支持 `midcourse_px4_terminal`、`midcourse_e2e`、`midcourse_onboard_terminal` 或 `e2e`，重启生效） |
 | `midcourse.target_history_size` | 必填（`5`～`30`） | 单航迹缓存帧数及两阶段 `AntiUav` 中制导初始化所需的严格递增有效雷达帧数 |
 | `midcourse.init_timeout_ms` | `30000` | 进入中制导节点后等待集齐 `target_history_size` 帧雷达历史的超时（ms） |

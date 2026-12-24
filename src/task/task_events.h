@@ -15,6 +15,7 @@ struct TaskEngineResult {
     std::string detail;
     std::string currentBehaviorTree{};
     std::string currentNode{};
+    bool geofence_triggered = false;
 };
 
 /// 引擎执行进度（M5 发布，Scheduler 消费）。

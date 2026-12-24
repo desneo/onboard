@@ -94,7 +94,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 ### 3.1 控制边界
 
 - **单执行槽无等待队列**：任意时刻只允许一个 `Task` 或独立 `Command` 执行；新控制请求由 `Task Scheduler` 先中止当前执行再启动最新内容。`SelfCheck` 仅占用空闲调度槽，基础指令与自检优先级规则见 [`SPEC.md#41-控制模型`](SPEC.md#41-控制模型) 与 [`SPEC.md#42-基础指令`](SPEC.md#42-基础指令)。
-- **调度与执行分离**：`Task Scheduler` 不创建 BehaviorTree，也不直接调用 PX4；`Task Execution Engine` 在行为树节点内同步调用 `Flight Control`、`State` 和 `Camera Control` 能力。
+- **调度与执行分离**：`Task Scheduler` 不创建 BehaviorTree，也不直接调用 PX4；`Task Execution Engine` 在行为树节点内同步调用 `Flight Control`、`State` 和 `Camera Control` 能力。地理围栏纯策略状态机 `Geofence` 封装于 `src/task/geofence.h`（无外部依赖，预留后续扩展其他围栏类型），由 `Task Scheduler` 在中断现行控制前调用 `TaskExecutionEngineApi::allow_task_start` / `allow_command_start` 执行启动门控，并由 `TaskExecutionEngine::tick_loop()` 每拍在 `tree_.tickOnce()` 之前统一评估，超限时直接中止整棵行为树并经 `finish()` / `cleanup_control_for()` 执行受控切 `Hold`（非 Offboard 空中模式显式调用 `hold()`，PX4 末制导 `Stop` 超时仍严格遵守禁止强切 `Hold` 红线）并透传 `TaskEngineResult::geofence_triggered` 上报 `geofence_triggered` 告警。
 - **高速受控缓减速收敛边界**：高速悬停与各制导分支退出 `Offboard` 统一收敛至 `FlightControlModule::run_smooth_brake()`（纯算法封装于 `src/flight_control/smooth_brake.h`），在调用线程以 `20 Hz` 独占直发纯 `VelocityNedYaw` 双边钳位斜坡（暂停 `offboard_loop()` 避免旧设定值覆写），经 `control_cv_` 休眠并支持人工接管与 `TaskScheduler` 在锁前通过 `cancel_cleanup()` / `abort_smooth_brake()` 无锁即时打断 `StopMotor`/`Disarm` 急停。
 - **MAVSDK 连接身份**：连接 UDP `14580`～`14589` 或兼容仿真端口 `14280`～`14289` 时以 MAVSDK `GroundStation` 身份发送 GCS 心跳；串口及其他 UDP 端口以 `CompanionComputer` 身份接入。
 - **MAVLink 消息级速率请求**：飞控连接后（重建或设置失败按周期重试），按 `[flight_control].telemetry_rate_hz`（默认 `30 Hz`）异步请求 `GLOBAL_POSITION_INT`（同时驱动 `position` 与 `velocity_ned`）和 `ATTITUDE`（同时驱动 `attitude_euler` 与 `angular_velocity_body`；当 `[anti-uav].guidance_mode` 为 `e2e`、`midcourse_e2e` 或 `midcourse_onboard_terminal` 时 `ATTITUDE` 请求频率自动提升至 `max(telemetry_rate_hz, high_rate_attitude_hz)`，其中 `[flight_control].high_rate_attitude_hz` 默认 `100 Hz`，以支撑姿态 `Slerp` 消旋与高频 `omega_body_rad_s` 解算）；`EXTENDED_SYS_STATE` 实机请求 `2 Hz`、SITL 请求 `10 Hz`；`VFR_HUD` 固定请求 `2 Hz`；同时在当前机载链路上显式停发 `HIGHRES_IMU`、`ATTITUDE_QUATERNION`、`GPS_RAW_INT`、`LOCAL_POSITION_NED`、`ODOMETRY` 等未使用的默认高频遥测流（不影响 QGC 链路与飞控日志）。
@@ -155,7 +155,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 | `src/communication` | `ZenohTransport`、通信业务、可靠重传与 JSON 序列化 |
 | `src/state` | 本机／友机状态访问与地面站链路安全监测 |
 | `src/flight_control` | MAVSDK 飞控适配与末制导 MAVLink `TUNNEL` 适配 |
-| `src/task` | 任务调度器、执行引擎、上下文和行为树节点（含 `MidcourseController` 与 `E2eController`） |
+| `src/task` | 任务调度器、执行引擎、地理围栏策略（`geofence.h`）、上下文和行为树节点（含 `MidcourseController` 与 `E2eController`） |
 | `src/target` | 地面站／雷达目标存储与接收监测 |
 | `src/camera` | 吊舱控制、型号驱动、`plane::asio` 传输与原始帧转发器 |
 | `src/geo` | GeographicLib 地理计算封装 |

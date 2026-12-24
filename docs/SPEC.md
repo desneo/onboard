@@ -181,12 +181,13 @@
 
 ### 7.5 诊断信息上报
 
-机载向 `sendToStation` 发送 `Alert { type, detail }`（中文描述，保留飞控原文、级别、API 名与字段原名），覆盖 12 类 `type`：
+机载向 `sendToStation` 发送 `Alert { type, detail }`（中文描述，保留飞控原文、级别、API 名与字段原名），覆盖 13 类 `type`：
 
 | `type` | 触发时机与上报内容 |
 | --- | --- |
 | `low_voltage` | 实机飞控已连接且电池电压低于 `[safety].alert_voltage_threshold_v`。 |
 | `manual_takeover` | 自动执行期间切入人工接管模式导致中止（同次执行仅报一次）。 |
+| `geofence_triggered` | 启用 `[geofence]` 时启动前拒绝超限任务/指令，或自动执行期间相对高度超过 `geofence.max_height_m` 导致中止。 |
 | `command_dispatch_failed` | 非 `SelfCheck` 独立指令被拒（含自检互斥）或执行失败（含超时与航线异常）。 |
 | `flight_control_status_text` | 飞控 `Info+` `STATUSTEXT` 原级原文（过滤 `Debug`；同级同文 `5 s` 去重，重连重置）。 |
 | `command_started` / `command_finished` | 独立指令（含 `SelfCheck`）仲裁通过启动时 / 完成、失败或中止时上报（含 `commandId`、类型与原因）。 |
@@ -200,11 +201,15 @@
 ## 8. 系统参数与安全
 
 - 维护默认安全高度 `[system].safe_height_m`，支持配置加载与运行期 `SystemParam` 动态更新；
-- 实机飞控已连接且电压低于 `[safety].alert_voltage_threshold_v` 时发送 `low_voltage` 告警（仅告警不自动返航/降落/中止任务）；仿真飞机（`isSim = true`）禁用低电压告警。
+- 实机飞控已连接且电压低于 `[safety].alert_voltage_threshold_v` 时发送 `low_voltage` 告警（仅告警不自动返航/降落/中止任务）；仿真飞机（`isSim = true`）禁用低电压告警；
+- **地理围栏（相对高度上限）**：由独立 `[geofence]` 节控制（`enabled` 默认 `true`，`max_height_m` 默认 `250.0` m，非热加载，以相对起飞点高度 `geoPos.height` 为基准）：
+  - **启动前门控**：在中断当前执行之前校验——处于 `max_height_m` 以上时拒绝启动 `AntiUav` 与 `Takeoff`；拒绝目标高度超过 `max_height_m` 的 `Takeoff`（含未指定高度时回退的 `safeHeight_m`）、`Waypoint`、`Route`（任一航点超限或地面启动时前置起飞 `safeHeight_m` 超限）及地面启动 `AntiUav` 时 `safeHeight_m` 超限；被拒请求不中断当前正在执行的控制，并上报 `Alert(geofence_triggered)`、`task_finished` / `command_finished`（`Failed`），独立指令同步上报 `command_dispatch_failed`，任务同步上报一次 `TaskState(Failed)`。
+  - **运行期超限中止**：`AntiUav`、`Takeoff` 或正常高度内执行的 `Waypoint`/`Route` 在飞行中 `geoPos.height > max_height_m` 时立即中止行为树（不触发迎头失败二次尾追），按对应分支安全清理顺序退出（`Offboard` 走受控缓减速切 `Hold`；`midcourse_px4_terminal` 仍须先确认 `Stop` 复位，超时严禁强切 `Hold`；`Takeoff`/`Mission` 等非 `Offboard` 模式显式切 `Hold`），上报 `Alert(geofence_triggered)`、`task_finished` / `command_finished`（`Aborted`）及 `TaskState(Aborted)`。
+  - **超限返回安全空域放行**：处于 `max_height_m` 以上时，永久放行 `Land`、`RTL`、`Hover`、`Arm`、`Disarm`、`StopMotor`、`SelfCheck` 与人工接管；目标高度全部 `<= max_height_m` 的 `Waypoint` 与 `Route` 允许启动并进入下降返回豁免态，直至实际相对高度回落至 `max_height_m - min(2.0, max_height_m × 0.1)` 以下后再自动恢复运行期上限监控，确保飞机不会因超限而被困在高空无法返回。
 
 ## 9. 非目标
 
-第一版本不包含：APM 飞控；Body 机体系速度控制；任务优先级/暂停恢复/等待队列/并行执行；历史任务查询；多机编队或机间避碰协同；机载视觉采集/检测跟踪/推流/雷达坐标转换/轨迹平滑/视觉定位；飞控内部末制导算法；盘旋半径/电子围栏/禁飞区；电池电量百分比；固定 CPU/内存/延迟/吞吐量硬指标。
+第一版本不包含：APM 飞控；Body 机体系速度控制；任务优先级/暂停恢复/等待队列/并行执行；历史任务查询；多机编队或机间避碰协同；机载视觉采集/检测跟踪/推流/雷达坐标转换/轨迹平滑/视觉定位；飞控内部末制导算法；盘旋半径/水平电子围栏/禁飞区；电池电量百分比；固定 CPU/内存/延迟/吞吐量硬指标。
 
 ## 10. 验收
 

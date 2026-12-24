@@ -125,6 +125,22 @@ bool TaskScheduler::finish_control(const TaskEngineResult& result) {
     }
     if (!result.currentBehaviorTree.empty()) snapshot.current_tree = result.currentBehaviorTree;
     if (!result.currentNode.empty()) snapshot.current_node = result.currentNode;
+    if (result.geofence_triggered) {
+        const bool task = snapshot.kind == ControlKind::Task;
+        std::string alert_detail =
+            task ? "触发地理围栏限制，当前任务已中止（taskId=" + snapshot.task_state.taskId + " taskCode=" +
+                       snapshot.type + "）"
+                 : "触发地理围栏限制，当前指令已中止（commandId=" + snapshot.command_id + " type=" + snapshot.type +
+                       "）";
+        if (!snapshot.current_node.empty()) {
+            alert_detail += " currentNode=" + snapshot.current_node;
+        }
+        if (!result.detail.empty()) {
+            alert_detail += "，" + result.detail;
+        }
+        SPDLOG_WARN("{}", alert_detail);
+        send_alert(alert_detail, "geofence_triggered");
+    }
     report_finished(std::move(snapshot), result.status, result.detail);
     return true;
 }
@@ -209,6 +225,28 @@ void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTim
         return;
     }
 
+    if (received_at <= last_takeover_finished_at_) {
+        SPDLOG_WARN("忽略接管清理完成前收到的任务: taskId={}", task.taskId);
+        return;
+    }
+
+    std::string geofence_reason;
+    if (engine_ != nullptr && !engine_->allow_task_start(task, geofence_reason)) {
+        const std::string type(magic_enum::enum_name(task.taskCode));
+        const std::string geofence_detail =
+            "地理围栏拒绝启动任务：taskId=" + task.taskId + " taskCode=" + type + "，" + geofence_reason;
+        SPDLOG_WARN("{}", geofence_detail);
+        send_alert(geofence_detail, "geofence_triggered");
+        const std::string finished_detail =
+            "任务未开始：taskId=" + task.taskId + " taskCode=" + type + " status=Failed，" + geofence_reason;
+        send_alert(finished_detail, "task_finished");
+        plane::common::TaskState failed_state;
+        failed_state.taskId = task.taskId;
+        failed_state.status = plane::common::TaskStatus::Failed;
+        report_task_state(failed_state);
+        return;
+    }
+
     if (!prepare_control(received_at, "被新任务替换（taskId=" + task.taskId + "）")) {
         SPDLOG_WARN("忽略接管核对或清理期间收到的任务: taskId={}", task.taskId);
         return;
@@ -265,6 +303,21 @@ void TaskScheduler::on_command(const plane::common::Command& command, ControlTim
         SPDLOG_WARN("{}", detail);
         send_alert(detail);
         report_rejected_command(command, detail);
+        return;
+    }
+    if (received_at <= last_takeover_finished_at_) {
+        SPDLOG_WARN("忽略接管清理完成前收到的指令: commandId={}", command.commandId);
+        return;
+    }
+    std::string geofence_reason;
+    if (engine_ != nullptr && !engine_->allow_command_start(command, geofence_reason)) {
+        const std::string type(magic_enum::enum_name(command.type));
+        const std::string geofence_detail =
+            "地理围栏拒绝启动指令：commandId=" + command.commandId + " type=" + type + "，" + geofence_reason;
+        SPDLOG_WARN("{}", geofence_detail);
+        send_alert(geofence_detail, "geofence_triggered");
+        send_alert(geofence_detail);
+        report_rejected_command(command, geofence_reason);
         return;
     }
     const std::string type(magic_enum::enum_name(command.type));

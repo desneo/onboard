@@ -433,6 +433,8 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"behavior_tree.mission_start_timeout_ms", "bt_mission_start_timeout_ms"},
         {"behavior_tree.height_adjust_tolerance_m", "bt_height_adjust_tolerance_m"},
         {"safety.alert_voltage_threshold_v", "alert_voltage_threshold_v"},
+        {"geofence.enabled", "geofence_enabled"},
+        {"geofence.max_height_m", "geofence_max_height_m"},
         {"anti-uav.guidance_mode", "anti_uav_guidance_mode"},
         {"midcourse.init_timeout_ms", "midcourse_init_timeout_ms"},
         {"midcourse.target_history_size", "midcourse_target_history_size"},
@@ -712,6 +714,20 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& onbo
                 throw std::invalid_argument("safety.alert_voltage_threshold_v 必须为非负有限数");
             }
             out.alert_voltage_threshold_v = threshold;
+        } else if (key == "geofence_enabled") {
+            if (value == "true") {
+                out.geofence_enabled = true;
+            } else if (value == "false") {
+                out.geofence_enabled = false;
+            } else {
+                throw std::invalid_argument("geofence.enabled 必须为 true 或 false");
+            }
+        } else if (key == "geofence_max_height_m") {
+            double max_height_m = 0.0;
+            if (!parse_finite_double(value, max_height_m) || max_height_m <= 0.0) {
+                throw std::invalid_argument("geofence.max_height_m 必须为有限正数");
+            }
+            out.geofence_max_height_m = max_height_m;
         } else if (key == "anti_uav_guidance_mode") {
             if (value == "midcourse_px4_terminal") {
                 out.anti_uav_guidance_mode = AntiUavGuidanceMode::MidcoursePx4Terminal;

@@ -204,6 +204,14 @@ if(BUILD_TESTING)
     plane_task plane::eventpp plane::magic_enum spdlog::spdlog)
   add_test(NAME task_scheduler_takeover COMMAND task_scheduler_takeover_test)
 
+  add_executable(geofence_test tests/unit/geofence_test.cpp)
+  target_compile_options(geofence_test PRIVATE ${PLANE_WARNING_FLAGS})
+  target_link_libraries(geofence_test PRIVATE
+    plane_task plane::eventpp plane::magic_enum plane::behaviortree plane::midcourse_alg plane::e2e_alg
+    plane::terminal_alg GeographicLib::GeographicLib spdlog::spdlog)
+  add_test(NAME geofence COMMAND geofence_test)
+  set_tests_properties(geofence PROPERTIES TIMEOUT 20)
+
   add_executable(agent_info_test tests/unit/agent_info_test.cpp)
   target_compile_options(agent_info_test PRIVATE -Wall -Wextra)
   target_link_libraries(agent_info_test PRIVATE plane_comm plane_protocol plane::deps)

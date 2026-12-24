@@ -19,6 +19,7 @@
 #include "flight_control/flight_control_api.h"
 #include "state/state_store_api.h"
 #include "task/command_context.h"
+#include "task/geofence.h"
 #include "task/midcourse_state_provider.h"
 #include "task/nodes/e2e_controller.h"
 #include "task/nodes/midcourse_controller.h"
@@ -47,6 +48,8 @@ class TaskExecutionEngine final : public plane::core::IModule,
     void stop() override;
     void release() override;
 
+    bool allow_task_start(const plane::common::TaskInfo& task, std::string& reason) const override;
+    bool allow_command_start(const plane::common::Command& command, std::string& reason) const override;
     bool start(std::uint64_t execution_id, const plane::common::TaskInfo& task, std::string& error) override;
     bool start_command(std::uint64_t execution_id, const plane::common::Command& command,
                        std::string& error) override;
@@ -72,12 +75,13 @@ class TaskExecutionEngine final : public plane::core::IModule,
                             const std::string& tree_structure);
     void tick_loop();
     void publish_progress(const ExecutionSnapshot& snapshot, const std::string& node);
-    void finish(const ExecutionSnapshot& snapshot, plane::common::TaskStatus status, const std::string& detail);
+    void finish(const ExecutionSnapshot& snapshot, plane::common::TaskStatus status, const std::string& detail,
+                bool geofence_triggered = false);
     bool is_self_check_tree_locked() const;
     bool stop_control_locked(bool acknowledge_takeover, bool restore_self_check);
     void halt_tree_locked(bool restore_self_check = false);
     void cleanup_control_for(bool is_task_tree, plane::core::AntiUavGuidanceMode guidance_mode,
-                             const std::string& last_node);
+                             const std::string& last_node, bool force_hold_on_geofence = false);
     bool stop_px4_terminal_and_wait(bool abort_on_interruption, bool px4_terminal_may_be_active, std::string& error);
     bool prepare_reattack_to_following(std::string& error);
     void cancel_target_requirement();
@@ -93,6 +97,7 @@ class TaskExecutionEngine final : public plane::core::IModule,
     E2eController e2e_controller_;
     OnboardTerminalController onboard_terminal_controller_;
     MidcourseController midcourse_controller_;
+    Geofence geofence_;
 
     // lifecycle_mutex_ 仅串行化 start/start_command/abort/stop，tick_loop 绝不获取该锁。
     std::mutex lifecycle_mutex_;
