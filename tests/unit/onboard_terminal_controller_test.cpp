@@ -777,7 +777,10 @@ void test_strapdown_coast_on_brief_loss_and_recover(const std::filesystem::path&
     require(wait_until([&]() { return controller.latest_status().ready; }), "捷联滑行用例未进入 ready");
     require(controller.activate(error), "捷联滑行用例 activate 失败: " + error);
 
-    for (int i = 0; i < 6; ++i) {
+    // 首拍同样受 slew_rate(30 m/s³ * 0.02 s = 0.6 m/s²) 限幅，从 0 平滑爬升；需至少 10 拍(200 ms)达 6.0 m/s²。
+    require(fc.accel_count() >= 1 && fc.last_accel().an_m_s2 <= 1.2,
+            "首拍应受 slew_rate 限幅从 0 起步，不得瞬时阶跃至满值");
+    for (int i = 0; i < 14; ++i) {
         mono_s += 0.02;
         camera.push_strapdown_frame(true, true, 0.0, 0.0, mono_s);
         std::this_thread::sleep_for(20ms);
