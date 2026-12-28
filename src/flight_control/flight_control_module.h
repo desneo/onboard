@@ -157,11 +157,9 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::shared_ptr<const PluginSet> current_plugins() const;
     void reset_offboard_state();
     void clear_offboard_impl(bool during_stop);
-    enum class SmoothBrakeOutcome { NotNeeded, Completed, Interrupted, StartFailed };
-    SmoothBrakeOutcome run_smooth_brake(bool allow_start_offboard, bool allow_when_canceled,
-                                        const OffboardHandle& existing_handle,
+    enum class SmoothBrakeOutcome { NotNeeded, Completed, Interrupted };
+    SmoothBrakeOutcome run_smooth_brake(const OffboardHandle& existing_handle,
                                         ManualTakeover::Clock::time_point offboard_started_at, std::string& error);
-    bool hold_impl(bool allow_when_canceled, std::string& error);
     bool send_hold_command(bool allow_when_canceled, std::string& error);
     void replace_offboard_handle_if_matching(const OffboardHandle& handle, bool during_stop);
     void request_landed_state_stream_if_needed();
@@ -195,8 +193,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool set_velocity_setpoint(mavsdk::Offboard::VelocityNedYaw velocity,
                               std::optional<mavsdk::Offboard::AccelerationNed> acceleration, std::string& error);
     bool start_offboard_and_commit(const OffboardHandle& handle, std::uint64_t gen,
-                                   const std::function<void()>& commit_setpoint_locked, std::string& error,
-                                   bool allow_when_canceled = false);
+                                   const std::function<void()>& commit_setpoint_locked, std::string& error);
     mavsdk::Action::Result await_action_result(
         const std::function<void(mavsdk::Action::ResultCallback)>& register_callback,
         bool allow_when_canceled = false, bool bypass_takeover = false);
@@ -204,7 +201,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
         const std::function<void(mavsdk::Mission::ResultCallback)>& register_callback);
     mavsdk::Offboard::Result await_offboard_result(
         const std::function<void(mavsdk::Offboard::ResultCallback)>& register_callback,
-        std::chrono::milliseconds timeout, bool allow_when_stopping = false, bool allow_when_canceled = false);
+        std::chrono::milliseconds timeout, bool allow_when_stopping = false);
     void publish_diagnostic(const std::optional<plane::common::Alert>& alert) const;
     void report_command_started(const std::string& operation) const;
     void report_command_failed(const std::string& detail) const;
