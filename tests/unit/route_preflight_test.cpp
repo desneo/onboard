@@ -205,7 +205,8 @@ void height_adjust_supports_descent_and_halt() {
     require(node.executeTick() == BT::NodeStatus::RUNNING, "下降调整应进入运行状态");
     require(std::fabs(flight.last_waypoint.height - 20.0F) < 0.001F, "下降也应使用目标相对高度航点");
     node.haltNode();
-    require(flight.hold_calls == 1, "高度调整中止后应切换 Hold 停止临时任务");
+    // 外部中止切 Hold 统一由 TaskExecutionEngine::cleanup_control_for() 按 AbortMode 决策，避免节点重复或误发 Hold。
+    require(flight.hold_calls == 0, "高度调整节点 onHalted 仅复位节点状态，不自行下发 Hold");
 }
 
 void height_adjust_timeout_stops_temporary_mission() {

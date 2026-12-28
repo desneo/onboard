@@ -4,6 +4,7 @@
 #include <behaviortree_cpp/control_node.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -54,6 +55,7 @@ class TaskExecutionEngine final : public plane::core::IModule,
     bool start_command(std::uint64_t execution_id, const plane::common::Command& command,
                        std::string& error) override;
     bool abort(bool acknowledge_takeover = false) override;
+    bool abort_with_mode(AbortMode mode) override;
     void cancel_cleanup() override;
     bool control_can_advance() const override;
     std::optional<plane::common::MidcourseState> midcourse_state() const override;
@@ -63,6 +65,7 @@ class TaskExecutionEngine final : public plane::core::IModule,
         std::uint64_t execution_id = 0;
         bool is_task_tree = false;
         bool is_self_check = false;
+        bool is_emergency_command = false;
         plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal;
         std::string tree_name;
         std::string current_node;
@@ -78,10 +81,12 @@ class TaskExecutionEngine final : public plane::core::IModule,
     void finish(const ExecutionSnapshot& snapshot, plane::common::TaskStatus status, const std::string& detail,
                 bool geofence_triggered = false);
     bool is_self_check_tree_locked() const;
-    bool stop_control_locked(bool acknowledge_takeover, bool restore_self_check);
+    bool is_emergency_command_tree_locked() const;
+    bool stop_control_locked(AbortMode mode, bool restore_self_check);
     void halt_tree_locked(bool restore_self_check = false);
     void cleanup_control_for(bool is_task_tree, plane::core::AntiUavGuidanceMode guidance_mode,
-                             const std::string& last_node, bool force_hold_on_geofence = false);
+                             const std::string& last_node, bool hold_non_offboard_in_air = false,
+                             bool emergency = false);
     bool stop_px4_terminal_and_wait(bool abort_on_interruption, bool px4_terminal_may_be_active, std::string& error);
     bool prepare_reattack_to_following(std::string& error);
     void cancel_target_requirement();
@@ -116,6 +121,10 @@ class TaskExecutionEngine final : public plane::core::IModule,
     SuicideTaskContext task_context_;
     std::atomic<bool> ticking_{false};
     std::atomic<bool> target_requirement_active_{false};
+    std::atomic<std::uint64_t> active_execution_id_{0};
+    std::atomic<bool> cleanup_aborted_{false};
+    std::mutex cleanup_wait_mutex_;
+    std::condition_variable cleanup_wait_cv_;
     BT::Tree tree_;
     std::thread tick_thread_;
 };

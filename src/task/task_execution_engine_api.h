@@ -10,6 +10,13 @@ namespace plane::task {
 /// 任务执行引擎接口；M5 实现（ARCHITECTURE §8/§9）。
 class TaskExecutionEngineApi {
    public:
+    enum class AbortMode {
+        Normal,           ///< 常规独立指令替换：清理 Offboard，不额外对非 Offboard 切 Hold
+        HoldNonOffboard,  ///< TaskInfo(Stop) 或新任务替换：清理 Offboard，空中非 Offboard/Hold 态主动切 Hold
+        Takeover,         ///< 人工接管确认中止：保留飞控实际模式，严禁发 Hold
+        Emergency,        ///< StopMotor/Disarm 第一优先级抢占：零等待跳过慢清理并强制解除旧门控
+    };
+
     virtual ~TaskExecutionEngineApi() = default;
 
     /// 校验任务启动前是否满足地理围栏限制；返回 false 表示拒绝并通过 reason 返回中文原因。
@@ -32,7 +39,11 @@ class TaskExecutionEngineApi {
 
     /// 已进入接管时，正常中止保留该次执行，等待调度器处理接管结果。
     virtual bool abort(bool acknowledge_takeover = false) = 0;
-    /// 紧急指令（StopMotor/Disarm）无锁即时打断在途退出清理（如高速缓减速）。
+    /// 按指定中止模式清理现行执行（默认兼容转发至 abort(bool)）。
+    virtual bool abort_with_mode(AbortMode mode) {
+        return abort(mode == AbortMode::Takeover || mode == AbortMode::Emergency);
+    }
+    /// 紧急指令（StopMotor/Disarm）无锁即时打断在途退出清理（高速缓减速、末制导 Stop 等待与异步飞控 RPC）。
     virtual void cancel_cleanup() {}
     virtual bool control_can_advance() const = 0;
 };

@@ -120,7 +120,7 @@ bool TaskExecutionEngine::start() {
 void TaskExecutionEngine::stop() {
     {
         std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-        stop_control_locked(true, true);
+        stop_control_locked(AbortMode::Takeover, true);
     }
     midcourse_controller_.shutdown();
     onboard_terminal_controller_.stop();
@@ -157,6 +157,8 @@ void TaskExecutionEngine::launch_tree_locked(std::uint64_t execution_id, BT::Tre
     last_active_node_.clear();
     SPDLOG_INFO("行为树结构: currentBehaviorTree={} tree_structure={}", current_tree_name_, tree_structure);
     execution_id_ = execution_id;
+    active_execution_id_.store(execution_id_, std::memory_order_release);
+    cleanup_aborted_.store(false, std::memory_order_release);
     flight_control_.begin_control(execution_id_);
     ticking_ = true;
     tick_thread_ = std::thread([this]() { tick_loop(); });
@@ -387,13 +389,28 @@ BT::Tree TaskExecutionEngine::build_task_tree(const std::vector<std::string>& no
 }
 
 bool TaskExecutionEngine::abort(bool acknowledge_takeover) {
-    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-    return stop_control_locked(acknowledge_takeover, false);
+    return abort_with_mode(acknowledge_takeover ? AbortMode::Takeover : AbortMode::Normal);
 }
 
-void TaskExecutionEngine::cancel_cleanup() { flight_control_.abort_smooth_brake(); }
+bool TaskExecutionEngine::abort_with_mode(AbortMode mode) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    return stop_control_locked(mode, false);
+}
 
-bool TaskExecutionEngine::stop_control_locked(bool acknowledge_takeover, bool restore_self_check) {
+void TaskExecutionEngine::cancel_cleanup() {
+    cleanup_aborted_.store(true, std::memory_order_release);
+    cleanup_wait_cv_.notify_all();
+    flight_control_.abort_smooth_brake();
+    const std::uint64_t exec_id = active_execution_id_.load(std::memory_order_acquire);
+    if (exec_id != 0) {
+        flight_control_.cancel_execution(exec_id);
+    }
+}
+
+bool TaskExecutionEngine::stop_control_locked(AbortMode mode, bool restore_self_check) {
+    const bool acknowledge_takeover = mode == AbortMode::Takeover || mode == AbortMode::Emergency;
+    const bool hold_non_offboard = mode == AbortMode::HoldNonOffboard;
+    const bool emergency = mode == AbortMode::Emergency;
     halt_tree_locked(restore_self_check);
     bool need_cleanup = false;
     bool is_task_tree = false;
@@ -402,7 +419,7 @@ bool TaskExecutionEngine::stop_control_locked(bool acknowledge_takeover, bool re
     std::uint64_t exec_id = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        need_cleanup = !control_cleaned_ && !is_self_check_tree_locked();
+        need_cleanup = !control_cleaned_ && !is_self_check_tree_locked() && !is_emergency_command_tree_locked();
         control_cleaned_ = true;
         is_task_tree = is_task_tree_;
         guidance_mode = active_guidance_mode_;
@@ -410,7 +427,7 @@ bool TaskExecutionEngine::stop_control_locked(bool acknowledge_takeover, bool re
         exec_id = execution_id_;
     }
     if (need_cleanup) {
-        cleanup_control_for(is_task_tree, guidance_mode, last_node);
+        cleanup_control_for(is_task_tree, guidance_mode, last_node, hold_non_offboard, emergency);
     }
     if (exec_id != 0 && !flight_control_.end_control(exec_id, acknowledge_takeover)) {
         return false;
@@ -419,6 +436,7 @@ bool TaskExecutionEngine::stop_control_locked(bool acknowledge_takeover, bool re
         std::lock_guard<std::mutex> lock(mutex_);
         if (execution_id_ == exec_id) {
             execution_id_ = 0;
+            active_execution_id_.store(0, std::memory_order_release);
         }
     }
     return true;
@@ -428,6 +446,11 @@ bool TaskExecutionEngine::control_can_advance() const { return flight_control_.c
 
 bool TaskExecutionEngine::is_self_check_tree_locked() const {
     return !is_task_tree_ && command_context_.type == plane::common::CommandType::SelfCheck;
+}
+
+bool TaskExecutionEngine::is_emergency_command_tree_locked() const {
+    return !is_task_tree_ && (command_context_.type == plane::common::CommandType::StopMotor ||
+                              command_context_.type == plane::common::CommandType::Disarm);
 }
 
 void TaskExecutionEngine::halt_tree_locked(bool restore_self_check) {
@@ -505,6 +528,7 @@ void TaskExecutionEngine::tick_loop() {
             snapshot.execution_id = execution_id_;
             snapshot.is_task_tree = is_task_tree_;
             snapshot.is_self_check = is_self_check_tree_locked();
+            snapshot.is_emergency_command = is_emergency_command_tree_locked();
             snapshot.guidance_mode = active_guidance_mode_;
             snapshot.tree_name = current_tree_name_;
             snapshot.current_node = current_node_;
@@ -611,12 +635,12 @@ void TaskExecutionEngine::finish(const ExecutionSnapshot& snapshot, plane::commo
         }
         current_node_.clear();
         geofence_.reset();
-        need_cleanup = !control_cleaned_ && !snapshot.is_self_check;
+        need_cleanup = !control_cleaned_ && !snapshot.is_self_check && !snapshot.is_emergency_command;
         control_cleaned_ = true;
     }
     if (need_cleanup) {
         cleanup_control_for(snapshot.is_task_tree, snapshot.guidance_mode, snapshot.current_node,
-                            /*force_hold_on_geofence=*/geofence_triggered);
+                            /*hold_non_offboard_in_air=*/geofence_triggered, /*emergency=*/false);
     }
     // 若并发发生人工接管，end_control 返回 false，必须保留 execution_id_ 给后续 abort(true) 确认释放接管门禁。
     if (!flight_control_.end_control(snapshot.execution_id)) {
@@ -626,6 +650,7 @@ void TaskExecutionEngine::finish(const ExecutionSnapshot& snapshot, plane::commo
         std::lock_guard<std::mutex> lock(mutex_);
         if (execution_id_ == snapshot.execution_id) {
             execution_id_ = 0;
+            active_execution_id_.store(0, std::memory_order_release);
         }
     }
     TaskEngineResult result;
@@ -641,19 +666,42 @@ void TaskExecutionEngine::finish(const ExecutionSnapshot& snapshot, plane::commo
 }
 
 void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::AntiUavGuidanceMode guidance_mode,
-                                              const std::string& last_node, bool force_hold_on_geofence) {
+                                              const std::string& last_node, bool hold_non_offboard_in_air,
+                                              bool emergency) {
+    if (emergency || cleanup_aborted_.load(std::memory_order_acquire)) {
+        if (is_task_tree && !plane::core::anti_uav_uses_e2e(guidance_mode) &&
+            !plane::core::anti_uav_uses_onboard_terminal(guidance_mode)) {
+            std::string stop_error;
+            if (!flight_control_.stop_terminal_guidance(stop_error) && !stop_error.empty()) {
+                SPDLOG_WARN("紧急抢占发送单次末制导 Stop 失败: {}", stop_error);
+            }
+        }
+        midcourse_controller_.stop();
+        onboard_terminal_controller_.stop();
+        e2e_controller_.stop(/*flush_log=*/false);
+        if (is_task_tree) {
+            camera_control_.set_task_auto_lock_enabled(false);
+        }
+        flight_control_.discard_offboard_state();
+        SPDLOG_WARN("紧急指令第一优先级抢占：跳过慢清理与 Hold，立即释放控制权");
+        return;
+    }
+
     auto hold_if_non_offboard_in_air = [&]() {
-        if (!force_hold_on_geofence || last_node == "AdjustHeight" || !flight_control_.control_can_advance()) {
+        if (!hold_non_offboard_in_air || !flight_control_.control_can_advance() ||
+            cleanup_aborted_.load(std::memory_order_acquire)) {
             return;
         }
         const auto status = flight_control_.flight_status();
-        if (!status.connected || !status.in_air || status.flight_mode == "Offboard" ||
+        const bool airborne_or_taking_off = status.in_air || status.flight_mode == "Takeoff";
+        if (!status.connected || !airborne_or_taking_off || status.flight_mode == "Offboard" ||
             status.flight_mode == "Hold") {
             return;
         }
         std::string hold_error;
-        if (!flight_control_.hold(hold_error)) {
-            SPDLOG_WARN("地理围栏中止后切入 Hold 失败: flight_mode={} 原因={}", status.flight_mode, hold_error);
+        if (!flight_control_.hold_on_cleanup(hold_error)) {
+            SPDLOG_WARN("中止非 Offboard 空中动作后切入 Hold 失败: flight_mode={} 原因={}", status.flight_mode,
+                        hold_error);
         }
     };
 
@@ -687,6 +735,10 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
             stop_px4_terminal_and_wait(/*abort_on_interruption=*/false, px4_terminal_may_be_active, stop_error);
         camera_control_.set_task_auto_lock_enabled(false);
         midcourse_controller_.stop();
+        if (cleanup_aborted_.load(std::memory_order_acquire)) {
+            flight_control_.discard_offboard_state();
+            return;
+        }
         if (stop_confirmed) {
             flight_control_.clear_offboard();
             hold_if_non_offboard_in_air();
@@ -733,6 +785,11 @@ bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption,
 
     send_stop_once(/*first=*/true);
 
+    if (cleanup_aborted_.load(std::memory_order_acquire)) {
+        error = "末制导 Stop 等待被紧急指令打断";
+        return false;
+    }
+
     // 未进入末制导且飞控从未上报末制导状态时，尽力发一次 Stop 即可结束清理，不阻塞 4 s。
     if (!px4_terminal_may_be_active && !status_before_stop) {
         return true;
@@ -745,6 +802,11 @@ bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption,
     bool saw_non_not_started_after_stop = false;
 
     while (true) {
+        if (cleanup_aborted_.load(std::memory_order_acquire)) {
+            error = "末制导 Stop 等待被紧急指令打断";
+            SPDLOG_WARN("{}", error);
+            return false;
+        }
         if (abort_on_interruption && (!ticking_.load() || !flight_control_.control_can_advance())) {
             error = "任务已中止或触发人工接管";
             return false;
@@ -771,7 +833,14 @@ bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption,
         }
         const auto next_wake = std::min(active_deadline, now + kStopRetryInterval);
         if (next_wake > now) {
-            std::this_thread::sleep_until(next_wake);
+            std::unique_lock<std::mutex> wait_lock(cleanup_wait_mutex_);
+            cleanup_wait_cv_.wait_until(wait_lock, next_wake,
+                                        [this]() { return cleanup_aborted_.load(std::memory_order_acquire); });
+            if (cleanup_aborted_.load(std::memory_order_acquire)) {
+                error = "末制导 Stop 等待被紧急指令打断";
+                SPDLOG_WARN("{}", error);
+                return false;
+            }
         }
         if (stop_send_attempts < kStopRetryCount) {
             send_stop_once(/*first=*/false);

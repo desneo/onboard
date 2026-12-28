@@ -181,8 +181,8 @@ void AdjustHeightNode::onTimeout() { stop_temporary_mission(); }
 void AdjustHeightNode::onHalted() {
     mission_mode_seen_ = false;
     hold_exit_since_ms_ = 0;
+    temporary_mission_active_ = false;
     FlightActionNode::onHalted();
-    stop_temporary_mission();
 }
 
 void AdjustHeightNode::stop_temporary_mission() {

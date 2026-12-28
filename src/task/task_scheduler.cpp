@@ -79,8 +79,10 @@ plane::common::TaskState TaskScheduler::current_task_state() const {
     return task_state_;
 }
 
-bool TaskScheduler::prepare_control(ControlTime received_at, const std::string& interruption) {
-    if (!running_ || received_at <= last_takeover_finished_at_) {
+bool TaskScheduler::prepare_control(ControlTime received_at, const std::string& interruption,
+                                    TaskExecutionEngineApi::AbortMode mode) {
+    const bool emergency = mode == TaskExecutionEngineApi::AbortMode::Emergency;
+    if (!running_ || (!emergency && received_at <= last_takeover_finished_at_)) {
         return false;
     }
     std::uint64_t previous_execution;
@@ -89,7 +91,8 @@ bool TaskScheduler::prepare_control(ControlTime received_at, const std::string& 
         previous_execution = execution_id_;
     }
     // abort 会等待执行线程退出；结果回调仍须能取得状态锁并认领自然结束。
-    if (engine_ != nullptr && (!engine_->control_can_advance() || !engine_->abort())) {
+    if (engine_ != nullptr &&
+        ((!emergency && !engine_->control_can_advance()) || !engine_->abort_with_mode(mode))) {
         return false;
     }
     finish_control({previous_execution, plane::common::TaskStatus::Aborted, interruption, {}, {}});
@@ -215,7 +218,7 @@ void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTim
                 return;
             }
         }
-        if (prepare_control(received_at, "收到任务停止请求")) {
+        if (prepare_control(received_at, "收到任务停止请求", TaskExecutionEngineApi::AbortMode::HoldNonOffboard)) {
             SPDLOG_INFO("任务中止: taskId={}", task.taskId);
         }
         return;
@@ -230,6 +233,7 @@ void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTim
         return;
     }
 
+    const std::uint64_t epoch = emergency_epoch_.load(std::memory_order_acquire);
     std::string geofence_reason;
     if (engine_ != nullptr && !engine_->allow_task_start(task, geofence_reason)) {
         const std::string type(magic_enum::enum_name(task.taskCode));
@@ -247,8 +251,13 @@ void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTim
         return;
     }
 
-    if (!prepare_control(received_at, "被新任务替换（taskId=" + task.taskId + "）")) {
+    if (!prepare_control(received_at, "被新任务替换（taskId=" + task.taskId + "）",
+                         TaskExecutionEngineApi::AbortMode::HoldNonOffboard)) {
         SPDLOG_WARN("忽略接管核对或清理期间收到的任务: taskId={}", task.taskId);
+        return;
+    }
+    if (emergency_epoch_.load(std::memory_order_acquire) != epoch) {
+        SPDLOG_WARN("清理期间收到紧急指令（StopMotor/Disarm），放弃启动任务: taskId={}", task.taskId);
         return;
     }
     const auto execution_id = ++next_execution_id_;
@@ -282,12 +291,16 @@ void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTim
 void TaskScheduler::on_command(const plane::common::Command& command, ControlTime received_at) {
     using plane::common::CommandType;
     const bool priority = command.type == CommandType::Disarm || command.type == CommandType::StopMotor;
-    if (priority && engine_ != nullptr) {
-        // 紧急指令在获取 dispatch_mutex_ 前无锁打断在途高速缓减速，防止急停被清理等待阻塞。
-        engine_->cancel_cleanup();
+    if (priority) {
+        emergency_epoch_.fetch_add(1, std::memory_order_acq_rel);
+        if (engine_ != nullptr) {
+            // StopMotor/Disarm 在全场景下具有第一优先级：获取 dispatch_mutex_ 前无锁打断在途清理。
+            engine_->cancel_cleanup();
+        }
     }
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
     if (!running_) return;
+    const std::uint64_t epoch = emergency_epoch_.load(std::memory_order_acquire);
     const bool self_check = command.type == CommandType::SelfCheck;
     ControlKind current;
     {
@@ -305,12 +318,12 @@ void TaskScheduler::on_command(const plane::common::Command& command, ControlTim
         report_rejected_command(command, detail);
         return;
     }
-    if (received_at <= last_takeover_finished_at_) {
+    if (!priority && received_at <= last_takeover_finished_at_) {
         SPDLOG_WARN("忽略接管清理完成前收到的指令: commandId={}", command.commandId);
         return;
     }
     std::string geofence_reason;
-    if (engine_ != nullptr && !engine_->allow_command_start(command, geofence_reason)) {
+    if (!priority && engine_ != nullptr && !engine_->allow_command_start(command, geofence_reason)) {
         const std::string type(magic_enum::enum_name(command.type));
         const std::string geofence_detail =
             "地理围栏拒绝启动指令：commandId=" + command.commandId + " type=" + type + "，" + geofence_reason;
@@ -324,11 +337,21 @@ void TaskScheduler::on_command(const plane::common::Command& command, ControlTim
     const std::string interruption = current == ControlKind::SelfCheck
         ? "自检被 " + type + " 指令中止，未确认恢复上锁"
         : "被新指令替换（commandId=" + command.commandId + " type=" + type + "）";
-    if (!prepare_control(received_at, interruption)) {
+    const auto abort_mode =
+        priority ? TaskExecutionEngineApi::AbortMode::Emergency : TaskExecutionEngineApi::AbortMode::Normal;
+    if (!prepare_control(received_at, interruption, abort_mode)) {
         if (self_check) {
             report_rejected_command(command, "飞控接管核对或清理中，无法开始自检");
         } else {
             SPDLOG_WARN("忽略接管核对或清理期间收到的指令: commandId={}", command.commandId);
+        }
+        return;
+    }
+    if (!priority && emergency_epoch_.load(std::memory_order_acquire) != epoch) {
+        SPDLOG_WARN("清理期间收到紧急指令（StopMotor/Disarm），放弃启动指令: commandId={} type={}",
+                    command.commandId, type);
+        if (self_check) {
+            report_rejected_command(command, "被紧急指令抢占，自检未开始");
         }
         return;
     }
@@ -360,7 +383,7 @@ void TaskScheduler::on_manual_takeover(const plane::flight_control::ManualTakeov
         // 先认领终态，再等待执行线程退出，防止自检的同步结果重复上报。
         if (!claim_control_locked(event.execution_id, snapshot)) return;
     }
-    if (engine_ != nullptr) engine_->abort(true);
+    if (engine_ != nullptr) engine_->abort_with_mode(TaskExecutionEngineApi::AbortMode::Takeover);
     last_takeover_finished_at_ = std::chrono::steady_clock::now();
     std::string detail = "检测到接管：previous=" + event.previous_flight_mode + " value=" + event.flight_mode +
                          "，停止自动控制";

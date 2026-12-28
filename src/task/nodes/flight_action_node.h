@@ -45,7 +45,7 @@ class FlightActionNode : public BT::StatefulActionNode {
 
     BT::NodeStatus onRunning() override {
         ++tick_count_;
-        if (!flight_control_->control_can_advance()) {
+        if (!bypass_control_gate() && !flight_control_->control_can_advance()) {
             return BT::NodeStatus::RUNNING;
         }
         if (pending_dispatch_failure_) {
@@ -68,6 +68,9 @@ class FlightActionNode : public BT::StatefulActionNode {
     }
 
     void onHalted() override { SPDLOG_INFO("节点 {} 已中止", name()); }
+
+    /// 默认受飞控控制门控约束；StopMotor/Disarm 第一优先级节点覆写返回 true 穿透门控。
+    virtual bool bypass_control_gate() const { return false; }
 
     /// 默认启用超时；需要持续等待实际完成的节点可覆写。
     virtual bool timeout_enabled() const { return true; }
@@ -128,7 +131,7 @@ class FlightActionNode : public BT::StatefulActionNode {
 
    private:
     BT::NodeStatus start_action() {
-        if (!flight_control_->control_can_advance()) {
+        if (!bypass_control_gate() && !flight_control_->control_can_advance()) {
             return BT::NodeStatus::RUNNING;
         }
         start_ms_ = plane::core::now_ms();
@@ -138,7 +141,7 @@ class FlightActionNode : public BT::StatefulActionNode {
         }
         std::string error;
         dispatched_ = dispatch(error);
-        if (!flight_control_->control_can_advance()) {
+        if (!bypass_control_gate() && !flight_control_->control_can_advance()) {
             if (!dispatched_) {
                 // 若核对窗口结束后恢复执行权，不静默重复派发已失败的动作。
                 pending_dispatch_failure_ =

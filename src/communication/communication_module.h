@@ -72,6 +72,7 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
     void on_station_liveliness(const std::string& key_expr, bool online);
     void sync_station_link_state();
     void worker_loop();
+    void emergency_worker_loop();
     void on_wire_message(const IncomingMessage& incoming);
     void handle_envelope(const plane::common::Message& envelope, const IncomingMessage& incoming);
     bool remember_flight_control(const plane::common::Message& envelope);
@@ -100,16 +101,22 @@ class CommunicationModule final : public plane::core::IModule, public Communicat
     bool agent_info_pending_ = false;
     bool station_link_sync_pending_ = false;
     std::deque<IncomingMessage> rx_queue_;
+    // StopMotor/Disarm 紧急控制专用直通队列与线程，绕过主工作线程头阻塞（ARCHITECTURE §9）。
+    std::mutex emergency_mutex_;
+    std::condition_variable emergency_cv_;
+    std::deque<IncomingMessage> emergency_rx_queue_;
     // 与接收队列共用唤醒机制；初始化后接收启动早期诊断，停止后拒绝入队。
     std::deque<plane::common::Alert> alert_queue_;
     bool accepting_alerts_ = false;
     std::deque<std::pair<std::string, std::string>> recent_pod_commands_;
+    std::mutex dedup_mutex_;
     std::deque<std::pair<std::string, std::string>> recent_flight_controls_;
     std::mutex pending_mutex_;
     std::uint64_t next_pending_seq_ = 0;
     std::unordered_map<std::string, PendingMessage> pending_;
     std::atomic<bool> running_{false};
     std::thread worker_;
+    std::thread emergency_worker_;
     plane::core::EventBus::ScopedSubscription diagnostic_sub_;
 };
 

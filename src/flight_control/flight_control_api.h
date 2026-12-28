@@ -152,6 +152,8 @@ class FlightControlApi {
     virtual bool land(std::string& error) = 0;
     virtual bool return_to_launch(std::string& error) = 0;
     virtual bool hold(std::string& error) = 0;
+    /// 退出清理期切入 Hold（豁免本执行的 cancel_execution 标记，仍受人工接管与急停打断约束）。
+    virtual bool hold_on_cleanup(std::string& error) { return hold(error); }
     virtual bool stop_motor(std::string& error) = 0;
     virtual bool goto_waypoint(const plane::common::GeoPoint& point, std::string& error) = 0;
     virtual bool execute_route(const std::vector<plane::common::GeoPoint>& points, std::string& error) = 0;

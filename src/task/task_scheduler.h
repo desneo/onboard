@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -54,7 +55,8 @@ class TaskScheduler final : public plane::core::IModule, public TaskStateProvide
     void on_manual_takeover(const plane::flight_control::ManualTakeoverEvent& event);
     void on_engine_result(const TaskEngineResult& result);
     void on_execution_progress(const TaskProgress& progress);
-    bool prepare_control(ControlTime received_at, const std::string& interruption);
+    bool prepare_control(ControlTime received_at, const std::string& interruption,
+                         TaskExecutionEngineApi::AbortMode mode);
     bool claim_control_locked(std::uint64_t execution_id, ControlSnapshot& snapshot);
     bool finish_control(const TaskEngineResult& result);
     void report_finished(ControlSnapshot snapshot, plane::common::TaskStatus status, const std::string& detail);
@@ -72,6 +74,7 @@ class TaskScheduler final : public plane::core::IModule, public TaskStateProvide
 
     /// 派发和飞控接管中止串行执行。等待引擎退出时不持有状态锁。
     std::mutex dispatch_mutex_;
+    std::atomic<std::uint64_t> emergency_epoch_{0};
     bool running_ = false;
     ControlTime last_takeover_finished_at_ = ControlTime::min();
     mutable std::mutex mutex_;

@@ -58,7 +58,7 @@
 
 ### 4.1 控制模型
 
-- **单一活动控制项、最新优先**：任意时刻最多执行一个 `Task` 或独立 `Command`，无等待队列；新请求到达立即中止当前执行并切换最新内容。人工接管优先终止当前执行，清理完成后允许新请求启动。
+- **单一活动控制项、最新优先与急停第一优先级**：任意时刻最多执行一个 `Task` 或独立 `Command`，无等待队列；新请求到达立即中止当前执行并切换最新内容。人工接管优先终止当前执行，清理完成后允许新请求启动。**`StopMotor` 与 `Disarm` 在全系统所有场景下具有第一优先级**，不受起飞前自检、地理围栏、航点完成核对窗、人工接管清理时间窗、高速缓减速、PX4 末制导 `Stop` 确认等待、E2E 日志刷盘或通信主工作线程阻塞影响，收到后立即无条件打断现行控制与清理并优先下发飞控。
 - **起飞前自检互斥**：`SelfCheck` 仅在空闲时执行；自检期间拒绝新普通指令与任务，仅人工接管、`Disarm`、`StopMotor` 可抢占。
 - **会话级去重**：同会话内按 `(senderId, messageId)` 去重（`TaskInfo`/`Command` 与单次 `PodCommand` 各自保留最近 `1024` 条），重传仅补发 `Ack`。
 
@@ -67,7 +67,7 @@
 支持：`Arm`、`Disarm`、`Takeoff`、`Land`、`RTL`、`Waypoint`、`Route`、`Hover`、`StopMotor`、`SelfCheck`。
 
 - **内部控制与安全边界**：NED 速度、NED 加速度、姿态/推力与机体角速率/推力 Offboard 仅限机载内部使用，禁止地面站直接下发（中制导设定值 `50 ms` 保活重发，E2E `60 Hz` 直发，机载传统末制导按 `[onboard_terminal].control_rate_hz` 直发）。`StopMotor` 仅允许地面站人工触发，机载任务严禁自主触发。
-- **高速受控缓减速悬停**：无论独立 `Hover` 指令还是各制导分支（中制导、PX4 末制导退场、E2E、机载传统末制导）退出 `Offboard` 准备切 `Hold` 时，若飞机在空中且水平速度、垂向速度或姿态倾角任一项超过 `[flight_control].smooth_hover_enter_*` 阈值，机载先在 `Offboard` 以 `20 Hz` 双边钳位速度斜坡执行受控定高缓减速（按 `smooth_hover_decel_xy_m_s2` / `smooth_hover_decel_z_m_s2` 平滑收敛至 `0`，保持初始航向），待全部指标低于 `smooth_hover_exit_*` 并连续稳定 `smooth_hover_settle_ms`（或达 `smooth_hover_max_duration_ms` 保护上限）后再切 `Hold`；已低速平稳时 `0 ms` 直通切 `Hold`。缓减速期间遇人工接管立刻退出并保留飞手模式（严禁发 `Hold`），遇 `StopMotor`/`Disarm` 无锁即时打断让路；不借道 `ALTCTL` 定高模式。
+- **高速受控缓减速悬停**：无论独立 `Hover` 指令、非 `Offboard` 空中动作被 `AntiUav` 替换或 `TaskInfo(Stop)` 中止（含 `Route`/`Waypoint`/`AdjustHeight`/`Takeoff`），还是各制导分支（中制导、PX4 末制导退场、E2E、机载传统末制导）退出 `Offboard` 准备切 `Hold` 时，若飞机在空中且水平速度、垂向速度或姿态倾角任一项超过 `[flight_control].smooth_hover_enter_*` 阈值，机载先在 `Offboard` 以 `20 Hz` 双边钳位速度斜坡执行受控定高缓减速（按 `smooth_hover_decel_xy_m_s2` / `smooth_hover_decel_z_m_s2` 平滑收敛至 `0`，保持初始航向），待全部指标低于 `smooth_hover_exit_*` 并连续稳定 `smooth_hover_settle_ms`（或达 `smooth_hover_max_duration_ms` 保护上限）后再切 `Hold`；已低速平稳时 `0 ms` 直通切 `Hold`。缓减速期间遇人工接管立刻退出并保留飞手模式（严禁发 `Hold`），遇 `StopMotor`/`Disarm` 无锁即时打断让路；不借道 `ALTCTL` 定高模式。
 - **实际状态判成与超时**：完成均以飞控实际遥测为准。`Arm`/`Disarm`/`Takeoff`/`Land`/`RTL` 断链期间保持运行（不得凭清零状态误判成功），确认断链重连（连接代次变化）或超时判败。`Takeoff` 未指定高度取默认安全高度，须经 `Takeoff` 模式、确认 `in_air` 并切回 `Hold` 才完成。普通动作受 `[behavior_tree].node_timeout_ms` 约束；`Route` 巡航与末制导不受此上限约束，`E2e` 受专属超时约束。
 - **`Route` 前置高度调整**：未在空中先自动解锁起飞至默认安全高度；首航点相对高度必须 `> 0`（`<= 0` 直接失败），随后在当前水平位置用临时非穿越航点（速度 `[flight_control].route_speed_m_s`）调至首航点高度。切回 `Hold` 后超过 `2000 ms` 仍未进入 `[behavior_tree].height_adjust_tolerance_m` 容差则判败；因未入或已出 `Mission` 失败时不额外发 `Hold`。
 - **航点/航线异常监测**：下发前须确认飞控已连接、已解锁且在空中；启动后须在 `[behavior_tree].mission_start_timeout_ms` 内进入 `Mission`（已直接完成除外）。运行中断链/重连、意外上锁、离地丢失、航点总数异常变化，或未完成即切出 `Mission`（切手飞/非预期 `Hold` 由人工接管优先处理，异常切 `Hold` 留 `1500 ms` 兜底判败，正常完成切 `Hold` 设 `1200 ms` 遥测核对窗）均立即判败，失败详情含实际模式/解锁/离地/进度及最近 `Warning+` `STATUSTEXT` 原文，上报 `command_finished`（`Failed`）与 `command_dispatch_failed`。
@@ -75,7 +75,7 @@
 
 ### 4.3 任务
 
-- `Task` 仅表达意图（不含指令序列/行为树），只接受地面站下发（拒友机），返回 `Ack`，支持按匹配 `taskId` 中止。
+- `Task` 仅表达意图（不含指令序列/行为树），只接受地面站下发（拒友机），返回 `Ack`，支持按匹配 `taskId` 中止。`TaskInfo(Stop)` 中止处于 `Takeoff` 等非 `Offboard` 空中/起飞阶段的任务，或新 `Task` 替换处于 `Mission`/`AdjustHeight`/`Takeoff` 等非 `Offboard` 空中/起飞阶段的旧执行时，机载在未触发人工接管且非急停抢占前提下主动切 `Hold`（高速先走受控缓减速）。
 - 仅支持 `taskCode = "AntiUav"`，不支持类型立即返回不可用并结束。
 - 任一步骤失败不得继续后续步骤，立即上报一次 `TaskState(status = "Failed")`（含 `taskId` 与已知行为树/节点），随后恢复周期上报 `"None"`。
 

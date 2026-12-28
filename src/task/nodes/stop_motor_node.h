@@ -10,6 +10,7 @@ class StopMotorNode final : public FlightActionNode {
     static BT::PortsList providedPorts() { return {}; }
 
    protected:
+    bool bypass_control_gate() const override { return true; }
     bool dispatch(std::string& error) override;
     BT::NodeStatus checkFinish() override;
 };

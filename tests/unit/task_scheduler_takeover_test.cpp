@@ -1,10 +1,13 @@
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -99,8 +102,23 @@ class TestEngine final : public task::TaskExecutionEngineApi {
     }
 
     bool abort(bool acknowledge_takeover) override {
-        if (acknowledge_takeover) {
+        return abort_with_mode(acknowledge_takeover ? AbortMode::Takeover : AbortMode::Normal);
+    }
+
+    bool abort_with_mode(AbortMode mode) override {
+        abort_modes.push_back(mode);
+        if (mode == AbortMode::Takeover) {
             ++takeover_aborts;
+            gate_open = true;
+            return true;
+        }
+        if (mode == AbortMode::Emergency) {
+            ++emergency_aborts;
+            if (abort_hook) {
+                auto hook = std::move(abort_hook);
+                abort_hook = {};
+                hook();
+            }
             gate_open = true;
             return true;
         }
@@ -118,20 +136,28 @@ class TestEngine final : public task::TaskExecutionEngineApi {
     }
 
     bool control_can_advance() const override { return gate_open; }
-    void cancel_cleanup() override { ++cleanup_cancels; }
+    void cancel_cleanup() override {
+        ++cleanup_cancels;
+        if (cancel_cleanup_hook) {
+            cancel_cleanup_hook();
+        }
+    }
 
     std::vector<std::uint64_t> starts;
     std::vector<common::CommandType> commands;
+    std::vector<AbortMode> abort_modes;
     std::string task_start_error;
     std::string self_check_start_error;
     std::string command_start_error;
     std::function<void(std::uint64_t)> task_start_hook;
     std::function<void(std::uint64_t)> command_start_hook;
     std::function<void()> abort_hook;
+    std::function<void()> cancel_cleanup_hook;
     bool gate_open = true;
     bool takeover_during_abort = false;
     int aborts = 0;
     int takeover_aborts = 0;
+    int emergency_aborts = 0;
     int cleanup_cancels = 0;
 };
 
@@ -623,6 +649,7 @@ void task_scheduler_flushes_terminal_summaries() {
 }
 
 void task_scheduler_cancels_cleanup_on_emergency_commands() {
+    using AbortMode = task::TaskExecutionEngineApi::AbortMode;
     core::AppConfig config;
     core::EventBus bus;
     TestEngine engine;
@@ -631,22 +658,83 @@ void task_scheduler_cancels_cleanup_on_emergency_commands() {
     scheduler.set_communication(communication);
     require(scheduler.start(), "任务调度器启动失败");
 
-    auto send_cmd = [&](const std::string& id, common::CommandType type) {
+    auto send_cmd = [&](const std::string& id, common::CommandType type, Clock::time_point ts = Clock::now()) {
         common::Command cmd;
         cmd.commandId = id;
         cmd.type = type;
         bus.publish(communication::events::kCommandReceived,
-                    communication::ReceivedControl<common::Command>{cmd, Clock::now()});
+                    communication::ReceivedControl<common::Command>{cmd, ts});
+    };
+    auto send_task = [&](const std::string& id, common::TaskAction action) {
+        const common::TaskInfo task{id, common::TaskCode::AntiUav, "target-1", action};
+        bus.publish(communication::events::kTaskInfoReceived,
+                    communication::ReceivedControl<common::TaskInfo>{task, Clock::now()});
     };
 
+    // 1) 普通指令与任务映射准确的 AbortMode
     send_cmd("cmd-hover", common::CommandType::Hover);
-    require(engine.cleanup_cancels == 0, "普通 Hover 指令不应触发紧急清理打断");
+    require(engine.cleanup_cancels == 0 && engine.abort_modes.back() == AbortMode::Normal,
+            "普通 Hover 指令不应触发紧急清理打断，应使用 Normal 模式");
 
-    send_cmd("cmd-stop-motor", common::CommandType::StopMotor);
-    require(engine.cleanup_cancels == 1, "StopMotor 必须触发无锁清理打断");
+    send_task("task-replace-hover", common::TaskAction::Start);
+    require(engine.abort_modes.back() == AbortMode::HoldNonOffboard,
+            "新任务替换旧执行必须使用 HoldNonOffboard 模式");
 
-    send_cmd("cmd-disarm", common::CommandType::Disarm);
-    require(engine.cleanup_cancels == 2, "Disarm 必须触发无锁清理打断");
+    send_task("task-replace-hover", common::TaskAction::Stop);
+    require(engine.abort_modes.back() == AbortMode::HoldNonOffboard,
+            "TaskInfo(Stop) 必须使用 HoldNonOffboard 模式");
+
+    // 2) StopMotor/Disarm 在 CheckingHold/Takeover 门控关闭及接管旧时间戳下依然强制第一优先级抢占
+    send_task("task-under-gate", common::TaskAction::Start);
+    const auto old_exec = engine.starts.back();
+    const auto before_takeover = Clock::now();
+    engine.gate_open = false;
+    send_cmd("cmd-route-blocked", common::CommandType::Route);
+    require(engine.commands.back() != common::CommandType::Route, "门控关闭时普通指令应被忽略");
+
+    send_cmd("cmd-stop-motor-gate", common::CommandType::StopMotor);
+    require(engine.cleanup_cancels == 1 && engine.emergency_aborts == 1 &&
+                engine.abort_modes.back() == AbortMode::Emergency &&
+                engine.commands.back() == common::CommandType::StopMotor,
+            "门控关闭时 StopMotor 必须强制抢占成功");
+
+    // 触发一次真实接管并记录 last_takeover_finished_at_，验证旧时间戳的 Disarm 仍不被忽略
+    const auto exec_for_takeover = engine.starts.back();
+    engine.gate_open = false;
+    bus.publish(flight_control::events::kManualTakeover,
+                flight_control::ManualTakeoverEvent{exec_for_takeover, "Stabilized", "Offboard"});
+    send_cmd("cmd-disarm-old-ts", common::CommandType::Disarm, before_takeover);
+    require(engine.cleanup_cancels == 2 && engine.emergency_aborts == 2 &&
+                engine.commands.back() == common::CommandType::Disarm,
+            "接管清理后即使时间戳早于接管结束，Disarm 仍必须第一优先级执行");
+    static_cast<void>(old_exec);
+
+    // 3) 并发场景：普通 Hover 阻塞在 abort() 清理中，紧急 StopMotor 到来打断清理后，Hover 必须放弃启动，不覆盖 StopMotor
+    std::mutex race_mutex;
+    std::condition_variable race_cv;
+    bool entered_abort = false;
+    bool unblock_abort = false;
+    engine.abort_hook = [&]() {
+        std::unique_lock<std::mutex> lock(race_mutex);
+        entered_abort = true;
+        race_cv.notify_all();
+        race_cv.wait(lock, [&]() { return unblock_abort; });
+    };
+    engine.cancel_cleanup_hook = [&]() {
+        std::lock_guard<std::mutex> lock(race_mutex);
+        unblock_abort = true;
+        race_cv.notify_all();
+    };
+    std::thread normal_thread([&]() { send_cmd("cmd-hover-preempted", common::CommandType::Hover); });
+    {
+        std::unique_lock<std::mutex> lock(race_mutex);
+        race_cv.wait(lock, [&]() { return entered_abort; });
+    }
+    send_cmd("cmd-stop-motor-preempt", common::CommandType::StopMotor);
+    normal_thread.join();
+    engine.cancel_cleanup_hook = {};
+    require(engine.commands.back() == common::CommandType::StopMotor,
+            "被紧急指令打断的普通指令必须放弃启动，最终生效必须为 StopMotor");
 }
 
 }  // namespace

@@ -965,7 +965,16 @@ struct E2eController::Impl {
         return true;
     }
 
-    void stop_locked() {
+    void flush_deferred_sessions_locked() {
+        for (auto& deferred : deferred_flush_sessions) {
+            if (deferred) {
+                deferred->algorithm.flush_log();
+            }
+        }
+        deferred_flush_sessions.clear();
+    }
+
+    void stop_locked(bool flush_log = true) {
         if (session) {
             flight_control.set_motion_state_listener({});
         }
@@ -975,7 +984,7 @@ struct E2eController::Impl {
             activate_requested = false;
         }
         state_cv.notify_all();
-        notify_control_thread();
+        notify_control_thread(/*immediate=*/true);
         if (control_thread.joinable()) {
             control_thread.join();
         }
@@ -986,13 +995,22 @@ struct E2eController::Impl {
                 std::lock_guard<std::mutex> alg_lock(s->algorithm_mutex);
                 s->listener_active = false;
             }
-            // control_thread 已 join 且 listener_active 已在锁内关闭，此处无并发访问，锁外执行磁盘刷写。
+            // control_thread 已 join 且 listener_active 已在锁内关闭，此处无并发访问。
             s->algorithm.set_mode(plane::algorithm::E2eMode::Idle);
-            s->algorithm.flush_log();
+            if (flush_log) {
+                s->algorithm.flush_log();
+            } else {
+                // 急停抢占跳过阻塞式 fsync，暂存会话到下次正常停止或析构时落盘，避免丢失黑匣子日志。
+                deferred_flush_sessions.push_back(s);
+            }
             SPDLOG_INFO(
-                "E2E 会话已结束: trackId={} step_count={} auto_lock_triggered={} ever_tracked_optically={}",
+                "E2E 会话已结束: trackId={} step_count={} auto_lock_triggered={} ever_tracked_optically={} "
+                "flush_deferred={}",
                 s->locked_track_id, s->step_count.load(std::memory_order_relaxed),
-                s->auto_lock_triggered.load(std::memory_order_acquire), s->ever_tracked_optically);
+                s->auto_lock_triggered.load(std::memory_order_acquire), s->ever_tracked_optically, !flush_log);
+        }
+        if (flush_log) {
+            flush_deferred_sessions_locked();
         }
     }
 
@@ -1009,6 +1027,7 @@ struct E2eController::Impl {
     std::condition_variable wakeup_cv;
     bool wake_immediate = false;
     std::shared_ptr<Session> session;
+    std::vector<std::shared_ptr<Session>> deferred_flush_sessions;
     std::thread control_thread;
     std::atomic<bool> stop_requested{false};
     bool failed = false;
@@ -1154,9 +1173,9 @@ E2eController::Status E2eController::poll(std::string& error, bool* retryable_ou
     return Status::Running;
 }
 
-void E2eController::stop() {
+void E2eController::stop(bool flush_log) {
     std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
-    impl_->stop_locked();
+    impl_->stop_locked(flush_log);
 }
 
 }  // namespace plane::task
