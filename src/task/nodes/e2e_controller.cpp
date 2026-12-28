@@ -37,7 +37,6 @@ constexpr double kMinStepDtS = 0.002;
 constexpr double kMaxStepDtS = 0.20;
 constexpr std::int64_t kSummaryLogIntervalMs = 1000;
 constexpr std::int64_t kWarmupGimbalRefreshMs = 100;
-constexpr std::int64_t kPassAbortSettleMs = 3000;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kRadToDeg = 180.0 / kPi;
@@ -294,7 +293,6 @@ struct E2eController::Impl {
         std::optional<std::int64_t> last_cue_warn_ms;
         std::optional<std::int64_t> last_optical_warn_ms;
         std::optional<Clock::time_point> optical_loss_since;
-        std::optional<Clock::time_point> pass_abort_since;
         plane::algorithm::E2eSafetyState last_safety_state = plane::algorithm::E2eSafetyState::Nominal;
     };
 
@@ -565,7 +563,6 @@ struct E2eController::Impl {
                     }
                 }
                 s->optical_loss_since.reset();
-                s->pass_abort_since.reset();
                 s->session_start_ms.store(now_ms, std::memory_order_release);
                 s->active_entered.store(true, std::memory_order_release);
                 s->algorithm.set_mode(plane::algorithm::E2eMode::Active);
@@ -695,21 +692,6 @@ struct E2eController::Impl {
             const auto err = s->algorithm.step(now_s, dt_s, &out);
             s->step_count.fetch_add(1, std::memory_order_relaxed);
             const bool active_now = !in_prewarm;
-            if (err != plane::algorithm::E2eError::Ok || !out.valid || out.hold_fallback_requested) {
-                const char* err_name = plane::algorithm::e2e_error_name(err);
-                const char* safety_name = plane::algorithm::e2e_safety_state_name(out.safety_state);
-                SPDLOG_ERROR(
-                    "E2E step 触发安全回退: prewarm={} error={} valid={} hold_fallback_requested={} safety_state={}",
-                    !active_now, err_name ? err_name : "Unknown", out.valid, out.hold_fallback_requested,
-                    safety_name ? safety_name : "Unknown");
-                if (active_now) {
-                    release_task_gimbal(*s);
-                    flight_control.clear_offboard();
-                }
-                record_failure(fmt::format("E2E 安全回退: error={} safety_state={}", err_name ? err_name : "Unknown",
-                                           safety_name ? safety_name : "Unknown"));
-                return;
-            }
 
             if (out.safety_state != s->last_safety_state) {
                 s->last_safety_state = out.safety_state;
@@ -718,86 +700,134 @@ struct E2eController::Impl {
                             safety_name ? safety_name : "Unknown", out.safety_intervened);
             }
 
-            if (active_now && out.mode == plane::algorithm::E2eMode::Active &&
-                out.safety_state == plane::algorithm::E2eSafetyState::PassAbortLatched) {
-                if (s->reattack_fallback_armed.load(std::memory_order_acquire)) {
-                    SPDLOG_WARN("midcourse_e2e 首轮迎头触发 PassAbortLatched 越点改平保护，立即判定迎头失败并转入二次尾追");
+            const bool handover_requested = err != plane::algorithm::E2eError::Ok ||
+                                            out.cmd_type == plane::algorithm::E2eFlightCmdType::Handover ||
+                                            out.hold_fallback_requested;
+            if (handover_requested) {
+                const char* err_name = plane::algorithm::e2e_error_name(err);
+                const char* safety_name = plane::algorithm::e2e_safety_state_name(out.safety_state);
+                if (active_now && s->reattack_fallback_armed.load(std::memory_order_acquire) &&
+                    err == plane::algorithm::E2eError::Ok &&
+                    out.safety_state == plane::algorithm::E2eSafetyState::PassAbortLatched) {
+                    SPDLOG_WARN(
+                        "midcourse_e2e 首轮迎头触发 PassAbortLatched 越点改平交权，立即判定迎头失败并转入二次尾追");
                     finish_retryable_strike_failure(*s, motion, "E2E 迎头打击触发越点改平保护（PassAbortLatched）");
                     return;
                 }
-                if (!s->pass_abort_since) {
-                    s->pass_abort_since = tick_now;
-                    SPDLOG_WARN("E2E 触发 PassAbortLatched 越点改平保护，开始 {} 毫秒改平稳定窗口", kPassAbortSettleMs);
+                std::string detail;
+                if (err == plane::algorithm::E2eError::Ok &&
+                    out.safety_state == plane::algorithm::E2eSafetyState::PassAbortLatched) {
+                    SPDLOG_WARN(
+                        "E2E PassAbortLatched 越点改平完成并交权（Handover），结束任务并切回 Hold: prewarm={}",
+                        !active_now);
+                    detail = "E2E 越点改平保护（PassAbortLatched）改平完成交权";
                 } else {
-                    const auto settle_ms =
-                        std::chrono::duration_cast<std::chrono::milliseconds>(tick_now - *s->pass_abort_since).count();
-                    if (settle_ms >= kPassAbortSettleMs) {
-                        SPDLOG_ERROR("E2E PassAbortLatched 越点改平稳定窗口完成，结束任务并切回 Hold: settle_ms={}",
-                                     settle_ms);
-                        release_task_gimbal(*s);
-                        flight_control.clear_offboard();
-                        record_failure(
-                            fmt::format("E2E 越点改平保护（PassAbortLatched）改平完成: settle_ms={}", settle_ms),
-                            /*retryable=*/false);
-                        return;
-                    }
+                    SPDLOG_ERROR(
+                        "E2E step 触发安全回退交权: prewarm={} cmd_type={} error={} valid={} "
+                        "hold_fallback_requested={} safety_state={}",
+                        !active_now, magic_enum::enum_name(out.cmd_type), err_name ? err_name : "Unknown", out.valid,
+                        out.hold_fallback_requested, safety_name ? safety_name : "Unknown");
+                    detail = fmt::format("E2E 安全回退: error={} safety_state={}", err_name ? err_name : "Unknown",
+                                         safety_name ? safety_name : "Unknown");
                 }
-            } else {
-                s->pass_abort_since.reset();
+                if (active_now) {
+                    release_task_gimbal(*s);
+                    flight_control.clear_offboard();
+                }
+                record_failure(std::move(detail));
+                return;
             }
 
-            if (active_now && out.mode == plane::algorithm::E2eMode::Active &&
-                out.cmd_type == plane::algorithm::E2eFlightCmdType::BodyRateThrust) {
-                if (!out.px4_norm_thrust_valid) {
-                    SPDLOG_ERROR("E2E 输出 BodyRateThrust 但 px4_norm_thrust_valid=false，触发安全回退");
-                    release_task_gimbal(*s);
-                    flight_control.clear_offboard();
-                    record_failure("E2E 输出推力标志无效（px4_norm_thrust_valid=false）");
-                    return;
-                }
-                plane::flight_control::BodyRateThrustSetpoint setpoint;
-                setpoint.body_rate_frd_rad_s = {out.body_rate_frd_rad_s[0], out.body_rate_frd_rad_s[1],
-                                                out.body_rate_frd_rad_s[2]};
-                setpoint.thrust_normalized = out.px4_norm_thrust;
-                std::string fc_error;
-                if (!flight_control.set_body_rate_thrust(setpoint, fc_error)) {
-                    if (!flight_control.control_can_advance()) {
-                        sleep_until_next_tick(next_tick);
-                        continue;
+            switch (out.cmd_type) {
+                case plane::algorithm::E2eFlightCmdType::None:
+                    if (active_now && out.mode == plane::algorithm::E2eMode::Active) {
+                        SPDLOG_ERROR("E2E Active 态返回异常 cmd_type=None，触发安全回退");
+                        release_task_gimbal(*s);
+                        flight_control.clear_offboard();
+                        record_failure("E2E Active 态输出异常（cmd_type=None）");
+                        return;
                     }
-                    SPDLOG_ERROR("E2E 下发 BodyRateThrust 失败: {}", fc_error);
-                    release_task_gimbal(*s);
-                    flight_control.clear_offboard();
-                    record_failure("E2E 下发飞控角速率推力失败: " + fc_error);
-                    return;
-                }
+                    break;
 
-                std::lock_guard<std::mutex> gimbal_lock(s->gimbal_mutex);
-                if (s->task_gimbal_control_started) {
-                    if (out.safety_state == plane::algorithm::E2eSafetyState::PassAbortLatched) {
-                        release_task_gimbal_locked(*s);
-                        SPDLOG_INFO("E2E 进入 PassAbortLatched 越点改平保护，释放任务云台角度控制");
-                    } else if (optical.tracking_valid || camera_control.tracking_valid()) {
-                        if (!camera_control.set_task_gimbal_angles(std::nullopt)) {
-                            release_task_gimbal_locked(*s);
-                            SPDLOG_INFO("人工吊舱机械指令已接管，本次 E2E 永久停止凝视角度下发");
-                        } else if (!s->gimbal_yielded_to_tracker) {
-                            s->gimbal_yielded_to_tracker = true;
-                            SPDLOG_INFO("导引头已进入有效跟踪状态，E2E 暂停凝视角度下发并让权给导引头跟踪环");
+                case plane::algorithm::E2eFlightCmdType::BodyRateThrust:
+                    if (active_now && out.mode == plane::algorithm::E2eMode::Active) {
+                        if (out.safety_state == plane::algorithm::E2eSafetyState::PassAbortLatched &&
+                            s->reattack_fallback_armed.load(std::memory_order_acquire)) {
+                            SPDLOG_WARN(
+                                "midcourse_e2e 首轮迎头触发 PassAbortLatched 越点改平保护，立即判定迎头失败并转入二次尾追");
+                            finish_retryable_strike_failure(*s, motion,
+                                                            "E2E 迎头打击触发越点改平保护（PassAbortLatched）");
+                            return;
                         }
-                    } else if (out.prelock_gaze_valid && std::isfinite(out.prelock_gaze_angles_rad[0]) &&
-                               std::isfinite(out.prelock_gaze_angles_rad[1])) {
-                        const double yaw_deg = out.prelock_gaze_angles_rad[0] * kRadToDeg;
-                        const double pitch_deg = out.prelock_gaze_angles_rad[1] * kRadToDeg;
-                        if (!camera_control.set_task_gimbal_angles(plane::camera::TaskGimbalAngles{yaw_deg, pitch_deg})) {
-                            release_task_gimbal_locked(*s);
-                            SPDLOG_INFO("人工吊舱机械指令已接管，本次 E2E 永久停止凝视角度下发");
-                        } else if (s->gimbal_yielded_to_tracker) {
-                            s->gimbal_yielded_to_tracker = false;
-                            SPDLOG_INFO("导引头光学跟踪失锁，E2E 自动恢复凝视角度引导重捕目标");
+                        if (!out.valid || !out.px4_norm_thrust_valid) {
+                            SPDLOG_ERROR(
+                                "E2E 输出 BodyRateThrust 但设定值或推力标志无效，触发安全回退: valid={} "
+                                "px4_norm_thrust_valid={}",
+                                out.valid, out.px4_norm_thrust_valid);
+                            release_task_gimbal(*s);
+                            flight_control.clear_offboard();
+                            record_failure("E2E 输出推力标志无效（px4_norm_thrust_valid=false）");
+                            return;
+                        }
+                        plane::flight_control::BodyRateThrustSetpoint setpoint;
+                        setpoint.body_rate_frd_rad_s = {out.body_rate_frd_rad_s[0], out.body_rate_frd_rad_s[1],
+                                                        out.body_rate_frd_rad_s[2]};
+                        setpoint.thrust_normalized = out.px4_norm_thrust;
+                        std::string fc_error;
+                        if (!flight_control.set_body_rate_thrust(setpoint, fc_error)) {
+                            if (!flight_control.control_can_advance()) {
+                                sleep_until_next_tick(next_tick);
+                                continue;
+                            }
+                            SPDLOG_ERROR("E2E 下发 BodyRateThrust 失败: {}", fc_error);
+                            release_task_gimbal(*s);
+                            flight_control.clear_offboard();
+                            record_failure("E2E 下发飞控角速率推力失败: " + fc_error);
+                            return;
+                        }
+
+                        std::lock_guard<std::mutex> gimbal_lock(s->gimbal_mutex);
+                        if (s->task_gimbal_control_started) {
+                            if (out.safety_state == plane::algorithm::E2eSafetyState::PassAbortLatched) {
+                                release_task_gimbal_locked(*s);
+                                SPDLOG_INFO("E2E 进入 PassAbortLatched 越点改平保护，释放任务云台角度控制");
+                            } else if (optical.tracking_valid || camera_control.tracking_valid()) {
+                                if (!camera_control.set_task_gimbal_angles(std::nullopt)) {
+                                    release_task_gimbal_locked(*s);
+                                    SPDLOG_INFO("人工吊舱机械指令已接管，本次 E2E 永久停止凝视角度下发");
+                                } else if (!s->gimbal_yielded_to_tracker) {
+                                    s->gimbal_yielded_to_tracker = true;
+                                    SPDLOG_INFO("导引头已进入有效跟踪状态，E2E 暂停凝视角度下发并让权给导引头跟踪环");
+                                }
+                            } else if (out.prelock_gaze_valid && std::isfinite(out.prelock_gaze_angles_rad[0]) &&
+                                       std::isfinite(out.prelock_gaze_angles_rad[1])) {
+                                const double yaw_deg = out.prelock_gaze_angles_rad[0] * kRadToDeg;
+                                const double pitch_deg = out.prelock_gaze_angles_rad[1] * kRadToDeg;
+                                if (!camera_control.set_task_gimbal_angles(
+                                        plane::camera::TaskGimbalAngles{yaw_deg, pitch_deg})) {
+                                    release_task_gimbal_locked(*s);
+                                    SPDLOG_INFO("人工吊舱机械指令已接管，本次 E2E 永久停止凝视角度下发");
+                                } else if (s->gimbal_yielded_to_tracker) {
+                                    s->gimbal_yielded_to_tracker = false;
+                                    SPDLOG_INFO("导引头光学跟踪失锁，E2E 自动恢复凝视角度引导重捕目标");
+                                }
+                            }
                         }
                     }
-                }
+                    break;
+
+                case plane::algorithm::E2eFlightCmdType::VelocityYaw:
+                    SPDLOG_ERROR("E2E 收到未启用的 VelocityYaw 输出，触发安全回退");
+                    if (active_now) {
+                        release_task_gimbal(*s);
+                        flight_control.clear_offboard();
+                    }
+                    record_failure("E2E 收到未启用的 VelocityYaw 输出");
+                    return;
+
+                case plane::algorithm::E2eFlightCmdType::Handover:
+                    // 已在 handover_requested 分支统一处理。
+                    break;
             }
 
             if (!s->last_summary_log_ms || now_ms - *s->last_summary_log_ms >= kSummaryLogIntervalMs) {

@@ -17,7 +17,7 @@ set(PLANE_E2E_ALG_LIBRARY
     CACHE FILEPATH "端到端反无算法 aarch64 动态库")
 set(PLANE_E2E_ALG_CONFIG_DIR
     "${CMAKE_SOURCE_DIR}/../algorithm/e2e_alg/config"
-    CACHE PATH "端到端反无算法 JSON 配置目录")
+    CACHE PATH "端到端反无算法 INI 配置目录")
 set(PLANE_E2E_ALG_MODELS_DIR
     "${CMAKE_SOURCE_DIR}/../algorithm/e2e_alg/models"
     CACHE PATH "端到端反无算法权重模型目录")

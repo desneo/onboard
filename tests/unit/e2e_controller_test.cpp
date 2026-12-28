@@ -1260,6 +1260,77 @@ void test_e2e_manual_takeover_stops_immediately_without_false_failure(const std:
     }
 }
 
+void test_e2e_handover_on_agl_ceiling(const std::string& e2e_config_file, const std::string& log_dir) {
+    // 验证新版四态互斥契约：Warmup 阶段 cmd_type=None/valid=false 正常推进；
+    // 进入 Active 后越过 safety/flight_test_strict.ini 的 max_agl_m=150m 触发 EnvelopeHold + Handover 统一交权。
+    const auto case_log_dir = std::filesystem::path(log_dir) / "handover_ceiling_case";
+    std::filesystem::create_directories(case_log_dir);
+    plane::core::AppConfig config = make_base_config(e2e_config_file, case_log_dir.string());
+    config.e2e_warmup_duration_ms = 60;
+    config.e2e_timeout_ms = 5000;
+
+    plane::core::EventBus bus;
+    FakeFlightControl fc(/*start_streaming=*/true);
+    FakeStateStore state_store(fc);
+    FakeSystemParam system_param;
+    plane::target::TargetStore target_store(bus, config);
+    target_store.start();
+    FakeCameraControl camera;
+    camera.push_optical_frame(/*tracking=*/false);
+
+    plane::task::TaskExecutionEngine engine(bus, config, fc, state_store, system_param, target_store, camera);
+    engine.init();
+    engine.start();
+
+    std::mutex result_mutex;
+    std::optional<plane::task::TaskEngineResult> finished_result;
+    bus.subscribe<plane::task::TaskEngineResult>(plane::task::events::kEngineResult,
+                                                 [&](const plane::task::TaskEngineResult& result) {
+                                                     std::lock_guard<std::mutex> lock(result_mutex);
+                                                     finished_result = result;
+                                                 });
+
+    plane::common::TaskInfo task;
+    task.taskId = "e2e-handover-ceiling";
+    task.taskCode = plane::common::TaskCode::AntiUav;
+    task.targetTrackId = "T-HO";
+    task.taskAction = plane::common::TaskAction::Start;
+    plane::common::GcsTarget far_target;
+    far_target.trackId = "T-HO";
+    far_target.timestamp_ms = 70000;
+    far_target.geoPos = offset_north_m(fc.motion.geoPos, 260.0, 60.0F);
+    task.targetHistory.push_back(far_target);
+
+    std::string error;
+    require(engine.start(6, task, error), "启动 Handover 交权验证任务失败");
+    require(wait_until([&]() { return fc.body_rate_count() >= 3; }, std::chrono::milliseconds(400)),
+            "Warmup 阶段 cmd_type=None/valid=false 应正常推进并在预热后切入 Active");
+
+    // 抬高 AGL 至 165 m（超过 flight_test_strict.ini 的 max_agl_m=150 m），触发算法 Handover 交权。
+    fc.set_own_geo(fc.motion.geoPos.latitude, fc.motion.geoPos.longitude, 165.0F, 165.0F);
+    require(wait_until(
+                [&]() {
+                    std::lock_guard<std::mutex> lock(result_mutex);
+                    return finished_result.has_value();
+                },
+                std::chrono::milliseconds(800)),
+            "触发 EnvelopeHold + Handover 后 E2E 未立即交权结束任务");
+    {
+        std::lock_guard<std::mutex> lock(result_mutex);
+        require(finished_result->status == plane::common::TaskStatus::Failed, "Handover 交权终态应为 Failed");
+        require(finished_result->detail.find("envelope_hold") != std::string::npos,
+                "Handover 交权详情应保留 envelope_hold 安全状态");
+    }
+    require(fc.clear_offboard_calls.load() >= 1, "Handover 交权后未停止 Offboard 切回 Hold");
+    {
+        std::lock_guard<std::mutex> lock(camera.mutex);
+        require(!camera.task_gimbal_active, "Handover 交权后未释放任务云台通道");
+    }
+
+    engine.stop();
+    target_store.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1285,6 +1356,7 @@ int main(int argc, char** argv) {
     test_midcourse_e2e_prewarm_and_handover(aisheng_e2e_config, temp_dir.string());
     test_midcourse_e2e_optical_loss_exit(aisheng_e2e_config, temp_dir.string());
     test_e2e_manual_takeover_stops_immediately_without_false_failure(aisheng_e2e_config, temp_dir.string());
+    test_e2e_handover_on_agl_ceiling(aisheng_e2e_config, temp_dir.string());
 
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);

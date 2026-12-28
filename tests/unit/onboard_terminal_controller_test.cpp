@@ -742,6 +742,76 @@ void test_midcourse_terminal_full_handover(const std::filesystem::path& dir) {
     target_store.stop();
 }
 
+void test_strapdown_coast_on_brief_loss_and_recover(const std::filesystem::path& dir) {
+    // 验证新版 terminal_alg 失锁滑行行为（kSeekerCoastDelayS = 0.1 s）：
+    // 短暂断帧超过 0.1 s 但未超过 seeker_timeout_s 时不提前判败，加速度按 slew_rate 向零滑行，
+    // 恢复锁定帧后平滑恢复跟踪；继续断帧超过 seeker_timeout_s 后正常触发 SeekerTimeout。
+    const std::string ini = write_ini_file(dir, "strapdown_coast.ini",
+                                           "seeker_type = strapdown\n"
+                                           "strapdown_mount_pitch_deg = 0.0\n"
+                                           "strapdown_mount_yaw_deg = 0.0\n"
+                                           "nav_ratio = 4.0\n"
+                                           "a_max_m_s2 = 10.0\n"
+                                           "slew_rate_m_s3 = 30.0\n"
+                                           "boresight_bias_k_eps = 6.0\n"
+                                           "fov_half_deg = 15.0\n"
+                                           "vc_mode = geometric\n"
+                                           "a_axial_m_s2 = 6.0\n"
+                                           "seeker_timeout_s = 0.40\n"
+                                           "ready_min_height_m = 10.0\n"
+                                           "ready_lock_frames = 2\n");
+    auto config = make_base_config("jielian_a2416a", ini);
+    config.onboard_terminal_timeout_ms = 5000;
+    FakeFlightControl fc;
+    FakeCamera camera;
+    plane::task::OnboardTerminalController controller(config, fc, camera);
+
+    std::string error;
+    require(controller.begin_standby(error), "捷联滑行用例 begin_standby 失败: " + error);
+    double mono_s = 40.0;
+    for (int i = 0; i < 4; ++i) {
+        mono_s += 0.02;
+        camera.push_strapdown_frame(true, true, 0.0, 0.0, mono_s);
+        std::this_thread::sleep_for(25ms);
+    }
+    require(wait_until([&]() { return controller.latest_status().ready; }), "捷联滑行用例未进入 ready");
+    require(controller.activate(error), "捷联滑行用例 activate 失败: " + error);
+
+    for (int i = 0; i < 6; ++i) {
+        mono_s += 0.02;
+        camera.push_strapdown_frame(true, true, 0.0, 0.0, mono_s);
+        std::this_thread::sleep_for(20ms);
+    }
+    require(fc.last_accel().an_m_s2 > 5.0, "稳定锁定时轴向加速度应接近 6.0 m/s²");
+
+    // 暂停有效帧 220 ms（> 0.1 s 滑行去抖，且 < 0.40 s 超时），验证按 slew_rate 向零衰减且保持 Running。
+    std::this_thread::sleep_for(220ms);
+    std::string poll_error;
+    require(controller.poll(poll_error) == plane::task::OnboardTerminalController::Status::Running,
+            "未达 seeker_timeout_s 滑行期间不应判败: " + poll_error);
+    const auto coast_accel = fc.last_accel();
+    require(std::abs(coast_accel.an_m_s2) < 4.5, "进入失锁滑行后加速度应明显向零衰减");
+
+    // 超时前恢复锁定帧，验证平滑恢复正常输出而不误触发 SeekerTimeout。
+    for (int i = 0; i < 12; ++i) {
+        mono_s += 0.02;
+        camera.push_strapdown_frame(true, true, 0.0, 0.0, mono_s);
+        std::this_thread::sleep_for(20ms);
+    }
+    require(controller.poll(poll_error) == plane::task::OnboardTerminalController::Status::Running,
+            "恢复有效帧后应保持 Running: " + poll_error);
+    require(fc.last_accel().an_m_s2 > 5.0, "恢复锁定后轴向加速度应平滑回升至约 6.0 m/s²");
+
+    // 继续断帧超过 seeker_timeout_s（0.40 s），验证最终进入 SeekerTimeout 失败并清理 Offboard。
+    require(wait_until([&]() {
+                return controller.poll(poll_error) == plane::task::OnboardTerminalController::Status::Failure;
+            }, 1500ms),
+            "持续断帧超 seeker_timeout_s 应触发失败");
+    require(poll_error.find("SeekerTimeout") != std::string::npos, "失败原因应含 SeekerTimeout: " + poll_error);
+    require(fc.clear_offboard_calls.load() >= 1, "SeekerTimeout 退出应调用 clear_offboard");
+    controller.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -752,6 +822,7 @@ int main() {
 
     test_seeker_type_mismatch_rejected(temp_dir);
     test_strapdown_standby_activate_and_timeout(temp_dir);
+    test_strapdown_coast_on_brief_loss_and_recover(temp_dir);
     test_platform_strike_and_target_lost(temp_dir);
     test_platform_upward_mount_from_ini(temp_dir);
     test_platform_inertial_los_and_body_rate_isolation(temp_dir);

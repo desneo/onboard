@@ -495,8 +495,8 @@ dyt_tg_sim start -m status_timeout
 | --- | --- |
 | 分支选择与导引头防错配 | `[anti-uav].guidance_mode` 接受 `midcourse_px4_terminal`、`midcourse_e2e`、`midcourse_onboard_terminal` 或 `e2e`；启动 E2E 会话或后台预热时校验 `e2e.config_file` 的 `seeker` 与本机 `pod_model` 一致，不匹配立即拒绝启动 |
 | 中制导预热与平滑交班（`midcourse_e2e`） | `Midcourse` 首拍即在后台启动 E2E `60 Hz` 静默预热（不下发 `BodyRateThrust` 也不抢占云台）；未光学锁定时保持中制导不提前交班；同时满足中制导配置信号、`tracking_valid = true` 与预热满 `e2e.warmup_duration_ms` 后在同一 `Offboard` 会话内零跳变切入 `E2e` 下发 `BodyRateThrust`（不发 `TUNNEL Start/Stop`，不调用 `clear_offboard` 退 `Hold`），退出清理正常切 `Hold`、执行 `UnlockTarget` 并落盘 `.e2elog` |
-| 单帧启动与 60 Hz 独占追击 | 收到至少 1 帧有效目标（含 `TaskInfo.targetHistory` 预置首帧）后无需等待 20 帧即可进入 `E2e`，完成 `Warmup` 预热后切入 `Active` 并以 `60 Hz` 独占直发 `BodyRateThrust`（无后台 `20 Hz` 重发穿插） |
-| 单源运动遥测时标与断流回退 | 未收到真实飞控运动遥测时标（`receive_time_s <= 0`）拒绝启动；运行期仅由飞控遥测回调单源推入 `OwnState`，遥测停止更新超过 `own_telemetry_timeout_s` 后不被 `60 Hz` 循环旧缓存掩盖，立即触发安全回退切回 `Hold` |
+| 单帧启动与 60 Hz 独占追击 | 收到至少 1 帧有效目标（含 `TaskInfo.targetHistory` 预置首帧）后无需等待 20 帧即可进入 `E2e`，`Warmup` 阶段 `cmd_type = None`（`valid = false`）正常推进无误判，预热完成后切入 `Active` 并以 `60 Hz` 独占直发 `BodyRateThrust`（无后台 `20 Hz` 重发穿插） |
+| 单源运动遥测时标与 `Handover` 交权 | 未收到真实飞控运动遥测时标（`receive_time_s <= 0`）拒绝启动；运行期仅由飞控遥测回调单源推入 `OwnState`，遥测断流、高度包线越界（`EnvelopeHold`）或 `PassAbortLatched` 改平完成触发算法 `E2eFlightCmdType::Handover` 时立即释放云台并切回 `Hold` |
 | 水平距离 `< auto_track_distance_m` 自动跟踪 | 有效锁定靶机与本机水平大地线距离 `>= e2e.auto_track_distance_m`（默认 `200.0` m）时不触发自动锁定；首次严格小于该阈值时立即触发一次 `AutoLockTarget`，距离重新拉大不取消锁定，任务结束统一触发 `UnlockTarget` |
 | 双轴待命、可逆让权与失锁重捕 | 两轴导引头（如 `aisheng-d75`）未有效跟踪时下发 `caged_pitch_deg` 待命角与凝视重捕角；`tracking_valid = true` 时暂停角度下发并清空待发队列（可逆让权）；中途失锁确认后自动恢复凝视引导，仅在人工机械接管、`PassAbortLatched` 或会话结束时永久释放任务云台通道 |
 | 双模式独立超时与 `midcourse_e2e` 失锁悬停退出 | 全程 `e2e` 仅受 `e2e.timeout_ms`（默认 `300000` ms）约束，不受 `terminal_timeout_ms` 与 `optical_loss_timeout_ms` 误截断；`midcourse_e2e` 进入 `E2e` 后受 `e2e.terminal_timeout_ms`（默认 `60000` ms）约束，且导引头短暂失锁重锁清零计时、连续失锁满 `e2e.optical_loss_timeout_ms`（默认 `2000` ms）立即停止 Offboard 切回 `Hold` 悬停、释放云台、执行 `UnlockTarget`、刷盘非空 `<log_dir>/e2e/*.e2elog` 并上报 `TaskStatus::Failed`（不发送末制导 `TUNNEL Stop`） |
@@ -584,7 +584,7 @@ python3 tools/fleetctl.py test-agent-info --count 1
 - **自动化单测**：在 ARM64 板端运行 `test_terminal_algorithm`、`pod_driver_test`、`onboard_terminal_controller_test`、`config_simulation_test`、`midcourse_controller_test`、`e2e_controller_test` 与宿主机 `python3 -m unittest tests/unit/test_fleetctl.py`，核对：
   1. 艾晟 D65/D75 104 字节帧 `frame[22..25]` 惯性视线角速度解码（陀螺仪字节置 `0` 仍正确解码），以及捷联（`jielian_a2416a`）与艾晟平台（`aisheng-d65`/`aisheng-d75`）后台 `Standby` → `ready` → 交班激活 → `50 Hz` `set_acceleration_ned` 闭环；
   2. 艾晟平台在朝天安装（`gimbal_mount_pitch_deg = 90°`）+ 非零 `omega_body_rad_s` 与 `body_rate_valid = false` 下均按惯性视线角速度输出精确 NED 加速度且不受机体角速度干扰；
-  3. `TargetLost`、`SeekerTimeout`、`onboard_terminal.timeout_ms` 超时、捷联 `body_rate_valid = false`、未 `ready` 激活、`seeker_type` 不匹配及非艾晟两轴型号拒收等异常路径均正确切 `Hold` 并判失败；
+  3. 捷联短暂失帧超过 `0.1 s`（未达 `seeker_timeout_s`）按 `slew_rate` 向零滑行且恢复锁定后平滑回升；`TargetLost`、`SeekerTimeout`、`onboard_terminal.timeout_ms` 超时、捷联 `body_rate_valid = false`、未 `ready` 激活、`seeker_type` 不匹配及非艾晟两轴型号拒收等异常路径均正确切 `Hold` 并判失败；
   4. `midcourse_onboard_terminal` 模式 `WaitTarget → Midcourse → OnboardTerminal` 全流程交班不断开 Offboard、不发送飞控 `TUNNEL Start/Stop`，且既有 `midcourse_px4_terminal`、`midcourse_e2e`、`e2e` 三条打击路径零回归。
 - **板端部署与依赖检查**：全量部署至 `uav1`（`/home/firefly/plane`）后核对 `lib/libterminal_alg.so`、`lib/terminal_strapdown.ini` 与 `lib/terminal_two_axis_gimbal.ini` 随包到位、`ldd ./plane` 直连 `libterminal_alg.so` 且无 `not found`、`./plane --deps-check` 输出 `terminal_alg_status=Ok`，切换 `guidance_mode = midcourse_onboard_terminal`（D75 预置自动命中 `lib/terminal_two_axis_gimbal.ini`）时核对飞控建连后 `ATTITUDE` 遥测请求频率按 `[flight_control].high_rate_attitude_hz` 提升（默认 `attitude_rate_hz=100`）及 D75 SITL 闭环表现。
 
