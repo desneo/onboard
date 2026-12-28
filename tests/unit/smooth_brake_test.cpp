@@ -67,7 +67,8 @@ void test_low_speed_and_invalid_telemetry_bypass() {
 void test_high_speed_ramp_clamping_and_settle() {
     SmoothBrakeConfig cfg{};
     cfg.decel_xy_m_s2 = 3.0;
-    cfg.decel_z_m_s2 = 3.0;
+    cfg.decel_descent_m_s2 = 3.0;
+    cfg.decel_climb_m_s2 = 2.0;
     cfg.velocity_lead_cap_m_s = 2.5;
     cfg.settle_ms = 200;
     SmoothBrakeController ctrl(cfg);
@@ -127,23 +128,45 @@ void test_high_speed_ramp_clamping_and_settle() {
 }
 
 void test_adaptive_lead_cap_for_high_decel() {
-    SmoothBrakeConfig cfg{};  // 默认 decel_xy=5.5 -> lead_cap=4.125, decel_z=4.0 -> lead_cap=3.0
-    SmoothBrakeController ctrl(cfg);
-    auto now = Clock::now();
-    ctrl.reset(make_motion(40.0, 0.0, 10.0, 0.0, -45.0), now);
-    // 1.5 s 内假设大惯性速度不变，斜坡被自适应领跑上限精准钳位在 40 - 4.125 = 35.875 与 10 - 3.0 = 7.0。
-    for (int i = 0; i < 30; ++i) {
+    SmoothBrakeConfig cfg{};  // 默认 decel_xy=5.5 -> lead_cap=4.125, decel_descent=4.0 -> 3.0, decel_climb=2.0 -> 1.5
+    {
+        SmoothBrakeController ctrl(cfg);
+        auto now = Clock::now();
+        ctrl.reset(make_motion(40.0, 0.0, 10.0, 0.0, -45.0), now);
+        // 1.5 s 内假设大惯性速度不变，斜坡被自适应领跑上限精准钳位在 40 - 4.125 = 35.875 与 10 - 3.0 = 7.0。
+        for (int i = 0; i < 30; ++i) {
+            now += std::chrono::milliseconds(50);
+            auto r = ctrl.step(make_motion(40.0, 0.0, 10.0, 0.0, -30.0), 0.05, now);
+            require(r.setpoint.north_m_s >= 40.0 - 4.125 - 1e-6 && r.setpoint.north_m_s <= 40.0 + 1e-6,
+                    "5.5 m/s^2 默认减速度下自适应水平领跑上限应为 4.125 m/s");
+            require(r.setpoint.down_m_s >= 10.0 - 3.0 - 1e-6 && r.setpoint.down_m_s <= 10.0 + 1e-6,
+                    "4.0 m/s^2 默认下降刹车减速度下自适应领跑上限应为 3.0 m/s");
+        }
         now += std::chrono::milliseconds(50);
-        auto r = ctrl.step(make_motion(40.0, 0.0, 10.0, 0.0, -30.0), 0.05, now);
-        require(r.setpoint.north_m_s >= 40.0 - 4.125 - 1e-6 && r.setpoint.north_m_s <= 40.0 + 1e-6,
-                "5.5 m/s^2 默认减速度下自适应水平领跑上限应为 4.125 m/s");
-        require(r.setpoint.down_m_s >= 10.0 - 3.0 - 1e-6 && r.setpoint.down_m_s <= 10.0 + 1e-6,
-                "4.0 m/s^2 默认垂向减速度下自适应领跑上限应为 3.0 m/s");
+        auto r_final = ctrl.step(make_motion(40.0, 0.0, 10.0, 0.0, -30.0), 0.05, now);
+        require(std::abs(r_final.setpoint.north_m_s - (40.0 - 4.125)) < 1e-6, "水平斜坡应饱和在自适应领跑下限");
+        require(std::abs(r_final.setpoint.down_m_s - (10.0 - 3.0)) < 1e-6, "下降斜坡应饱和在自适应领跑下限");
     }
-    now += std::chrono::milliseconds(50);
-    auto r_final = ctrl.step(make_motion(40.0, 0.0, 10.0, 0.0, -30.0), 0.05, now);
-    require(std::abs(r_final.setpoint.north_m_s - (40.0 - 4.125)) < 1e-6, "水平斜坡应饱和在自适应领跑下限");
-    require(std::abs(r_final.setpoint.down_m_s - (10.0 - 3.0)) < 1e-6, "垂向斜坡应饱和在自适应领跑下限");
+
+    // 爬升刹车（vd < 0）按 decel_climb=2.0 m/s^2 温和收油门，自适应领跑上限为 1.5 m/s。
+    {
+        SmoothBrakeController ctrl(cfg);
+        auto now = Clock::now();
+        ctrl.reset(make_motion(0.0, 0.0, -10.0, 0.0, 0.0), now);
+        now += std::chrono::milliseconds(50);
+        auto r_step1 = ctrl.step(make_motion(0.0, 0.0, -10.0, 0.0, 0.0), 0.05, now);
+        require(std::abs(r_step1.setpoint.down_m_s - (-9.9)) < 1e-6,
+                "爬升首拍（50 ms）应按 decel_climb=2.0 m/s^2 变化 0.1 m/s");
+        for (int i = 0; i < 30; ++i) {
+            now += std::chrono::milliseconds(50);
+            auto r = ctrl.step(make_motion(0.0, 0.0, -10.0, 0.0, 0.0), 0.05, now);
+            require(r.setpoint.down_m_s <= -10.0 + 1.5 + 1e-6 && r.setpoint.down_m_s >= -10.0 - 1e-6,
+                    "2.0 m/s^2 默认爬升刹车减速度下自适应领跑上限应为 1.5 m/s");
+        }
+        now += std::chrono::milliseconds(50);
+        auto r_climb_sat = ctrl.step(make_motion(0.0, 0.0, -10.0, 0.0, 0.0), 0.05, now);
+        require(std::abs(r_climb_sat.setpoint.down_m_s - (-8.5)) < 1e-6, "爬升斜坡应饱和在自适应领跑上限 -8.5 m/s");
+    }
 }
 
 void test_timeout_and_telemetry_loss() {

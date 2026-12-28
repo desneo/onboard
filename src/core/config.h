@@ -105,7 +105,8 @@ struct AppConfig {
     double fc_smooth_hover_exit_tilt_deg = 12.0;
     int fc_smooth_hover_settle_ms = 100;
     double fc_smooth_hover_decel_xy_m_s2 = 5.5;
-    double fc_smooth_hover_decel_z_m_s2 = 4.0;
+    double fc_smooth_hover_decel_descent_m_s2 = 4.0;
+    double fc_smooth_hover_decel_climb_m_s2 = 2.0;
     int fc_smooth_hover_max_duration_ms = 10000;
 
     /// 是否仿真飞机：udp 链路且 fc_udp_url 端口处于当前 SITL 的 14580-14589，

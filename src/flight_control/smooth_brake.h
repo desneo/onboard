@@ -19,9 +19,12 @@ struct SmoothBrakeConfig {
     double exit_tilt_deg = 12.0;
     int settle_ms = 100;
     double decel_xy_m_s2 = 5.5;
-    double decel_z_m_s2 = 4.0;
+    /// 下降/俯冲刹车最大减速度（vd > 0，向上加推力拉起兜底防拍地；对应 PX4 向上制动方向）。
+    double decel_descent_m_s2 = 4.0;
+    /// 爬升刹车最大减速度（vd < 0，向下温和收油门避免低油门失稳；对应 PX4 向下制动方向）。
+    double decel_climb_m_s2 = 2.0;
     int max_duration_ms = 10000;
-    /// 速度环领跑误差上限；<= 0 时自动按 clamp(decel * 0.75, 2.5, 5.0) 计算，避免高减速度被隐式限死。
+    /// 速度环领跑误差上限；<= 0 时自动按 clamp(decel * 0.75, 1.5, 5.0) 计算，避免高减速度被隐式限死或低减速度拉深油门。
     double velocity_lead_cap_m_s = 0.0;
 };
 
@@ -114,7 +117,8 @@ class SmoothBrakeController {
 
         const double clamped_dt = std::clamp(dt_s, 0.0, kMaxStepDtS);
         const double xy_lead_cap = effective_lead_cap(config_.decel_xy_m_s2);
-        const double z_lead_cap = effective_lead_cap(config_.decel_z_m_s2);
+        const double descent_lead_cap = effective_lead_cap(config_.decel_descent_m_s2);
+        const double climb_lead_cap = effective_lead_cap(config_.decel_climb_m_s2);
 
         // 水平速度双边钳位斜坡：风阻减速更快时不反推加速，顺风/大惯性时限制速度环误差不拉爆倾角。
         cmd_xy_speed_ = std::min(cmd_xy_speed_, xy_speed);
@@ -127,21 +131,22 @@ class SmoothBrakeController {
             cmd_xy_speed_ = 0.0;
         }
 
-        // 垂向速度平滑收敛至 0 实现自动稳高，不依赖遥控器油门杆。
+        // 垂向速度非对称平滑收敛至 0 实现自动稳高：
+        // 下降（vd > 0）按 decel_descent_m_s2 向上加推力兜底；爬升（vd < 0）按 decel_climb_m_s2 温和收油门保姿态。
         if (cmd_vz_ * motion.vd_m_s <= 0.0) {
             cmd_vz_ = 0.0;
         } else if (std::abs(motion.vd_m_s) < std::abs(cmd_vz_)) {
             cmd_vz_ = motion.vd_m_s;
         }
         if (cmd_vz_ > 0.0) {
-            cmd_vz_ = std::max(0.0, cmd_vz_ - config_.decel_z_m_s2 * clamped_dt);
+            cmd_vz_ = std::max(0.0, cmd_vz_ - config_.decel_descent_m_s2 * clamped_dt);
         } else if (cmd_vz_ < 0.0) {
-            cmd_vz_ = std::min(0.0, cmd_vz_ + config_.decel_z_m_s2 * clamped_dt);
+            cmd_vz_ = std::min(0.0, cmd_vz_ + config_.decel_climb_m_s2 * clamped_dt);
         }
         if (motion.vd_m_s > 0.0) {
-            cmd_vz_ = std::max(cmd_vz_, std::max(0.0, motion.vd_m_s - z_lead_cap));
+            cmd_vz_ = std::max(cmd_vz_, std::max(0.0, motion.vd_m_s - descent_lead_cap));
         } else if (motion.vd_m_s < 0.0) {
-            cmd_vz_ = std::min(cmd_vz_, std::min(0.0, motion.vd_m_s + z_lead_cap));
+            cmd_vz_ = std::min(cmd_vz_, std::min(0.0, motion.vd_m_s + climb_lead_cap));
         }
         if (abs_vz <= kZeroVerticalDeadbandMS) {
             cmd_vz_ = 0.0;
@@ -166,7 +171,7 @@ class SmoothBrakeController {
     static constexpr double kZeroVerticalDeadbandMS = 0.2;
     static constexpr double kMaxStepDtS = 0.2;
     static constexpr double kLeadCapPerDecelS = 0.75;
-    static constexpr double kMinLeadCapMS = 2.5;
+    static constexpr double kMinLeadCapMS = 1.5;
     static constexpr double kMaxLeadCapMS = 5.0;
 
     SmoothBrakeConfig config_;

@@ -426,7 +426,8 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"flight_control.smooth_hover_exit_tilt_deg", "fc_smooth_hover_exit_tilt_deg"},
         {"flight_control.smooth_hover_settle_ms", "fc_smooth_hover_settle_ms"},
         {"flight_control.smooth_hover_decel_xy_m_s2", "fc_smooth_hover_decel_xy_m_s2"},
-        {"flight_control.smooth_hover_decel_z_m_s2", "fc_smooth_hover_decel_z_m_s2"},
+        {"flight_control.smooth_hover_decel_descent_m_s2", "fc_smooth_hover_decel_descent_m_s2"},
+        {"flight_control.smooth_hover_decel_climb_m_s2", "fc_smooth_hover_decel_climb_m_s2"},
         {"flight_control.smooth_hover_max_duration_ms", "fc_smooth_hover_max_duration_ms"},
         {"behavior_tree.tree_update_rate_hz", "bt_update_rate_hz"},
         {"behavior_tree.node_timeout_ms", "bt_node_timeout_ms"},
@@ -672,12 +673,18 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& onbo
                 throw std::invalid_argument("flight_control.smooth_hover_decel_xy_m_s2 必须为有限正数");
             }
             out.fc_smooth_hover_decel_xy_m_s2 = decel;
-        } else if (key == "fc_smooth_hover_decel_z_m_s2") {
+        } else if (key == "fc_smooth_hover_decel_descent_m_s2") {
             double decel = 0.0;
             if (!parse_finite_double(value, decel) || decel <= 0.0) {
-                throw std::invalid_argument("flight_control.smooth_hover_decel_z_m_s2 必须为有限正数");
+                throw std::invalid_argument("flight_control.smooth_hover_decel_descent_m_s2 必须为有限正数");
             }
-            out.fc_smooth_hover_decel_z_m_s2 = decel;
+            out.fc_smooth_hover_decel_descent_m_s2 = decel;
+        } else if (key == "fc_smooth_hover_decel_climb_m_s2") {
+            double decel = 0.0;
+            if (!parse_finite_double(value, decel) || decel <= 0.0) {
+                throw std::invalid_argument("flight_control.smooth_hover_decel_climb_m_s2 必须为有限正数");
+            }
+            out.fc_smooth_hover_decel_climb_m_s2 = decel;
         } else if (key == "fc_smooth_hover_max_duration_ms") {
             const int duration_ms = parse_positive_int(value);
             if (duration_ms == 0) {

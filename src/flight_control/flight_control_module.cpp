@@ -2631,7 +2631,8 @@ FlightControlModule::SmoothBrakeOutcome FlightControlModule::run_smooth_brake(
     brake_cfg.exit_tilt_deg = config_.fc_smooth_hover_exit_tilt_deg;
     brake_cfg.settle_ms = config_.fc_smooth_hover_settle_ms;
     brake_cfg.decel_xy_m_s2 = config_.fc_smooth_hover_decel_xy_m_s2;
-    brake_cfg.decel_z_m_s2 = config_.fc_smooth_hover_decel_z_m_s2;
+    brake_cfg.decel_descent_m_s2 = config_.fc_smooth_hover_decel_descent_m_s2;
+    brake_cfg.decel_climb_m_s2 = config_.fc_smooth_hover_decel_climb_m_s2;
     brake_cfg.max_duration_ms = config_.fc_smooth_hover_max_duration_ms;
 
     SmoothBrakeController controller(brake_cfg);
@@ -2732,11 +2733,11 @@ FlightControlModule::SmoothBrakeOutcome FlightControlModule::run_smooth_brake(
 
     SPDLOG_INFO(
         "启动高速受控缓减速: v_xy={:.2f} m/s vd={:.2f} m/s tilt={:.1f} deg decel_xy={:.1f} m/s^2 "
-        "decel_z={:.1f} m/s^2 max_duration_ms={}",
+        "decel_descent={:.1f} m/s^2 decel_climb={:.1f} m/s^2 max_duration_ms={}",
         normalize_log_zero(first_step.measured_xy_speed_m_s, 2),
         normalize_log_zero(first_step.measured_z_speed_m_s, 2), normalize_log_zero(first_step.measured_tilt_deg, 1),
-        normalize_log_zero(brake_cfg.decel_xy_m_s2, 1), normalize_log_zero(brake_cfg.decel_z_m_s2, 1),
-        brake_cfg.max_duration_ms);
+        normalize_log_zero(brake_cfg.decel_xy_m_s2, 1), normalize_log_zero(brake_cfg.decel_descent_m_s2, 1),
+        normalize_log_zero(brake_cfg.decel_climb_m_s2, 1), brake_cfg.max_duration_ms);
 
     const auto step_period = std::chrono::milliseconds(kOffboardIntervalMs);
     auto last_tick = now_start;

@@ -119,7 +119,8 @@ int main() {
         defaults.fc_smooth_hover_exit_tilt_deg != 12.0 ||
         defaults.fc_smooth_hover_settle_ms != 100 ||
         defaults.fc_smooth_hover_decel_xy_m_s2 != 5.5 ||
-        defaults.fc_smooth_hover_decel_z_m_s2 != 4.0 ||
+        defaults.fc_smooth_hover_decel_descent_m_s2 != 4.0 ||
+        defaults.fc_smooth_hover_decel_climb_m_s2 != 2.0 ||
         defaults.fc_smooth_hover_max_duration_ms != 10000) {
         return 28;
     }
@@ -756,7 +757,9 @@ int main() {
              "[flight_control]\nsmooth_hover_exit_tilt_deg = 18.0\n",
              "[flight_control]\nsmooth_hover_settle_ms = -1\n",
              "[flight_control]\nsmooth_hover_decel_xy_m_s2 = 0\n",
-             "[flight_control]\nsmooth_hover_decel_z_m_s2 = -2\n",
+             "[flight_control]\nsmooth_hover_decel_descent_m_s2 = -2\n",
+             "[flight_control]\nsmooth_hover_decel_climb_m_s2 = 0\n",
+             "[flight_control]\nsmooth_hover_decel_z_m_s2 = 4.0\n",
              "[flight_control]\nsmooth_hover_max_duration_ms = 0\n",
              "[behavior_tree]\nnode_timeout_ms = 0\n",
              "[behavior_tree]\nheight_adjust_tolerance_m = 0\n",
@@ -785,7 +788,8 @@ int main() {
                     "smooth_hover_exit_tilt_deg = 8.0\n"
                     "smooth_hover_settle_ms = 0\n"
                     "smooth_hover_decel_xy_m_s2 = 2.5\n"
-                    "smooth_hover_decel_z_m_s2 = 2.0\n"
+                    "smooth_hover_decel_descent_m_s2 = 3.5\n"
+                    "smooth_hover_decel_climb_m_s2 = 1.8\n"
                     "smooth_hover_max_duration_ms = 12000\n",
                     tree_options) ||
         !plane::core::load_config(path, config, &first) ||
@@ -797,7 +801,8 @@ int main() {
         config.fc_smooth_hover_exit_tilt_deg != 8.0 ||
         config.fc_smooth_hover_settle_ms != 0 ||
         config.fc_smooth_hover_decel_xy_m_s2 != 2.5 ||
-        config.fc_smooth_hover_decel_z_m_s2 != 2.0 ||
+        config.fc_smooth_hover_decel_descent_m_s2 != 3.5 ||
+        config.fc_smooth_hover_decel_climb_m_s2 != 1.8 ||
         config.fc_smooth_hover_max_duration_ms != 12000) {
         return 83;
     }
