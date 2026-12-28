@@ -196,6 +196,13 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
     SPDLOG_INFO("AntiUav 任务已创建: taskId={} guidance_mode={} targetTrackId={} targetHistory.size={}", task.taskId,
                 plane::core::anti_uav_guidance_mode_name(guidance_mode),
                 task.targetTrackId.empty() ? "<自动>" : task.targetTrackId, task.targetHistory.size());
+    if (config_.fc_rc_smooth_takeover_enabled &&
+        flight_control_.rc_smooth_takeover_switch_state() == plane::flight_control::RcSwitchState::Inactive) {
+        SPDLOG_WARN(
+            "启动任务时遥控器平滑接管通道已处于 0 位（channel={}），后续需先拨至 1 再拨回 0 "
+            "才会触发平滑接管；紧急时仍可直接切手飞模式硬接管",
+            config_.fc_rc_smooth_takeover_channel);
+    }
     task_context_.taskId = task.taskId;
     task_context_.targetTrackId = task.targetTrackId;
     task_context_.targetHistoryStartRevision =
@@ -409,9 +416,9 @@ void TaskExecutionEngine::cancel_cleanup() {
 
 bool TaskExecutionEngine::stop_control_locked(AbortMode mode, bool restore_self_check) {
     const bool acknowledge_takeover = mode == AbortMode::Takeover || mode == AbortMode::Emergency;
-    const bool hold_non_offboard = mode == AbortMode::HoldNonOffboard;
+    const bool hold_non_offboard = mode == AbortMode::HoldNonOffboard || mode == AbortMode::RcSmoothTakeover;
     const bool emergency = mode == AbortMode::Emergency;
-    halt_tree_locked(restore_self_check);
+    halt_tree_locked(restore_self_check || mode == AbortMode::RcSmoothTakeover);
     bool need_cleanup = false;
     bool is_task_tree = false;
     plane::core::AntiUavGuidanceMode guidance_mode = plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal;
@@ -709,10 +716,13 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
         if (guidance_mode == plane::core::AntiUavGuidanceMode::MidcourseE2e) {
             midcourse_controller_.stop();
         }
-        e2e_controller_.stop();
+        e2e_controller_.stop(/*flush_log=*/false);
         camera_control_.set_task_auto_lock_enabled(false);
         flight_control_.clear_offboard();
         hold_if_non_offboard_in_air();
+        if (!cleanup_aborted_.load(std::memory_order_acquire)) {
+            e2e_controller_.flush_deferred_logs();
+        }
         return;
     }
     if (is_task_tree && plane::core::anti_uav_uses_onboard_terminal(guidance_mode)) {
@@ -728,7 +738,8 @@ void TaskExecutionEngine::cleanup_control_for(bool is_task_tree, plane::core::An
         const bool px4_terminal_reported_active =
             status_before_stop &&
             status_before_stop->state != plane::flight_control::TerminalGuidanceState::NotStarted;
-        const bool px4_terminal_may_be_active = px4_terminal_reported_active || last_node == "TerminalGuidance";
+        const bool px4_terminal_may_be_active =
+            px4_terminal_reported_active || last_node == "TerminalGuidance" || flight_control_.is_offboard_handed_over();
 
         std::string stop_error;
         const bool stop_confirmed =
@@ -765,6 +776,8 @@ bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption,
     const bool initial_state_was_not_started =
         status_before_stop &&
         status_before_stop->state == plane::flight_control::TerminalGuidanceState::NotStarted;
+    const bool initial_state_was_failed =
+        status_before_stop && status_before_stop->state == plane::flight_control::TerminalGuidanceState::Failed;
 
     int stop_send_attempts = 0;
     std::optional<std::chrono::steady_clock::time_point> stop_sent_at;
@@ -800,6 +813,8 @@ bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption,
     const int short_window_ms = std::min(config_.px4_terminal_stop_timeout_ms, kNotStartedShortWindowMs);
     const auto short_deadline = start_wait + std::chrono::milliseconds(short_window_ms);
     bool saw_non_not_started_after_stop = false;
+    bool failed_retry_armed = false;
+    int failed_retry_attempts = 0;
 
     while (true) {
         if (cleanup_aborted_.load(std::memory_order_acquire)) {
@@ -815,6 +830,13 @@ bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption,
         if (stop_sent_at && status && status->received_at >= *stop_sent_at &&
             status->state != plane::flight_control::TerminalGuidanceState::NotStarted) {
             saw_non_not_started_after_stop = true;
+            if (!initial_state_was_failed && !failed_retry_armed &&
+                status->state == plane::flight_control::TerminalGuidanceState::Failed) {
+                failed_retry_armed = true;
+                ++failed_retry_attempts;
+                SPDLOG_INFO("等待末制导复位期间观测到 state=Failed，补发 TUNNEL Stop 促使飞控复位至 NotStarted");
+                send_stop_once(/*first=*/false);
+            }
         }
         if (stop_sent_at && plane::flight_control::terminal_guidance_stop_confirmed(
                                 status, *stop_sent_at, initial_state_was_not_started,
@@ -843,6 +865,9 @@ bool TaskExecutionEngine::stop_px4_terminal_and_wait(bool abort_on_interruption,
             }
         }
         if (stop_send_attempts < kStopRetryCount) {
+            send_stop_once(/*first=*/false);
+        } else if (failed_retry_armed && failed_retry_attempts < kStopRetryCount) {
+            ++failed_retry_attempts;
             send_stop_once(/*first=*/false);
         }
     }

@@ -1208,4 +1208,9 @@ void E2eController::stop(bool flush_log) {
     impl_->stop_locked(flush_log);
 }
 
+void E2eController::flush_deferred_logs() {
+    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    impl_->flush_deferred_sessions_locked();
+}
+
 }  // namespace plane::task

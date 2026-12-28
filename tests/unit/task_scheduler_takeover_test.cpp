@@ -737,6 +737,114 @@ void task_scheduler_cancels_cleanup_on_emergency_commands() {
             "被紧急指令打断的普通指令必须放弃启动，最终生效必须为 StopMotor");
 }
 
+void task_scheduler_handles_rc_smooth_takeover_and_races() {
+    using AbortMode = task::TaskExecutionEngineApi::AbortMode;
+    core::AppConfig config;
+    core::EventBus bus;
+    TestEngine engine;
+    TestCommunication communication;
+    task::TaskScheduler scheduler(bus, config, &engine);
+    scheduler.set_communication(communication);
+    require(scheduler.start(), "任务调度器启动失败");
+
+    auto send_task = [&](const std::string& id, Clock::time_point ts = Clock::now()) {
+        const common::TaskInfo task{id, common::TaskCode::AntiUav, "target-1", common::TaskAction::Start};
+        bus.publish(communication::events::kTaskInfoReceived,
+                    communication::ReceivedControl<common::TaskInfo>{task, ts});
+    };
+    auto send_cmd = [&](const std::string& id, common::CommandType type, Clock::time_point ts = Clock::now()) {
+        common::Command cmd;
+        cmd.commandId = id;
+        cmd.type = type;
+        bus.publish(communication::events::kCommandReceived,
+                    communication::ReceivedControl<common::Command>{cmd, ts});
+    };
+    auto send_rc_takeover = [&](const std::string& mode, std::uint16_t pwm = 1000,
+                                Clock::time_point ts = Clock::now()) {
+        bus.publish(flight_control::events::kRcSmoothTakeover,
+                    flight_control::RcSmoothTakeoverEvent{7, pwm, mode, ts});
+    };
+
+    // 1) 空闲态忽略 RC7 触发
+    send_rc_takeover("Posctl");
+    require(engine.abort_modes.empty() && communication.alerts_of("manual_takeover").empty(),
+            "无活跃任务时应忽略遥控器平滑接管事件");
+
+    // 2) 活跃 AntiUav 任务收到 RC7 触发：走 AbortMode::RcSmoothTakeover，上报 manual_takeover 与 Aborted，并拦截旧时间戳任务
+    send_task("task-rc-1");
+    const auto ts_before_rc_finish = Clock::now();
+    send_rc_takeover("Offboard", 1020);
+    require(!engine.abort_modes.empty() && engine.abort_modes.back() == AbortMode::RcSmoothTakeover,
+            "活跃任务收到 RC7 触发必须走 AbortMode::RcSmoothTakeover");
+    const auto takeovers_1 = communication.alerts_of("manual_takeover");
+    require(takeovers_1.size() == 1 && takeovers_1.back().detail.find("channel=7") != std::string::npos &&
+                takeovers_1.back().detail.find("1->0") != std::string::npos &&
+                takeovers_1.back().detail.find("taskId=task-rc-1") != std::string::npos,
+            "遥控器平滑接管告警内容不完整");
+    require(communication.states.size() == 1 && communication.states.back().status == common::TaskStatus::Aborted &&
+                scheduler.current_task_state().status == common::TaskStatus::None,
+            "遥控器平滑接管后任务应上报 Aborted 并恢复空闲");
+    send_task("task-queued-stale", ts_before_rc_finish);
+    require(engine.starts.size() == 1, "平滑接管清理完成前排队的旧任务不得抢跑启动");
+
+    // 3) SelfCheck 收到 RC7 触发：中止并上报 SelfCheckResult(false)
+    send_cmd("check-rc-1", common::CommandType::SelfCheck);
+    send_rc_takeover("Posctl", 1000);
+    require(engine.abort_modes.back() == AbortMode::RcSmoothTakeover &&
+                communication.self_check_results.size() == 1 && !communication.self_check_results.back().success,
+            "自检收到 RC7 触发应中止并上报失败结果");
+
+    // 4) StopMotor / Disarm 急停指令严禁被 RC7 中止
+    send_cmd("kill-rc-guard", common::CommandType::StopMotor);
+    const auto abort_count_before_guard = engine.abort_modes.size();
+    send_rc_takeover("Offboard", 1000);
+    require(engine.abort_modes.size() == abort_count_before_guard, "StopMotor 期间严禁被 RC7 中止");
+    bus.publish(task::events::kEngineResult,
+                task::TaskEngineResult{engine.starts.back(), common::TaskStatus::Completed, "停桨完成"});
+
+    // 5) 并发竞态：RC7 平滑清理期间飞手切模式开关硬接管（abort 返回 false），RC7 必须让位给 on_manual_takeover
+    send_task("task-rc-vs-hard");
+    const auto exec_hard = engine.starts.back();
+    engine.takeover_during_abort = true;
+    const auto alerts_before_hard = communication.alerts_of("manual_takeover").size();
+    send_rc_takeover("Offboard", 1000);
+    require(communication.alerts_of("manual_takeover").size() == alerts_before_hard,
+            "RC7 平滑期间被硬接管抢占时不得抢先上报软接管告警");
+    bus.publish(flight_control::events::kManualTakeover,
+                flight_control::ManualTakeoverEvent{exec_hard, "Altctl", "Offboard"});
+    require(communication.alerts_of("manual_takeover").size() == alerts_before_hard + 1 &&
+                communication.alerts_of("manual_takeover").back().detail.find("value=Altctl") != std::string::npos,
+            "让位后应由 on_manual_takeover 完整上报硬接管并解除门控");
+
+    // 6) 并发竞态：RC7 平滑清理阻塞期间地面站下发 StopMotor，必须立即 cancel_cleanup 打断并执行 StopMotor
+    send_task("task-rc-vs-kill");
+    std::mutex race_mutex;
+    std::condition_variable race_cv;
+    bool entered_rc_abort = false;
+    bool unblock_rc_abort = false;
+    engine.abort_hook = [&]() {
+        std::unique_lock<std::mutex> lock(race_mutex);
+        entered_rc_abort = true;
+        race_cv.notify_all();
+        race_cv.wait(lock, [&]() { return unblock_rc_abort; });
+    };
+    engine.cancel_cleanup_hook = [&]() {
+        std::lock_guard<std::mutex> lock(race_mutex);
+        unblock_rc_abort = true;
+        race_cv.notify_all();
+    };
+    std::thread rc_thread([&]() { send_rc_takeover("Offboard", 1000); });
+    {
+        std::unique_lock<std::mutex> lock(race_mutex);
+        race_cv.wait(lock, [&]() { return entered_rc_abort; });
+    }
+    send_cmd("kill-preempt-rc", common::CommandType::StopMotor);
+    rc_thread.join();
+    engine.cancel_cleanup_hook = {};
+    require(engine.commands.back() == common::CommandType::StopMotor,
+            "StopMotor 必须立即打断在途 RC7 平滑清理并执行停桨");
+}
+
 }  // namespace
 
 int main() {
@@ -748,6 +856,7 @@ int main() {
         task_scheduler_handles_synchronous_results_and_abort_races();
         task_scheduler_flushes_terminal_summaries();
         task_scheduler_cancels_cleanup_on_emergency_commands();
+        task_scheduler_handles_rc_smooth_takeover_and_races();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

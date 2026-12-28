@@ -45,6 +45,8 @@ constexpr double kSimLandedStateRateHz = 10.0;
 constexpr double kFixedwingMetricsRateHz = 2.0;
 constexpr int kCurrentModeRateHz = 20;
 constexpr float kCurrentModeIntervalUs = 1000000.0F / static_cast<float>(kCurrentModeRateHz);
+constexpr int kRcChannelsRateHz = 20;
+constexpr float kRcChannelsIntervalUs = 1000000.0F / static_cast<float>(kRcChannelsRateHz);
 constexpr auto kCurrentModeFreshness = std::chrono::seconds(3);
 constexpr double kDisableStreamRateHz = -1.0;
 constexpr float kDisableMessageIntervalUs = -1.0F;
@@ -136,10 +138,44 @@ bool float_changed(float previous, float current) {
     return previous != current;
 }
 
+std::uint16_t extract_rc_channel_raw(const mavlink_rc_channels_t& rc, int channel) {
+    switch (channel) {
+        case 1: return rc.chan1_raw;
+        case 2: return rc.chan2_raw;
+        case 3: return rc.chan3_raw;
+        case 4: return rc.chan4_raw;
+        case 5: return rc.chan5_raw;
+        case 6: return rc.chan6_raw;
+        case 7: return rc.chan7_raw;
+        case 8: return rc.chan8_raw;
+        case 9: return rc.chan9_raw;
+        case 10: return rc.chan10_raw;
+        case 11: return rc.chan11_raw;
+        case 12: return rc.chan12_raw;
+        case 13: return rc.chan13_raw;
+        case 14: return rc.chan14_raw;
+        case 15: return rc.chan15_raw;
+        case 16: return rc.chan16_raw;
+        case 17: return rc.chan17_raw;
+        case 18: return rc.chan18_raw;
+        default: return 0;
+    }
+}
+
+RcSmoothTakeoverConfig make_rc_smooth_takeover_config(const plane::core::AppConfig& config) {
+    RcSmoothTakeoverConfig out{};
+    out.enabled = config.fc_rc_smooth_takeover_enabled;
+    out.channel = config.fc_rc_smooth_takeover_channel;
+    out.high_us = config.fc_rc_smooth_takeover_high_us;
+    out.low_us = config.fc_rc_smooth_takeover_low_us;
+    out.debounce_ms = config.fc_rc_smooth_takeover_debounce_ms;
+    return out;
+}
+
 }  // namespace
 
 FlightControlModule::FlightControlModule(plane::core::EventBus& event_bus, const plane::core::AppConfig& config)
-    : event_bus_(event_bus), config_(config) {}
+    : event_bus_(event_bus), config_(config), rc_smooth_takeover_(make_rc_smooth_takeover_config(config)) {}
 
 FlightControlModule::~FlightControlModule() { stop(); }
 
@@ -190,6 +226,7 @@ bool FlightControlModule::start() {
     }
     running_ = true;
     manual_takeover_thread_ = std::thread([this]() { manual_takeover_loop(); });
+    rc_smooth_takeover_thread_ = std::thread([this]() { rc_smooth_takeover_loop(); });
     monitor_thread_ = std::thread([this]() { monitor_loop(); });
     offboard_thread_ = std::thread([this]() { offboard_loop(); });
     SPDLOG_INFO("模块启动完成: {}", name());
@@ -207,8 +244,15 @@ void FlightControlModule::stop() {
         std::lock_guard<std::mutex> lock(control_mutex_);
         control_cv_.notify_all();
     }
+    {
+        std::lock_guard<std::mutex> lock(rc_takeover_mutex_);
+        rc_takeover_cv_.notify_all();
+    }
     await_hub_.notify_all();
 
+    if (rc_smooth_takeover_thread_.joinable()) {
+        rc_smooth_takeover_thread_.join();
+    }
     if (manual_takeover_thread_.joinable()) {
         manual_takeover_thread_.join();
     }
@@ -405,6 +449,21 @@ void FlightControlModule::manual_takeover_loop() {
     }
 }
 
+void FlightControlModule::rc_smooth_takeover_loop() {
+    std::unique_lock<std::mutex> lock(rc_takeover_mutex_);
+    while (running_) {
+        if (rc_smooth_takeover_event_) {
+            auto event = std::move(*rc_smooth_takeover_event_);
+            rc_smooth_takeover_event_.reset();
+            lock.unlock();
+            event_bus_.publish(events::kRcSmoothTakeover, event);
+            lock.lock();
+        } else {
+            rc_takeover_cv_.wait(lock, [this]() { return !running_ || rc_smooth_takeover_event_.has_value(); });
+        }
+    }
+}
+
 std::shared_ptr<const FlightControlModule::PluginSet> FlightControlModule::current_plugins() const {
     std::lock_guard<std::mutex> lock(plugin_set_mutex_);
     return plugins_;
@@ -517,6 +576,7 @@ void FlightControlModule::monitor_loop() {
         request_landed_state_stream_if_needed();
         request_motion_telemetry_rates_if_needed();
         request_current_mode_stream_if_needed();
+        request_rc_channels_stream_if_needed();
         suppress_raw_unused_streams_if_needed();
         refresh_flight_control_params_cache_if_needed();
     }
@@ -646,6 +706,56 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
             }
             on_flight_mode_observed(generation, mode, /*from_current_mode=*/true);
         });
+    mavsdk::MavlinkPassthrough::MessageHandle rc_channels_handle{};
+    if (config_.fc_rc_smooth_takeover_enabled) {
+        const int rc_channel = config_.fc_rc_smooth_takeover_channel;
+        rc_channels_handle = bundle->passthrough->subscribe_message(
+            MAVLINK_MSG_ID_RC_CHANNELS,
+            [this, generation, target_system_id, target_component_id, rc_channel](const mavlink_message_t& message) {
+                if (message.sysid != target_system_id || message.compid != target_component_id) {
+                    return;
+                }
+                std::string current_flight_mode;
+                {
+                    std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+                    if (!connected_ || connection_generation_ != generation) {
+                        return;
+                    }
+                    current_flight_mode = std::string(magic_enum::enum_name(cache_.flight_mode));
+                }
+                mavlink_rc_channels_t rc{};
+                mavlink_msg_rc_channels_decode(&message, &rc);
+                const std::uint16_t raw_pwm_us = extract_rc_channel_raw(rc, rc_channel);
+                const auto now = RcSmoothTakeoverDetector::Clock::now();
+                RcSmoothTakeoverDetector::Observation obs{};
+                {
+                    std::lock_guard<std::mutex> lock(rc_takeover_mutex_);
+                    obs = rc_smooth_takeover_.observe(rc.chancount, raw_pwm_us, now);
+                    if (obs.triggered) {
+                        rc_smooth_takeover_event_ =
+                            RcSmoothTakeoverEvent{rc_channel, raw_pwm_us, current_flight_mode, now};
+                    }
+                }
+                if (obs.baseline_established) {
+                    SPDLOG_INFO("遥控器平滑接管通道基线已建立: channel={} band={} state={} pwm_us={} flight_mode={}",
+                                rc_channel, rc_three_pos_band_text(obs.current_band), rc_switch_state_text(obs.current),
+                                obs.pwm_us, current_flight_mode);
+                } else if (obs.state_changed || obs.band_changed) {
+                    SPDLOG_INFO(
+                        "遥控器平滑接管通道切换: channel={} band={}->{} state={}->{} pwm_us={} triggered={} "
+                        "flight_mode={}",
+                        rc_channel, rc_three_pos_band_text(obs.previous_band),
+                        rc_three_pos_band_text(obs.current_band), rc_switch_state_text(obs.previous),
+                        rc_switch_state_text(obs.current), obs.pwm_us, obs.triggered ? "true" : "false",
+                        current_flight_mode);
+                }
+                if (obs.triggered) {
+                    SPDLOG_WARN("遥控器平滑接管通道触发 1->0 下降沿: channel={} pwm_us={} flight_mode={}",
+                                rc_channel, obs.pwm_us, current_flight_mode);
+                    rc_takeover_cv_.notify_all();
+                }
+            });
+    }
 
     // 先注册 subscribe_is_connected 再同步当前连接状态，避免建链边沿丢失窗口。
     const auto is_connected_handle = system->subscribe_is_connected([this, generation](bool connected) {
@@ -671,6 +781,11 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
             apply_takeover_result_locked({});
         }
         if (!connected) {
+            {
+                std::lock_guard<std::mutex> lock(rc_takeover_mutex_);
+                rc_smooth_takeover_.reset_link();
+                rc_smooth_takeover_event_.reset();
+            }
             reset_offboard_state();
             await_hub_.notify_all();
         }
@@ -709,6 +824,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         std::unique_lock<std::shared_mutex> lock(cache_mutex_);
         terminal_guidance_message_handle_ = terminal_guidance_handle;
         current_mode_message_handle_ = current_mode_handle;
+        rc_channels_message_handle_ = rc_channels_handle;
         terminal_guidance_status_.reset();
         link_alert = update_link_state_locked(connected);
         monitor_snapshot = build_own_state_locked();
@@ -861,6 +977,25 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
     bundle->telemetry->subscribe_flight_mode([this, generation](mavsdk::Telemetry::FlightMode value) {
         on_flight_mode_observed(generation, value, /*from_current_mode=*/false);
     });
+    if (config_.fc_rc_smooth_takeover_enabled) {
+        bundle->telemetry->subscribe_rc_status([this, generation](mavsdk::Telemetry::RcStatus value) {
+            if (!connected_ || connection_generation_ != generation) {
+                return;
+            }
+            if (value.was_available_once && !value.is_available) {
+                bool had_state = false;
+                {
+                    std::lock_guard<std::mutex> lock(rc_takeover_mutex_);
+                    had_state = rc_smooth_takeover_.state() != RcSwitchState::Unknown ||
+                                rc_smooth_takeover_.band() != RcThreePosBand::Unknown;
+                    rc_smooth_takeover_.reset_signal();
+                }
+                if (had_state) {
+                    SPDLOG_WARN("飞控遥控器信号丢失，已重置平滑接管通道基线（恢复后重新建基线防误触）");
+                }
+            }
+        });
+    }
     bundle->telemetry->subscribe_armed([this, generation](bool value) {
         std::optional<plane::common::Alert> diagnostic;
         {
@@ -942,6 +1077,7 @@ void FlightControlModule::detach_system() {
 
     mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_handle;
     mavsdk::MavlinkPassthrough::MessageHandle current_mode_handle;
+    mavsdk::MavlinkPassthrough::MessageHandle rc_channels_handle;
     std::optional<plane::common::Alert> link_alert;
     {
         std::lock_guard<std::mutex> lock(control_mutex_);
@@ -953,6 +1089,8 @@ void FlightControlModule::detach_system() {
             terminal_guidance_message_handle_ = {};
             current_mode_handle = current_mode_message_handle_;
             current_mode_message_handle_ = {};
+            rc_channels_handle = rc_channels_message_handle_;
+            rc_channels_message_handle_ = {};
             terminal_guidance_status_.reset();
         }
         if (control_gate_ == ControlGate::CheckingHold) {
@@ -964,6 +1102,11 @@ void FlightControlModule::detach_system() {
         last_current_mode_at_ = {};
         apply_takeover_result_locked({});
     }
+    {
+        std::lock_guard<std::mutex> lock(rc_takeover_mutex_);
+        rc_smooth_takeover_.reset_link();
+        rc_smooth_takeover_event_.reset();
+    }
     await_hub_.notify_all();
     publish_diagnostic(link_alert);
     if (plugins && plugins->system && is_connected_handle.valid()) {
@@ -974,6 +1117,9 @@ void FlightControlModule::detach_system() {
     }
     if (plugins && plugins->passthrough && current_mode_handle.valid()) {
         plugins->passthrough->unsubscribe_message(MAVLINK_MSG_ID_CURRENT_MODE, current_mode_handle);
+    }
+    if (plugins && plugins->passthrough && rc_channels_handle.valid()) {
+        plugins->passthrough->unsubscribe_message(MAVLINK_MSG_ID_RC_CHANNELS, rc_channels_handle);
     }
     OffboardHandle old_offboard;
     {
@@ -1047,6 +1193,7 @@ std::optional<plane::common::Alert> FlightControlModule::update_link_state_locke
     telemetry_unused_rates_requested_ = false;
     pending_telemetry_rate_requests_ = 0;
     current_mode_rate_requested_ = false;
+    rc_channels_rate_requested_ = false;
     raw_unused_streams_suppressed_ = false;
     return diagnostic;
 }
@@ -1319,6 +1466,58 @@ void FlightControlModule::request_current_mode_stream_if_needed() {
     } else {
         SPDLOG_DEBUG("设置飞控机载链路 CURRENT_MODE 遥测速率未生效: current_mode_rate_hz={} ({})",
                      kCurrentModeRateHz, result_text(result));
+    }
+}
+
+void FlightControlModule::request_rc_channels_stream_if_needed() {
+    if (!config_.fc_rc_smooth_takeover_enabled) {
+        return;
+    }
+    auto plugins = current_plugins();
+    if (!plugins || !plugins->passthrough) {
+        return;
+    }
+    std::uint64_t generation = 0;
+    std::uint64_t link_gen = 0;
+    {
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (!running_ || !connected_ || self_check_action_ || rc_channels_rate_requested_ ||
+            pending_telemetry_rate_requests_ != 0) {
+            return;
+        }
+        rc_channels_rate_requested_ = true;
+        generation = connection_generation_.load();
+        link_gen = link_generation_;
+    }
+    const auto& link = plugins->passthrough;
+    mavsdk::MavlinkPassthrough::CommandLong command{};
+    command.target_sysid = link->get_target_sysid();
+    command.target_compid = link->get_target_compid();
+    command.command = MAV_CMD_SET_MESSAGE_INTERVAL;
+    command.param1 = static_cast<float>(MAVLINK_MSG_ID_RC_CHANNELS);
+    command.param2 = kRcChannelsIntervalUs;
+    const auto result = link->send_command_long(command);
+    bool interrupted_by_self_check = false;
+    {
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        if (!running_ || !connected_ || connection_generation_ != generation || link_generation_ != link_gen) {
+            return;
+        }
+        if (result != mavsdk::MavlinkPassthrough::Result::Success && self_check_action_) {
+            rc_channels_rate_requested_ = false;
+            interrupted_by_self_check = true;
+        }
+    }
+    if (interrupted_by_self_check) {
+        return;
+    }
+    if (result == mavsdk::MavlinkPassthrough::Result::Success) {
+        SPDLOG_INFO("飞控机载链路 RC_CHANNELS 遥测速率已设置: rc_channels_rate_hz={} channel={} high_us={} low_us={}",
+                    kRcChannelsRateHz, config_.fc_rc_smooth_takeover_channel, config_.fc_rc_smooth_takeover_high_us,
+                    config_.fc_rc_smooth_takeover_low_us);
+    } else {
+        SPDLOG_WARN("设置飞控机载链路 RC_CHANNELS 遥测速率未生效: rc_channels_rate_hz={} ({})", kRcChannelsRateHz,
+                    result_text(result));
     }
 }
 
@@ -2533,6 +2732,16 @@ void FlightControlModule::release_offboard_setpoints() {
     old_handle = {};
     replacement = {};
     SPDLOG_INFO("中制导设定值重发已停止，保持飞控当前 Offboard 模式等待末制导接管");
+}
+
+bool FlightControlModule::is_offboard_handed_over() const {
+    std::lock_guard<std::mutex> lock(offboard_mutex_);
+    return offboard_handover_;
+}
+
+RcSwitchState FlightControlModule::rc_smooth_takeover_switch_state() const {
+    std::lock_guard<std::mutex> lock(rc_takeover_mutex_);
+    return rc_smooth_takeover_.state();
 }
 
 void FlightControlModule::discard_offboard_state() {

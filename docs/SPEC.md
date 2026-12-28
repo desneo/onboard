@@ -88,6 +88,9 @@
   - `Offboard` 激活后切出到任意非 `Offboard` 模式，或 `OffboardStart` 成功后 `1500 ms` 内未观测到 `Offboard`。**同一控制节点内**异常脱离 Offboard 禁止自动重发 `OffboardStart` 抢权；跨轮次二次尾追在未接管且飞控仍处 `Offboard` 时允许重建机载 Offboard 会话。
 - **正常 `Hold` 豁免**：机载主动 `Hold` 与起飞完成自动切 `Hold` 豁免；航点完成后的 `Hold` 在核对窗内核对完成遥测并暂停后续自动下发（期间切手飞立即中止，超时判接管）。
 - **单次中止与上报**：同次执行只中止一次，立即停止飞控指令、唤醒取消在途等待并停止本地 Offboard 重发，**保留飞控实际模式（不主动切 `Hold`）**；后续拨杆或重传旧报文不恢复旧执行。上报 `Alert(manual_takeover)` 与 `TaskState(Aborted)`（跨端交互见 [人工接管](../../common/docs/groundstation-onboard-flow.md#人工接管)）。
+- **遥控器通道安全平滑接管（可选，默认关闭）**：由 `[flight_control].rc_smooth_takeover_enabled`（默认 `false`）启用，复用遥控器通道 `rc_smooth_takeover_channel`（默认三段式通道 `7`）从 `1 → 0` 的稳定下降沿（施密特滞回 `rc_smooth_takeover_high_us = 1700` / `rc_smooth_takeover_low_us = 1300` + 去抖 `rc_smooth_takeover_debounce_ms = 60`）触发安全平滑退出，解决高速 `Offboard` 下直接切 `Altctl` 易炸机问题：
+  - **防误触与地面调试**：建连/重连或 RC 丢控恢复后的首个稳定值仅建基线不触发；无效通道值（`chancount` 不足、`0`、`65535` 及 `[800, 2200]` 范围外）忽略；启用时建基线与每次开关稳定切换均记录 `[info]` 日志（含三段档位 `Low`/`Mid`/`High`、逻辑态与 `pwm_us`）便于地面调试；开关停在 `0` 位时不拒绝启动新任务，但在启动 `AntiUav` 时记 `[warn]` 提示。
+  - **全模式分流与竞态优先级**：空闲态或正在执行 `StopMotor`/`Disarm` 时忽略；机载 `Offboard` 分支中止任务并走现有高速受控缓减速切 `Hold`；`midcourse_px4_terminal` 节点中止任务（禁止二次尾追）并按协议重发 `TUNNEL Stop` 等待飞控内部平滑复位 `NotStarted`（最长 `stop_timeout_ms = 4000 ms`，等待中若转入 `Failed` 立即补发 `Stop` 促其复位；若期间飞手切模式开关硬接管，仍等待 `NotStarted` 或满 `4000 ms` 且严禁发 `Hold`），确认复位后复用 `clear_offboard()` 收尾切 `Hold`；非 `Offboard` 空中自动模式中止并直接切 `Hold`（严守不反向切 `Offboard` 红线）；`SelfCheck` 中止并尝试恢复上锁。模式开关硬接管与 `StopMotor`/`Disarm` 急停始终保有更高优先级；平滑清理完成后拦截排队旧请求并沿用 `manual_takeover` 告警类型与 `Aborted` 终态上报。
 
 ## 5. 反无人机任务
 

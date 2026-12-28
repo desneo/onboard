@@ -43,6 +43,9 @@ bool TaskScheduler::start() {
         subscriptions_.push_back(event_bus_.subscribe_scoped<plane::flight_control::ManualTakeoverEvent>(
             plane::flight_control::events::kManualTakeover,
             [this](const plane::flight_control::ManualTakeoverEvent& event) { on_manual_takeover(event); }));
+        subscriptions_.push_back(event_bus_.subscribe_scoped<plane::flight_control::RcSmoothTakeoverEvent>(
+            plane::flight_control::events::kRcSmoothTakeover,
+            [this](const plane::flight_control::RcSmoothTakeoverEvent& event) { on_rc_smooth_takeover(event); }));
         subscriptions_.push_back(event_bus_.subscribe_scoped<TaskEngineResult>(
             events::kEngineResult, [this](const TaskEngineResult& result) { on_engine_result(result); }));
         subscriptions_.push_back(event_bus_.subscribe_scoped<TaskProgress>(
@@ -53,6 +56,9 @@ bool TaskScheduler::start() {
 }
 
 void TaskScheduler::stop() {
+    if (engine_ != nullptr) {
+        engine_->cancel_cleanup();
+    }
     {
         std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
         running_ = false;
@@ -397,6 +403,73 @@ void TaskScheduler::on_manual_takeover(const plane::flight_control::ManualTakeov
     const std::string reason = snapshot.kind == ControlKind::SelfCheck
         ? "飞控切入接管模式 " + event.flight_mode + "，自检中止，未确认恢复上锁"
         : "人工接管（previous=" + event.previous_flight_mode + " value=" + event.flight_mode + "），停止自动控制";
+    report_finished(std::move(snapshot), plane::common::TaskStatus::Aborted, reason);
+}
+
+void TaskScheduler::on_rc_smooth_takeover(const plane::flight_control::RcSmoothTakeoverEvent& event) {
+    std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+    if (!running_) {
+        return;
+    }
+    if (event.triggered_at != ControlTime{} && event.triggered_at <= last_takeover_finished_at_) {
+        SPDLOG_INFO("忽略接管清理完成前触发的遥控器平滑接管事件: channel={} pwm_us={}", event.channel, event.pwm_us);
+        return;
+    }
+    std::uint64_t previous_execution = 0;
+    ControlKind current = ControlKind::None;
+    std::string current_type;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        current = control_;
+        previous_execution = execution_id_;
+        current_type = control_type_;
+    }
+    if (current == ControlKind::None || previous_execution == 0) {
+        SPDLOG_INFO("当前无活跃自动控制，忽略遥控器平滑接管通道触发: channel={} pwm_us={} flight_mode={}",
+                    event.channel, event.pwm_us, event.flight_mode);
+        return;
+    }
+    if (current == ControlKind::Command && (current_type == "StopMotor" || current_type == "Disarm")) {
+        SPDLOG_WARN("当前正在执行紧急指令（{}），忽略遥控器平滑接管通道触发: channel={} pwm_us={}", current_type,
+                    event.channel, event.pwm_us);
+        return;
+    }
+    if (engine_ != nullptr && !engine_->control_can_advance()) {
+        SPDLOG_INFO("飞控已处于模式切换硬接管或核对状态，遥控器平滑接管让位处理: channel={} pwm_us={}",
+                    event.channel, event.pwm_us);
+        return;
+    }
+    const std::uint64_t epoch = emergency_epoch_.load(std::memory_order_acquire);
+    if (engine_ != nullptr && !engine_->abort_with_mode(TaskExecutionEngineApi::AbortMode::RcSmoothTakeover)) {
+        // 清理期间若发生飞行模式开关硬接管，保留控制权与门控给随后的 on_manual_takeover 完整处理。
+        return;
+    }
+    const bool interrupted_by_emergency = emergency_epoch_.load(std::memory_order_acquire) != epoch;
+    if (!interrupted_by_emergency) {
+        last_takeover_finished_at_ = std::chrono::steady_clock::now();
+    }
+    ControlSnapshot snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!claim_control_locked(previous_execution, snapshot)) {
+            return;
+        }
+    }
+    std::string detail = "检测到遥控器平滑接管（channel=" + std::to_string(event.channel) + " 1->0 pwm_us=" +
+                         std::to_string(event.pwm_us) + " flight_mode=" + event.flight_mode + "），";
+    detail += interrupted_by_emergency ? "平滑过程被紧急指令抢占，停止自动控制" : "已执行安全平滑退出，停止自动控制";
+    if (snapshot.kind == ControlKind::Task) {
+        detail += "，当前任务已中止（taskId=" + snapshot.task_state.taskId + "）";
+    } else {
+        detail += "，当前指令已中止（commandId=" + snapshot.command_id + "）";
+    }
+    SPDLOG_WARN("{}", detail);
+    send_alert(detail, "manual_takeover");
+    const std::string reason =
+        snapshot.kind == ControlKind::SelfCheck
+            ? "遥控器平滑接管通道触发（channel=" + std::to_string(event.channel) + "），自检中止，已尝试恢复上锁"
+            : "遥控器平滑接管（channel=" + std::to_string(event.channel) + " 1->0 pwm_us=" +
+                  std::to_string(event.pwm_us) + " flight_mode=" + event.flight_mode + "），已执行安全平滑退出";
     report_finished(std::move(snapshot), plane::common::TaskStatus::Aborted, reason);
 }
 

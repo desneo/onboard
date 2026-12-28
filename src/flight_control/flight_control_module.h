@@ -27,6 +27,7 @@
 #include "flight_control/flight_control_diagnostics.h"
 #include "flight_control/flight_control_events.h"
 #include "flight_control/manual_takeover.h"
+#include "flight_control/rc_smooth_takeover.h"
 
 namespace plane::flight_control {
 
@@ -72,6 +73,8 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool start_terminal_guidance(std::uint64_t expected_link_generation, std::string& error) override;
     bool stop_terminal_guidance(std::string& error) override;
     void release_offboard_setpoints() override;
+    bool is_offboard_handed_over() const override;
+    RcSwitchState rc_smooth_takeover_switch_state() const override;
     void discard_offboard_state() override;
     void clear_offboard() override;
 
@@ -152,6 +155,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void monitor_loop();
     void offboard_loop();
     void manual_takeover_loop();
+    void rc_smooth_takeover_loop();
     void attach_system(const std::shared_ptr<mavsdk::System>& system);
     void detach_system();
     std::shared_ptr<const PluginSet> current_plugins() const;
@@ -165,6 +169,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void request_landed_state_stream_if_needed();
     void request_motion_telemetry_rates_if_needed();
     void request_current_mode_stream_if_needed();
+    void request_rc_channels_stream_if_needed();
     void suppress_raw_unused_streams_if_needed();
     void on_flight_mode_observed(std::uint64_t generation, mavsdk::Telemetry::FlightMode value,
                                  bool from_current_mode);
@@ -221,6 +226,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     TelemetryCache cache_;
     mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_message_handle_;
     mavsdk::MavlinkPassthrough::MessageHandle current_mode_message_handle_;
+    mavsdk::MavlinkPassthrough::MessageHandle rc_channels_message_handle_;
     std::optional<TerminalGuidanceStatus> terminal_guidance_status_;
     std::chrono::steady_clock::time_point last_terminal_guidance_invalid_log_{};
     // link_generation_ 标记连通边沿代次（业务重连检测）；connection_generation_ 标记 System 挂载代次（回调生命周期）。
@@ -233,6 +239,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool telemetry_unused_rates_requested_ = false;
     std::size_t pending_telemetry_rate_requests_ = 0;
     bool current_mode_rate_requested_ = false;
+    bool rc_channels_rate_requested_ = false;
     bool raw_unused_streams_suppressed_ = false;
     std::optional<SelfCheckAction> self_check_action_;
     std::atomic<bool> connected_{false};
@@ -259,7 +266,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::string flight_control_params_error_ = "尚未连接飞控并读取 PX4 参数";
     std::int64_t last_flight_control_params_attempt_ms_ = 0;
 
-    std::mutex offboard_mutex_;
+    mutable std::mutex offboard_mutex_;
     enum class OffboardSetpointKind { None, VelocityNed, Attitude, AttitudeRate, AccelerationNed };
     mavsdk::Offboard::VelocityNedYaw velocity_setpoint_;
     std::optional<mavsdk::Offboard::AccelerationNed> acceleration_setpoint_;
@@ -270,6 +277,11 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool offboard_handover_ = false;
     ManualTakeover::Clock::time_point offboard_started_at_{};
     std::uint64_t offboard_generation_ = 0;
+
+    mutable std::mutex rc_takeover_mutex_;
+    std::condition_variable rc_takeover_cv_;
+    RcSmoothTakeoverDetector rc_smooth_takeover_;
+    std::optional<RcSmoothTakeoverEvent> rc_smooth_takeover_event_;
 
     mutable std::mutex motion_listener_mutex_;
     std::function<void(const OwnMotionState&)> motion_state_listener_;
@@ -285,6 +297,7 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::thread monitor_thread_;
     std::thread offboard_thread_;
     std::thread manual_takeover_thread_;
+    std::thread rc_smooth_takeover_thread_;
 };
 
 }  // namespace plane::flight_control

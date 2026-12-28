@@ -53,6 +53,7 @@ class TaskScheduler final : public plane::core::IModule, public TaskStateProvide
     void on_task_info(const plane::common::TaskInfo& task, ControlTime received_at);
     void on_command(const plane::common::Command& command, ControlTime received_at);
     void on_manual_takeover(const plane::flight_control::ManualTakeoverEvent& event);
+    void on_rc_smooth_takeover(const plane::flight_control::RcSmoothTakeoverEvent& event);
     void on_engine_result(const TaskEngineResult& result);
     void on_execution_progress(const TaskProgress& progress);
     bool prepare_control(ControlTime received_at, const std::string& interruption,

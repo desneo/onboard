@@ -429,6 +429,11 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"flight_control.smooth_hover_decel_descent_m_s2", "fc_smooth_hover_decel_descent_m_s2"},
         {"flight_control.smooth_hover_decel_climb_m_s2", "fc_smooth_hover_decel_climb_m_s2"},
         {"flight_control.smooth_hover_max_duration_ms", "fc_smooth_hover_max_duration_ms"},
+        {"flight_control.rc_smooth_takeover_enabled", "fc_rc_smooth_takeover_enabled"},
+        {"flight_control.rc_smooth_takeover_channel", "fc_rc_smooth_takeover_channel"},
+        {"flight_control.rc_smooth_takeover_high_us", "fc_rc_smooth_takeover_high_us"},
+        {"flight_control.rc_smooth_takeover_low_us", "fc_rc_smooth_takeover_low_us"},
+        {"flight_control.rc_smooth_takeover_debounce_ms", "fc_rc_smooth_takeover_debounce_ms"},
         {"behavior_tree.tree_update_rate_hz", "bt_update_rate_hz"},
         {"behavior_tree.node_timeout_ms", "bt_node_timeout_ms"},
         {"behavior_tree.mission_start_timeout_ms", "bt_mission_start_timeout_ms"},
@@ -691,6 +696,38 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& onbo
                 throw std::invalid_argument("flight_control.smooth_hover_max_duration_ms 必须为正整数");
             }
             out.fc_smooth_hover_max_duration_ms = duration_ms;
+        } else if (key == "fc_rc_smooth_takeover_enabled") {
+            if (value == "true") {
+                out.fc_rc_smooth_takeover_enabled = true;
+            } else if (value == "false") {
+                out.fc_rc_smooth_takeover_enabled = false;
+            } else {
+                throw std::invalid_argument("flight_control.rc_smooth_takeover_enabled 必须为 true 或 false");
+            }
+        } else if (key == "fc_rc_smooth_takeover_channel") {
+            const int channel = parse_positive_int(value);
+            if (channel < 1 || channel > 18) {
+                throw std::invalid_argument("flight_control.rc_smooth_takeover_channel 必须为 1 到 18 的整数");
+            }
+            out.fc_rc_smooth_takeover_channel = channel;
+        } else if (key == "fc_rc_smooth_takeover_high_us") {
+            const int high_us = parse_positive_int(value);
+            if (high_us < 800 || high_us > 2200) {
+                throw std::invalid_argument("flight_control.rc_smooth_takeover_high_us 必须为 800 到 2200 之间的整数");
+            }
+            out.fc_rc_smooth_takeover_high_us = high_us;
+        } else if (key == "fc_rc_smooth_takeover_low_us") {
+            const int low_us = parse_positive_int(value);
+            if (low_us < 800 || low_us > 2200) {
+                throw std::invalid_argument("flight_control.rc_smooth_takeover_low_us 必须为 800 到 2200 之间的整数");
+            }
+            out.fc_rc_smooth_takeover_low_us = low_us;
+        } else if (key == "fc_rc_smooth_takeover_debounce_ms") {
+            int debounce_ms = 0;
+            if (!parse_non_negative_int(value, debounce_ms)) {
+                throw std::invalid_argument("flight_control.rc_smooth_takeover_debounce_ms 必须为非负整数");
+            }
+            out.fc_rc_smooth_takeover_debounce_ms = debounce_ms;
         } else if (key == "bt_update_rate_hz") {
             const int rate_hz = parse_positive_int(value);
             if (rate_hz == 0) {
@@ -929,6 +966,10 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& onbo
     if (out.fc_smooth_hover_exit_tilt_deg >= out.fc_smooth_hover_enter_tilt_deg) {
         throw std::invalid_argument(
             "flight_control.smooth_hover_exit_tilt_deg 必须小于 smooth_hover_enter_tilt_deg");
+    }
+    if (out.fc_rc_smooth_takeover_low_us >= out.fc_rc_smooth_takeover_high_us) {
+        throw std::invalid_argument(
+            "flight_control.rc_smooth_takeover_low_us 必须小于 rc_smooth_takeover_high_us");
     }
     if (anti_uav_uses_e2e(out.anti_uav_guidance_mode)) {
         if (out.e2e_config_file.empty()) {

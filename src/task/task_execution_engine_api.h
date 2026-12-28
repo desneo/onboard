@@ -11,10 +11,11 @@ namespace plane::task {
 class TaskExecutionEngineApi {
    public:
     enum class AbortMode {
-        Normal,           ///< 常规独立指令替换：清理 Offboard，不额外对非 Offboard 切 Hold
-        HoldNonOffboard,  ///< TaskInfo(Stop) 或新任务替换：清理 Offboard，空中非 Offboard/Hold 态主动切 Hold
-        Takeover,         ///< 人工接管确认中止：保留飞控实际模式，严禁发 Hold
-        Emergency,        ///< StopMotor/Disarm 第一优先级抢占：零等待跳过慢清理并强制解除旧门控
+        Normal,            ///< 常规独立指令替换：清理 Offboard，不额外对非 Offboard 切 Hold
+        HoldNonOffboard,   ///< TaskInfo(Stop) 或新任务替换：清理 Offboard，空中非 Offboard/Hold 态主动切 Hold
+        RcSmoothTakeover,  ///< 遥控器 CH7 (1→0) 安全平滑接管：Offboard 走缓减速/px4_terminal 等内部平滑切 Hold，非 Offboard 空中切 Hold，自检恢复上锁
+        Takeover,          ///< 飞行模式开关硬接管确认中止：保留飞控实际模式，严禁发 Hold
+        Emergency,         ///< StopMotor/Disarm 第一优先级抢占：零等待跳过慢清理并强制解除旧门控
     };
 
     virtual ~TaskExecutionEngineApi() = default;

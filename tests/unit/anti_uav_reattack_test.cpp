@@ -77,6 +77,7 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     std::atomic<int> start_terminal_calls{0};
     std::atomic<int> stop_terminal_calls{0};
     bool fail_set_ned_velocity = false;
+    plane::flight_control::RcSwitchState rc_switch_state = plane::flight_control::RcSwitchState::Unknown;
     plane::common::NedVelocity last_velocity{};
     std::optional<plane::flight_control::TerminalGuidanceStatus> terminal_status;
     std::function<void(int)> on_stop_terminal;
@@ -85,6 +86,10 @@ class FakeFlightControl final : public plane::flight_control::FlightControlApi {
     bool control_can_advance() const override {
         std::lock_guard<std::mutex> lock(mutex);
         return can_advance;
+    }
+    plane::flight_control::RcSwitchState rc_smooth_takeover_switch_state() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        return rc_switch_state;
     }
     bool arm(std::string&) override { return true; }
     bool disarm(std::string&) override { return true; }
@@ -860,6 +865,119 @@ void test_px4_terminal_cleanup_order_and_timeout() {
         require(elapsed_ms < 1000, "原态已为 NotStarted 时不得阻塞 4 s，实际耗时=" + std::to_string(elapsed_ms));
         require(flight.stop_terminal_calls.load() >= 3, "短清理窗口也应发满 3 次 Stop");
         require(flight.clear_offboard_calls.load() == 1, "短清理窗口完成后应正常调用 clear_offboard");
+    }
+
+    // 4) RcSmoothTakeover 在 px4_terminal Striking 态等待，飞控平滑结束转入 Failed 后应自动补发 Stop 促其复位 NotStarted
+    {
+        plane::core::EventBus bus;
+        const auto cfg = make_engine_config(/*stop_timeout_ms=*/2000);
+        FakeFlightControl flight;
+        FakeStateStore states;
+        FakeSystemParam sys_param;
+        FakeTargetStore targets;
+        FakeCameraControl camera;
+        flight.terminal_status = TerminalGuidanceStatus{true, 0x0F, TerminalGuidanceState::Striking, 1,
+                                                        std::chrono::steady_clock::now()};
+        flight.on_stop_terminal = [&](int attempt) {
+            if (attempt == 3) {
+                std::lock_guard<std::mutex> lock(flight.mutex);
+                flight.terminal_status = TerminalGuidanceStatus{false, 0, TerminalGuidanceState::Failed, 1,
+                                                                std::chrono::steady_clock::now()};
+            } else if (attempt >= 4) {
+                std::lock_guard<std::mutex> lock(flight.mutex);
+                flight.terminal_status = TerminalGuidanceStatus{false, 0, TerminalGuidanceState::NotStarted, 1,
+                                                                std::chrono::steady_clock::now()};
+                flight.timeline.push_back("not_started");
+            }
+        };
+
+        plane::task::TaskExecutionEngine engine(bus, cfg, flight, states, sys_param, targets, camera);
+        engine.start();
+        plane::common::TaskInfo task;
+        task.taskId = "task-rc-failed-retry";
+        task.taskCode = plane::common::TaskCode::AntiUav;
+        task.taskAction = plane::common::TaskAction::Start;
+        task.targetTrackId = "T-01";
+        std::string error;
+        require(engine.start(4, task, error), "启动反无任务失败: " + error);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        require(engine.abort_with_mode(plane::task::TaskExecutionEngineApi::AbortMode::RcSmoothTakeover),
+                "RcSmoothTakeover 中止任务失败");
+        engine.stop();
+
+        require(flight.stop_terminal_calls.load() >= 4, "观测到 state=Failed 后应补发 TUNNEL Stop");
+        require(flight.clear_offboard_calls.load() == 1, "补发 Stop 确认 NotStarted 后应调用 clear_offboard");
+    }
+
+    // 5) px4_terminal 等待期间飞手切模式开关硬接管（can_advance=false）：按方案 A 仍等至 NotStarted（或满超时），不得提前跳过
+    {
+        plane::core::EventBus bus;
+        const auto cfg = make_engine_config(/*stop_timeout_ms=*/600);
+        FakeFlightControl flight;
+        FakeStateStore states;
+        FakeSystemParam sys_param;
+        FakeTargetStore targets;
+        FakeCameraControl camera;
+        flight.terminal_status = TerminalGuidanceStatus{true, 0x0F, TerminalGuidanceState::Striking, 1,
+                                                        std::chrono::steady_clock::now()};
+        flight.can_advance = false;
+
+        plane::task::TaskExecutionEngine engine(bus, cfg, flight, states, sys_param, targets, camera);
+        engine.start();
+        plane::common::TaskInfo task;
+        task.taskId = "task-takeover-wait-full";
+        task.taskCode = plane::common::TaskCode::AntiUav;
+        task.taskAction = plane::common::TaskAction::Start;
+        task.targetTrackId = "T-01";
+        std::string error;
+        require(engine.start(5, task, error), "启动反无任务失败: " + error);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        const auto t0 = std::chrono::steady_clock::now();
+        require(engine.abort_with_mode(plane::task::TaskExecutionEngineApi::AbortMode::Takeover),
+                "Takeover 中止任务失败");
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        engine.stop();
+
+        require(elapsed_ms >= 550,
+                "px4_terminal 硬接管等待未按方案 A 等满超时（或 NotStarted）: elapsed_ms=" + std::to_string(elapsed_ms));
+        require(flight.clear_offboard_calls.load() == 0 && flight.discard_offboard_calls.load() == 1,
+                "px4_terminal 硬接管超时后严禁调 clear_offboard，只能 discard_offboard_state");
+    }
+
+    // 6) MidcoursePx4Terminal 启用 RC 平滑接管且当前 CH7=0(Inactive) 时，禁止触发迎头二次尾追
+    {
+        auto cfg = make_engine_config(/*stop_timeout_ms=*/1000);
+        cfg.fc_rc_smooth_takeover_enabled = true;
+        cfg.fc_rc_smooth_takeover_channel = 7;
+        cfg.midcourse_reattack_following_on_failure = true;
+        cfg.midcourse_enter_on_handover = true;
+        FakeFlightControl flight;
+        flight.rc_switch_state = plane::flight_control::RcSwitchState::Inactive;
+        plane::task::SuicideTaskContext ctx;
+        ctx.taskId = "task-no-reattack-on-rc0";
+        ctx.targetTrackId = "T-01";
+        ctx.activeHandoverSignal = plane::core::MidcourseHandoverSignal::HandoverReady;
+        ctx.attackAttempt = 1;
+
+        auto node_cfg = make_config();
+        int prepare_calls = 0;
+        std::vector<int> midcourse_attempts;
+        plane::task::AntiUavInterceptNode intercept(
+            "AntiUavIntercept", node_cfg, &flight, &cfg, &ctx, [&](std::string&) {
+                ++prepare_calls;
+                return true;
+            });
+        ScriptedActionNode midcourse("Midcourse", node_cfg, &ctx, {{BT::NodeStatus::SUCCESS, {}, false}}, nullptr,
+                                     &midcourse_attempts);
+        ScriptedActionNode terminal("TerminalGuidance", node_cfg, &ctx,
+                                    {{BT::NodeStatus::FAILURE, "飞控上报 Failed", true}});
+        intercept.addChild(&midcourse);
+        intercept.addChild(&terminal);
+
+        require(intercept.executeTick() == BT::NodeStatus::FAILURE, "CH7=0 时失败应直接退出，不得二次尾追");
+        require(prepare_calls == 0 && midcourse_attempts.size() == 1 && ctx.attackAttempt == 1,
+                "CH7=0 时不得调用回合间重攻清理或重入中制导");
     }
 }
 

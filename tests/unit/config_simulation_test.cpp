@@ -761,6 +761,14 @@ int main() {
              "[flight_control]\nsmooth_hover_decel_climb_m_s2 = 0\n",
              "[flight_control]\nsmooth_hover_decel_z_m_s2 = 4.0\n",
              "[flight_control]\nsmooth_hover_max_duration_ms = 0\n",
+             "[flight_control]\nrc_smooth_takeover_enabled = yes\n",
+             "[flight_control]\nrc_smooth_takeover_channel = 0\n",
+             "[flight_control]\nrc_smooth_takeover_channel = 19\n",
+             "[flight_control]\nrc_smooth_takeover_high_us = 2300\n",
+             "[flight_control]\nrc_smooth_takeover_low_us = 700\n",
+             "[flight_control]\nrc_smooth_takeover_high_us = 1500\nrc_smooth_takeover_low_us = 1500\n",
+             "[flight_control]\nrc_smooth_takeover_high_us = 1400\nrc_smooth_takeover_low_us = 1600\n",
+             "[flight_control]\nrc_smooth_takeover_debounce_ms = -1\n",
              "[behavior_tree]\nnode_timeout_ms = 0\n",
              "[behavior_tree]\nheight_adjust_tolerance_m = 0\n",
              "[behavior_tree]\nheight_adjust_tolerance_m = -0.1\n",
@@ -790,7 +798,12 @@ int main() {
                     "smooth_hover_decel_xy_m_s2 = 2.5\n"
                     "smooth_hover_decel_descent_m_s2 = 3.5\n"
                     "smooth_hover_decel_climb_m_s2 = 1.8\n"
-                    "smooth_hover_max_duration_ms = 12000\n",
+                    "smooth_hover_max_duration_ms = 12000\n"
+                    "rc_smooth_takeover_enabled = true\n"
+                    "rc_smooth_takeover_channel = 8\n"
+                    "rc_smooth_takeover_high_us = 1750\n"
+                    "rc_smooth_takeover_low_us = 1250\n"
+                    "rc_smooth_takeover_debounce_ms = 80\n",
                     tree_options) ||
         !plane::core::load_config(path, config, &first) ||
         config.fc_smooth_hover_enter_xy_speed_m_s != 6.5 ||
@@ -803,10 +816,18 @@ int main() {
         config.fc_smooth_hover_decel_xy_m_s2 != 2.5 ||
         config.fc_smooth_hover_decel_descent_m_s2 != 3.5 ||
         config.fc_smooth_hover_decel_climb_m_s2 != 1.8 ||
-        config.fc_smooth_hover_max_duration_ms != 12000) {
+        config.fc_smooth_hover_max_duration_ms != 12000 ||
+        !config.fc_rc_smooth_takeover_enabled ||
+        config.fc_rc_smooth_takeover_channel != 8 ||
+        config.fc_rc_smooth_takeover_high_us != 1750 ||
+        config.fc_rc_smooth_takeover_low_us != 1250 ||
+        config.fc_rc_smooth_takeover_debounce_ms != 80) {
         return 83;
     }
     if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
+        config.fc_rc_smooth_takeover_enabled || config.fc_rc_smooth_takeover_channel != 7 ||
+        config.fc_rc_smooth_takeover_high_us != 1700 || config.fc_rc_smooth_takeover_low_us != 1300 ||
+        config.fc_rc_smooth_takeover_debounce_ms != 60 ||
         config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal ||
         config.e2e_timeout_ms != 300000 || config.e2e_terminal_timeout_ms != 60000 ||
         config.e2e_optical_loss_timeout_ms != 2000 || !config.geofence_enabled ||

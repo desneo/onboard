@@ -491,6 +491,19 @@ void test_non_offboard_hold_on_replace_stop_and_geofence() {
         require(fc.hold_on_cleanup_calls == 4, "Mission 被 Hover 替换时清理期不应重复调 hold_on_cleanup");
     }
 
+    // 6) Waypoint(Mission 阶段) 收到遥控器 CH7 平滑接管事件 -> 非 Offboard 空中模式直接切 Hold（严守红线 #12）
+    fc.set_in_air(true);
+    fc.set_height(100.0F);
+    send_cmd("wp-rc-takeover", common::CommandType::Waypoint, {make_wp(100.0F)});
+    require(fc.wait_until([&]() { return fc.goto_calls == 6; }), "Waypoint 未进入 Mission");
+    bus.publish(flight_control::events::kRcSmoothTakeover,
+                flight_control::RcSmoothTakeoverEvent{7, 1000, "Mission", Clock::now()});
+    {
+        std::lock_guard<std::mutex> lock(fc.mutex);
+        require(fc.hold_on_cleanup_calls == 5 && fc.status.flight_mode == "Hold",
+                "非 Offboard 空中模式收到 RC 平滑接管必须直接切 Hold");
+    }
+
     scheduler.stop();
     engine.stop();
 }

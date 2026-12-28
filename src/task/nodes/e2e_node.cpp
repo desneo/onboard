@@ -32,7 +32,9 @@ BT::NodeStatus E2eNode::checkFinish() {
 
 void E2eNode::onHalted() {
     FlightActionNode::onHalted();
-    controller_->stop();
+    // 外部中止时先停 60 Hz 线程并延迟刷盘，确保紧随其后的 clear_offboard 高速缓减速零断流衔接；
+    // 缓减速切入 Hold 后由 TaskExecutionEngine::cleanup_control_for 统一调用 flush_deferred_logs 落盘。
+    controller_->stop(/*flush_log=*/false);
 }
 
 bool E2eNode::timeout_enabled() const { return false; }

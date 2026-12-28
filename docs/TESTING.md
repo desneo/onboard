@@ -387,8 +387,8 @@ TCP 另须验证流式拆包/粘包/坏帧重同步、对端断开后的自动�
 
 ### 6.1 人工接管
 
-运行 `ctest --test-dir /tmp/onboard_build -R '^(manual_takeover|task_scheduler_takeover|flight_control_async_wait)$' --output-on-failure`
-验证 PX4 `custom_mode` 全量解码、模式基线、快速切换、起飞结束的正常 `Hold` 交接、航点完成遥测核对、接管前后模式、任务中止、异步等待即时唤醒，以及接管操作日志和告警的单次记录。
+运行 `ctest --test-dir /tmp/onboard_build -R '^(manual_takeover|rc_smooth_takeover|task_scheduler_takeover|flight_control_async_wait)$' --output-on-failure`
+验证 PX4 `custom_mode` 全量解码、模式基线、快速切换、起飞结束的正常 `Hold` 交接、航点完成遥测核对、接管前后模式、任务中止、异步等待即时唤醒，以及接管操作日志和告警的单次记录；其中 `rc_smooth_takeover` 与 `task_scheduler_takeover` 同步覆盖三段式遥控器通道 `7`（`1→0` 下降沿）禁用开关、基线隔离、滞回/去抖、无效帧与 RC 丢控复位、全模式分流、`px4_terminal` 等待与 `Failed` 补发 `Stop`、并发硬接管让位及 `StopMotor`/`Disarm` 急停打断。
 
 将机载程序部署到 `uav1` 的 `/home/firefly/plane`，连接 `192.168.1.56` 的 PX4 SITL 后，先核对启动日志确认标准 MAVLink
 `CURRENT_MODE (436)` 流已自动开启并激活（`CURRENT_MODE 遥测速率已设置: current_mode_rate_hz=20` 与

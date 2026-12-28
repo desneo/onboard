@@ -36,8 +36,10 @@ class E2eController {
     /// 交班前将中制导已触发的导引头自动锁定状态移交给预热会话。
     void handoff_auto_lock(bool auto_lock_requested);
     Status poll(std::string& error, bool* retryable_out = nullptr);
-    /// 停止 E2E 会话；flush_log=false 供急停第一优先级抢占时跳过同步 fsync 刷盘（延迟至下次正常停机或析构落盘）。
+    /// 停止 E2E 会话；flush_log=false 跳过同步 fsync 刷盘（供高速缓减速前无缝衔接与急停抢占使用，延迟至安全悬停后或析构落盘）。
     void stop(bool flush_log = true);
+    /// 将此前因缓减速或急停抢占延迟落盘的 E2E 黑匣子日志刷盘。
+    void flush_deferred_logs();
 
    private:
     struct Impl;

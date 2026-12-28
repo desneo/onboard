@@ -192,6 +192,11 @@ pgrep -a -x plane
 | `flight_control.smooth_hover_decel_descent_m_s2` | `4.0` | 高速受控缓减速的下降/俯冲刹车最大减速度（m/s²，有限正数；NED `vd > 0` 时向上加推力拉起兜底防拍地） |
 | `flight_control.smooth_hover_decel_climb_m_s2` | `2.0` | 高速受控缓减速的爬升刹车最大减速度（m/s²，有限正数；NED `vd < 0` 时向下温和收油门保姿态稳定） |
 | `flight_control.smooth_hover_max_duration_ms` | `10000` | 高速受控缓减速最长保护时长（ms，正整数），超时告警并切 `Hold` |
+| `flight_control.rc_smooth_takeover_enabled` | `false` | 是否启用遥控器通道安全平滑接管（`true` 或 `false`，默认关闭，重启生效）；启用时建连按 `20 Hz` 请求 `RC_CHANNELS` 并记录开关切换调试日志 |
+| `flight_control.rc_smooth_takeover_channel` | `7` | 遥控器安全平滑接管 MAVLink `RC_CHANNELS` 通道号（`1`～`18`，复用飞手三段式通道 `7` 打击开关） |
+| `flight_control.rc_smooth_takeover_high_us` | `1700` | 遥控器平滑接管通道逻辑 `1` 判定下限（μs，`[800, 2200]`） |
+| `flight_control.rc_smooth_takeover_low_us` | `1300` | 遥控器平滑接管通道逻辑 `0` 判定上限（μs，`[800, 2200]`，须 `< high_us`） |
+| `flight_control.rc_smooth_takeover_debounce_ms` | `60` | 遥控器平滑接管通道状态跃迁去抖稳定时长（ms，非负整数） |
 | `behavior_tree.tree_update_rate_hz` | 必填（正整数） | 行为树刷新频率（Hz），同时决定中制导调用周期 `update_dt_s = 1 / tree_update_rate_hz` |
 | `behavior_tree.node_timeout_ms` | `600000` | 普通行为树节点统一超时（ms，含起飞与航线前调高；正式 `Route` 等待飞控任务完成） |
 | `behavior_tree.mission_start_timeout_ms` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |

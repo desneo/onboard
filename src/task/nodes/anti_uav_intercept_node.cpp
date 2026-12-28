@@ -24,6 +24,11 @@ bool AntiUavInterceptNode::can_reattack_to_following(bool terminal_retryable) co
         context_->activeHandoverSignal != plane::core::MidcourseHandoverSignal::HandoverReady) {
         return false;
     }
+    if (app_config_->anti_uav_guidance_mode == plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal &&
+        app_config_->fc_rc_smooth_takeover_enabled &&
+        flight_control_->rc_smooth_takeover_switch_state() == plane::flight_control::RcSwitchState::Inactive) {
+        return false;
+    }
     return flight_control_->control_can_advance();
 }
 
