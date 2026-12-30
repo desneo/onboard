@@ -137,6 +137,37 @@ class FleetCtlTest(unittest.TestCase):
         for index in range(1, 5):
             self.assertEqual(real_profile[f"uav{index}"]["pod_status_forward_enabled"], "false")
 
+        swarm_path = ROOT / fleetctl.PROFILE_DIR / "real_swarm.ini"
+        swarm_text = swarm_path.read_text(encoding="utf-8")
+        swarm_profile = configparser.ConfigParser(interpolation=None)
+        swarm_profile.read_string(swarm_text)
+        self.assertEqual(swarm_profile["groundstation"]["ip"], "192.168.1.200, 192.168.1.220")
+        for index in range(1, 5):
+            entry = swarm_profile[f"uav{index}"]
+            board_ip = f"192.168.1.{100 + index}"
+            self.assertEqual(entry["board_ip"], board_ip)
+            self.assertEqual(entry["pod_local_ip"], f"192.168.8.{100 + index}")
+            self.assertEqual(entry["fc_url"], "serial:///dev/ttyS1:230400")
+            self.assertEqual(entry["pod_model"], "aisheng-d65")
+            self.assertEqual(entry["pod_control_url"], f"tcp://192.168.8.{20 + index}:8001")
+            self.assertEqual(entry["pod_video_url"], f"rtsp://192.168.8.{20 + index}:554/H264Stream")
+            self.assertEqual(entry["pod_status_forward_enabled"], "false")
+            self.assertEqual(entry["pod_status_forward_url"], "")
+            settings = dict(
+                (f"{section}.{key}", value)
+                for section, key, value in fleetctl.deployment_settings(
+                    "config/profiles/real_swarm.ini", swarm_text, {board_ip}
+                )
+            )
+            self.assertEqual(settings["communication.zenoh_listen"], f"tcp/{board_ip}:7447")
+            expected_peers = [
+                f"tcp/192.168.1.{100 + peer}:7447" for peer in range(1, 5) if peer != index
+            ]
+            self.assertEqual(
+                settings["communication.zenoh_connect"],
+                ",".join(["tcp/192.168.1.200:7447", "tcp/192.168.1.220:7447", *expected_peers]),
+            )
+
     def test_parse_dynamic_endpoints_by_uri_and_port(self):
         output = """
         vehicle B video: rtsp://192.168.1.56:8554/two
