@@ -34,6 +34,8 @@ struct PodTelemetry {
     PodFrame raw_frame;
     PodFieldsDecoder fields_decoder = nullptr;
     std::optional<bool> auto_lock_enabled;
+    /// 协议自主识别/目标检测开启状态（艾晟/捷联 104B 帧 frame[27] == 1；不支持的型号为 nullopt）。
+    std::optional<bool> autonomous_detection_enabled;
     bool tracking_valid = false;
     double yaw_misalignment_deg = 0.0;
     double pitch_misalignment_deg = 0.0;

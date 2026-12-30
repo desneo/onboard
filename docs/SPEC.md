@@ -125,7 +125,7 @@
 
 ### 5.4 中末制导交班与退出清理
 
-- **自动锁定触发与撤销**：`[midcourse].handover_signal`（`handover_ready` 或 `following`，非热加载）首次为 `true` 时声明一次自动锁定（后续持续或再次为 `true` 不重复声明）：立即执行 `AutoLockTarget`，未确认或后续失效时每 `250 ms` 重试（艾晟以 `自动锁定已启用 = true` 确认，捷联/中科以 `跟踪有效 = true` 确认；满 `1 s` 未确认按 `1 Hz` 限频告警，不直接判败）。
+- **自动锁定触发与撤销**：`[midcourse].handover_signal`（`handover_ready` 或 `following`，非热加载）首次为 `true` 时声明一次自动锁定（后续持续或再次为 `true` 不重复声明）：立即执行 `AutoLockTarget`，未确认或后续失效时每 `250 ms` 重试（艾晟以 `自动锁定已启用 = true` 确认；捷联以队列排空且 `自主识别已启用 = true` 确认，锁定态或 `< 1000 ms` 短暂失锁抖动期间不重发，持续未跟踪满 `1000 ms` 仅补发单帧 `0x5F` 保活而不重发 `0x3F`，断链重连后若仍保持 `自主识别已启用 = true` 且 `跟踪有效 = true` 则直接复认不打断锁定；中科以 `跟踪有效 = true` 确认；满 `1 s` 未确认按 `1 Hz` 限频告警，不直接判败）。
   - 人工 `SetRate`/单轴归零/地面站 `SetAngles` 记为本会话人工机械接管，停止后续任务云台角度引导（发生在首次信号前不阻止稍后触发一次自动锁定）；
   - 自动锁定触发后的人工点选、人工机械控制、关闭检测、打开电锁、实际触发焦段翻转的长短焦切换或 `UnlockTarget` 撤销本次任务自动锁定期望且不再恢复（中制导未有效跟踪期间的任务 `SetAngles` 不撤销）。
 - **同拍三步顺序与 PX4 交班条件**：`midcourse_ready == true` 的控制拍严格按“① 首次请求自动锁定 → ② 下发最后一帧中制导设定值 → ③ 检查末制导就绪条件”执行（留在中制导再注入新雷达量测）。`midcourse_px4_terminal` 交班要求：`midcourse_ready == true` + 当前飞控连接状态距今 `<= [px4_terminal].status_validity_ms` + `ready == true`（唯一依据，`ready_msg` 低 4 位仅诊断记录并附带 `geoPos.height`，保留位非零或不一致仅告警不拒收）+ `state == NotStarted`。

@@ -25,6 +25,8 @@ constexpr auto kOpenRetryPeriod = 1s;
 constexpr auto kTaskAutoLockRetryPeriod = 250ms;
 constexpr auto kTaskAutoLockWarnDelay = 1s;
 constexpr auto kTaskAutoLockWarnPeriod = 1s;
+// 捷联已确认开启自动锁定后，持续未跟踪满该时长才补发单帧 0x5F 保活（跨过短暂丢失抖动，且不发 0x3F）。
+constexpr auto kJielianAutoLockReassertInterval = 1000ms;
 constexpr std::size_t kCommandQueueLimit = 32;
 
 bool is_rate(const common::PodCommand& command) { return command.type == common::PodCommandType::SetRate; }
@@ -64,6 +66,7 @@ bool cancels_task_auto_lock(const common::PodCommand& command) {
 
 struct AutoLockFeedback {
     std::optional<bool> enabled;
+    std::optional<bool> autonomous_detection;
     bool tracking = false;
 };
 
@@ -76,7 +79,10 @@ bool task_auto_lock_confirmed(const std::string& pod_model, bool desired, const 
         if (is_aisheng_gimbal_model(pod_model)) {
             return feedback.enabled.value_or(false);
         }
-        if (pod_model == common::kSeekerModelJielianA2416a || pod_model == common::kSeekerModelZhongkeD80) {
+        if (pod_model == common::kSeekerModelJielianA2416a) {
+            return feedback.autonomous_detection.has_value() ? *feedback.autonomous_detection : feedback.tracking;
+        }
+        if (pod_model == common::kSeekerModelZhongkeD80) {
             return feedback.tracking;
         }
         return false;
@@ -455,6 +461,8 @@ void CameraControlModule::worker_loop() {
     std::uint64_t observed_task_auto_lock_generation = 0;
     bool task_auto_lock_command_sent = false;
     bool task_auto_lock_confirmed_state = false;
+    std::optional<Clock::time_point> jielian_untracked_since;
+    bool jielian_link_lost_while_confirmed = false;
     bool opened = false;
     const auto send_stop = [&](Clock::time_point now) {
         std::string error;
@@ -569,6 +577,7 @@ void CameraControlModule::worker_loop() {
                 }
                 last_telemetry = now;
                 task_auto_lock_feedback = AutoLockFeedback{telemetry->auto_lock_enabled,
+                                                           telemetry->autonomous_detection_enabled,
                                                            telemetry->tracking_valid};
                 task_auto_lock_feedback_valid = true;
                 ++task_auto_lock_feedback_sequence;
@@ -622,6 +631,10 @@ void CameraControlModule::worker_loop() {
             if (active_rate) {
                 send_stop(now);
             }
+            if (config_.pod_model == common::kSeekerModelJielianA2416a && task_auto_lock_confirmed_state) {
+                jielian_link_lost_while_confirmed = true;
+            }
+            jielian_untracked_since.reset();
             last_telemetry.reset();
             task_auto_lock_feedback_valid = false;
             {
@@ -659,9 +672,26 @@ void CameraControlModule::worker_loop() {
             task_auto_lock_command_sent = false;
             task_auto_lock_command_feedback_sequence = task_auto_lock_feedback_sequence;
             task_auto_lock_confirmed_state = false;
+            jielian_untracked_since.reset();
+            jielian_link_lost_while_confirmed = false;
         }
         if (!task_auto_lock_desired) {
             continue;
+        }
+
+        const bool is_jielian_enable =
+            config_.pod_model == common::kSeekerModelJielianA2416a && *task_auto_lock_desired;
+        if (is_jielian_enable && jielian_link_lost_while_confirmed && task_auto_lock_feedback_valid) {
+            jielian_link_lost_while_confirmed = false;
+            // 仅 TCP 短暂闪断且导引头未重启、仍在有效跟踪时，直接复用确认，避免补发 0x5F 打跳当前波门。
+            if (task_auto_lock_feedback.autonomous_detection.value_or(false) && task_auto_lock_feedback.tracking) {
+                task_auto_lock_confirmed_state = true;
+                task_auto_lock_command_sent = true;
+                task_auto_lock_command_feedback_sequence =
+                    task_auto_lock_feedback_sequence > 0 ? task_auto_lock_feedback_sequence - 1 : 0;
+                jielian_untracked_since.reset();
+                SPDLOG_INFO("捷联链路恢复后仍在有效跟踪，保持自动锁定状态不重发: pod_model={}", config_.pod_model);
+            }
         }
 
         if (completed_pending_tx && task_auto_lock_command_sent && !task_auto_lock_confirmed_state) {
@@ -678,6 +708,7 @@ void CameraControlModule::worker_loop() {
             task_auto_lock_confirmed_state ? feedback_matches : (feedback_matches && !has_pending_commands);
         if (confirmed && !task_auto_lock_confirmed_state) {
             task_auto_lock_confirmed_state = true;
+            jielian_untracked_since.reset();
             SPDLOG_INFO("任务吊舱自动锁定状态已确认: pod_model={} enabled={}", config_.pod_model,
                         *task_auto_lock_desired);
             if (!*task_auto_lock_desired) {
@@ -696,7 +727,32 @@ void CameraControlModule::worker_loop() {
             task_auto_lock_started = now;
             task_auto_lock_next_retry = Clock::time_point::min();
             task_auto_lock_last_warn = Clock::time_point::min();
+            jielian_untracked_since.reset();
             SPDLOG_WARN("任务吊舱自动锁定状态失效，开始重新下发: pod_model={}", config_.pod_model);
+        }
+
+        if (is_jielian_enable && task_auto_lock_confirmed_state && task_auto_lock_feedback_valid &&
+            task_auto_lock_feedback.autonomous_detection.value_or(false)) {
+            if (task_auto_lock_feedback.tracking) {
+                jielian_untracked_since.reset();
+            } else if (!jielian_untracked_since) {
+                jielian_untracked_since = now;
+            } else if (!has_pending_commands && opened && last_telemetry &&
+                       now - *jielian_untracked_since >= kJielianAutoLockReassertInterval) {
+                common::PodCommand command;
+                command.type = common::PodCommandType::AutoLockTarget;
+                std::string error;
+                if (driver_->apply(command, now, error)) {
+                    const auto untracked_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now - *jielian_untracked_since).count();
+                    SPDLOG_INFO("捷联持续未捕获目标，补发单帧自动锁定保活: pod_model={} untracked_ms={}",
+                                config_.pod_model, untracked_ms);
+                    set_control_error({});
+                } else {
+                    set_control_error(std::move(error));
+                }
+                jielian_untracked_since = now;
+            }
         }
 
         const bool allow_task_auto_lock_apply = !task_auto_lock_command_sent || !has_pending_commands;

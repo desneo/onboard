@@ -154,6 +154,7 @@ PodTelemetry decode_shared_fast(const PodFrame& frame, Variant variant) {
         const unsigned mode = (frame[76] >> 2) & 0x03;
         result.auto_lock_enabled = (mode == 3);
     }
+    result.autonomous_detection_enabled = (frame[27] == 1);
     result.tracking_valid = tracking;
     if (tracking) {
         result.pitch_misalignment_deg = read_i16(frame, 17) / 100.0;
@@ -1245,7 +1246,10 @@ class JielianA2416aDriver final : public FramePodDriver {
 
     void extract_frames(PodFrame& chunk, std::vector<PodFrame>& out) override { stream_parser_.feed(chunk, out); }
 
-    void on_stream_reset() override { stream_parser_.clear(); }
+    void on_stream_reset() override {
+        stream_parser_.clear();
+        autonomous_detection_enabled_ = false;
+    }
 
     static void decode_fields(const PodFrame& frame, std::map<std::string, plane::common::PodStateField>& fields) {
         if (!aisheng_frame::valid(frame)) {
@@ -1259,6 +1263,7 @@ class JielianA2416aDriver final : public FramePodDriver {
             return std::nullopt;
         }
         auto telemetry = aisheng_frame::decode_shared_fast(frame, aisheng_frame::Variant::JielianA2416a);
+        autonomous_detection_enabled_ = telemetry.autonomous_detection_enabled.value_or(false);
         telemetry.fields_decoder = &JielianA2416aDriver::decode_fields;
         return telemetry;
     }
@@ -1281,8 +1286,11 @@ class JielianA2416aDriver final : public FramePodDriver {
             return pump_tx(now, error, /*from_apply=*/true);
         }
         clear_pending();
-        tx_queue_.push_back(QueuedFrame{aisheng_frame::encode_at(aisheng_frame::kDetectionOn, 0, 0, now),
-                                        /*enters_auto_lock=*/false, /*exits_auto_lock=*/false});
+        // 捷联实机重复发送 0x3F 会立即打断跟踪；仅当遥测尚未确认开启自主识别时先发 0x3F。
+        if (!autonomous_detection_enabled_) {
+            tx_queue_.push_back(QueuedFrame{aisheng_frame::encode_at(aisheng_frame::kDetectionOn, 0, 0, now),
+                                            /*enters_auto_lock=*/false, /*exits_auto_lock=*/false});
+        }
         tx_queue_.push_back(QueuedFrame{aisheng_frame::encode_at(aisheng_frame::kAutoLock, 0, 0, now),
                                         /*enters_auto_lock=*/true, /*exits_auto_lock=*/false});
         return pump_tx(now, error, /*from_apply=*/true);
@@ -1353,6 +1361,9 @@ class JielianA2416aDriver final : public FramePodDriver {
             return false;
         }
         last_discrete_tx_ = now;
+        if (head.frame.size() > 3 && head.frame[3] == aisheng_frame::kDetectionOff) {
+            autonomous_detection_enabled_ = false;
+        }
         if (head.enters_auto_lock) {
             auto_lock_active_ = true;
         }
@@ -1369,6 +1380,7 @@ class JielianA2416aDriver final : public FramePodDriver {
     void on_telemetry_lost() override {
         clear_pending();
         auto_lock_active_ = false;
+        autonomous_detection_enabled_ = false;
     }
 
     void after_receive(Clock::time_point now) override {
@@ -1381,6 +1393,7 @@ class JielianA2416aDriver final : public FramePodDriver {
         aisheng_frame::kTelemetrySize, &aisheng_frame::valid};
     std::deque<QueuedFrame> tx_queue_;
     bool auto_lock_active_ = false;
+    bool autonomous_detection_enabled_ = false;
     bool pending_tx_completed_ = false;
     std::optional<Clock::time_point> last_discrete_tx_;
 };

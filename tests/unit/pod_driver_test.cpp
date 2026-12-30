@@ -1010,7 +1010,8 @@ void test_jielian() {
                 std::get<bool>(telemetry->fields.at("自主识别已启用")) &&
                 std::get<std::string>(telemetry->fields.at("目标类型")) == "飞机/车辆" &&
                 std::get<std::int64_t>(telemetry->fields.at("有效目标数")) == 2 &&
-                !telemetry->auto_lock_enabled.has_value() && telemetry->tracking_valid,
+                !telemetry->auto_lock_enabled.has_value() &&
+                telemetry->autonomous_detection_enabled == true && telemetry->tracking_valid,
             "捷联实机遥测解码错误");
 
     auto idle_frame = aisheng_telemetry(false);
@@ -1021,6 +1022,7 @@ void test_jielian() {
     transport.incoming.push_back(idle_frame);
     const auto idle_telemetry = driver.tick(now + 10ms);
     require(idle_telemetry && !idle_telemetry->tracking_valid &&
+                idle_telemetry->autonomous_detection_enabled == false &&
                 !std::get<bool>(idle_telemetry->fields.at("自主识别已启用")) &&
                 std::get<std::string>(idle_telemetry->fields.at("目标类型")) == "固定目标",
             "捷联空闲态遥测解码错误");
@@ -1137,8 +1139,60 @@ void test_jielian() {
     require(!driver.apply(PodCommand{PodCommandType::EnableElectricLock}, now, fixture.error) &&
                 fixture.error == "捷联 A2416A 不支持电锁控制" && transport.outgoing.size() == supported_size,
             "捷联接受电锁控制或发送了控制帧");
+
+    // 遥测已确认自主识别开启（frame[27]==1）时，AutoLockTarget 跳过 0x3F 直接发送单帧 0x5F
+    auto det_on_frame = idle_frame;
+    det_on_frame[4] = 0x48;
+    det_on_frame[27] = 1;
+    seal(det_on_frame, 3);
+    now += 300ms;
+    transport.incoming.push_back(det_on_frame);
+    driver.tick(now);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::AutoLockTarget}, now, fixture.error),
+            "捷联自主识别已开启时拒绝自动锁定");
+    require_aisheng_command(transport, begin, 0x5F, 0, 0, "捷联自主识别已开启时应直接发单帧 0x5F");
+    require(!driver.has_pending_commands(), "捷联单帧 0x5F 发出后队列应为空");
+
+    // 下发 DisableDetection（发出 0xF3）后，即使尚未收到 frame[27]==0 遥测，再次 AutoLockTarget 仍补发 0x3F -> 0x5F
+    now += 300ms;
+    transport.incoming.push_back(det_on_frame);
+    driver.tick(now);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::DisableDetection}, now, fixture.error),
+            "捷联自动锁定后关闭检测失败");
+    require_aisheng_command(transport, begin, 0xF5, 0, 0, "捷联关闭检测前未发 0xF5");
+    now += 250ms;
+    transport.incoming.push_back(det_on_frame);
+    driver.tick(now);
+    require_aisheng_command(transport, begin + 1, 0xF3, 0, 0, "捷联关闭检测未发 0xF3");
+    now += 250ms;
+    // 刻意不再推送新遥测，测试发出 0xF3 后本地状态已清零
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::AutoLockTarget}, now, fixture.error),
+            "捷联刚发 0xF3 后自动锁定失败");
+    require_aisheng_command(transport, begin, 0x3F, 0, 0, "捷联发出 0xF3 后自动锁定必须先补发 0x3F");
+    require(driver.has_pending_commands(), "捷联补发 0x3F 后 0x5F 应排队");
+    now += 250ms;
+    refresh_and_tick(now);
+    require_aisheng_command(transport, begin + 1, 0x5F, 0, 0, "捷联补发 0x3F 后满 250 ms 未发 0x5F");
+
+    // 遥测超时超过 1 s 后恢复，需先清理旧自主识别状态
+    now += 1100ms;
+    driver.tick(now);
+    transport.incoming.push_back(idle_frame);
+    driver.tick(now + 10ms);
+    begin = transport.outgoing.size();
+    require(driver.apply(PodCommand{PodCommandType::AutoLockTarget}, now + 10ms, fixture.error),
+            "捷联遥测恢复后自动锁定失败");
+    require_aisheng_command(transport, begin, 0x3F, 0, 0, "捷联遥测超时恢复且 frame[27]==0 时应先发 0x3F");
+    now += 260ms;
+    refresh_and_tick(now);
+    require_aisheng_command(transport, begin + 1, 0x5F, 0, 0, "捷联遥测恢复后满 250 ms 未发 0x5F");
+
+    const auto expired_size = transport.outgoing.size();
     require(!driver.apply(point_command(0.5, 0.5), now + 1001ms, fixture.error) &&
-                fixture.error == "吊舱遥测未就绪" && transport.outgoing.size() == supported_size,
+                fixture.error == "吊舱遥测未就绪" && transport.outgoing.size() == expired_size,
             "捷联在遥测过期后接受了点选锁定");
 }
 

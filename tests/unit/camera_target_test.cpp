@@ -899,5 +899,138 @@ int main() {
         }
         lens_cam.stop();
     }
+
+    // 捷联回归：真实 JielianA2416aDriver 任务自动锁定确认、短暂丢失抖动零重发、1000 ms 持续失锁单帧 0x5F 保活、
+    // 自主识别掉零恢复及链路闪断重连保护。
+    {
+        auto make_jielian_frame = [](bool autonomous_detection, bool tracking) {
+            plane::camera::PodFrame frame(104, 0);
+            frame[0] = 0x55;
+            frame[1] = 0xAA;
+            frame[2] = 0x68;
+            frame[3] = 1;
+            frame[4] = static_cast<std::uint8_t>(0x48U | (tracking ? 0x01U : 0x00U));
+            frame[27] = autonomous_detection ? 1 : 0;
+            frame[76] = 0;
+            unsigned sum = 0;
+            for (std::size_t idx = 3; idx + 1 < frame.size(); ++idx) {
+                sum += frame[idx];
+            }
+            frame.back() = static_cast<std::uint8_t>(sum);
+            return frame;
+        };
+
+        auto jielian_config = config;
+        jielian_config.pod_model = "jielian_a2416a";
+        auto transport_owned = std::make_unique<RawFrameTransport>();
+        auto* transport = transport_owned.get();
+        auto driver = plane::camera::make_pod_driver("jielian_a2416a", std::move(transport_owned), real_driver_error);
+        if (!driver) return 102;
+        plane::camera::CameraControlModule jl_cam(jielian_config, std::move(driver));
+        if (!jl_cam.init() || !jl_cam.start()) return 103;
+
+        // 1. 初始 det_en=0, trk=0 -> 开启任务自动锁定发出 0x3F + 0x5F
+        transport->push(make_jielian_frame(/*autonomous_detection=*/false, /*tracking=*/false));
+        if (!wait_for([&] { return jl_cam.pod_state()->connected; })) return 104;
+
+        jl_cam.set_task_auto_lock_enabled(true);
+        if (!wait_for([&] {
+                const auto cmds = transport->sent_commands_snapshot();
+                return cmds.size() >= 2 && cmds[0] == 0x3F && cmds[1] == 0x5F;
+            })) {
+            return 105;
+        }
+        // 回报 det_en=1, trk=0 即可确认，400 ms 短窗内不得重复发 0x3F 或 0x5F
+        std::this_thread::sleep_for(40ms);
+        transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/false));
+        const auto after_init_count = transport->sent_commands_snapshot().size();
+        for (int i = 0; i < 3; ++i) {
+            std::this_thread::sleep_for(150ms);
+            transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/false));
+        }
+        if (transport->sent_commands_snapshot().size() != after_init_count) {
+            return 106;
+        }
+
+        // 2. 进入锁定后模拟短暂丢失抖动（1 -> 0 持续 450 ms -> 1），全程零重发
+        transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/true));
+        if (!wait_for([&] { return jl_cam.tracking_valid(); })) return 107;
+        const auto before_jitter_count = transport->sent_commands_snapshot().size();
+        transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/false));
+        if (!wait_for([&] { return !jl_cam.tracking_valid(); })) return 108;
+        for (int i = 0; i < 2; ++i) {
+            std::this_thread::sleep_for(200ms);
+            transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/false));
+        }
+        transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/true));
+        if (!wait_for([&] { return jl_cam.tracking_valid(); })) return 109;
+        if (transport->sent_commands_snapshot().size() != before_jitter_count) {
+            return 110;
+        }
+
+        // 3. 持续未跟踪满 1000 ms（det_en=1）仅补发 1 帧 0x5F，绝不发 0x3F
+        transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/false));
+        if (!wait_for([&] { return !jl_cam.tracking_valid(); })) return 111;
+        const auto before_reassert = transport->sent_commands_snapshot().size();
+        for (int i = 0; i < 7; ++i) {
+            std::this_thread::sleep_for(180ms);
+            transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/false));
+            if (transport->sent_commands_snapshot().size() > before_reassert) {
+                break;
+            }
+        }
+        {
+            const auto cmds = transport->sent_commands_snapshot();
+            if (cmds.size() != before_reassert + 1 || cmds.back() != 0x5F) {
+                return 112;
+            }
+        }
+        // 恢复锁定后，即使持续超过 1100 ms 也绝不再补发
+        transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/true));
+        if (!wait_for([&] { return jl_cam.tracking_valid(); })) return 113;
+        const auto locked_count = transport->sent_commands_snapshot().size();
+        for (int i = 0; i < 4; ++i) {
+            std::this_thread::sleep_for(300ms);
+            transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/true));
+        }
+        if (transport->sent_commands_snapshot().size() != locked_count) {
+            return 114;
+        }
+
+        // 4. 模拟链路超时重连（>1 s 无遥测）且导引头未重启仍在跟踪（det_en=1, trk=1）-> 不补发打断
+        std::this_thread::sleep_for(1100ms);
+        if (!wait_for([&] { return !jl_cam.pod_state()->connected; })) return 115;
+        transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/true));
+        if (!wait_for([&] { return jl_cam.pod_state()->connected && jl_cam.tracking_valid(); })) return 116;
+        std::this_thread::sleep_for(120ms);
+        if (transport->sent_commands_snapshot().size() != locked_count) {
+            return 117;
+        }
+
+        // 5. 导引头自主识别掉零（det_en=0）-> 立即失效并重新下发完整 0x3F -> 0x5F
+        const auto before_reset_count = transport->sent_commands_snapshot().size();
+        transport->push(make_jielian_frame(/*autonomous_detection=*/false, /*tracking=*/false));
+        if (!wait_for([&] {
+                const auto cmds = transport->sent_commands_snapshot();
+                return cmds.size() >= before_reset_count + 2 && cmds[before_reset_count] == 0x3F &&
+                       cmds[before_reset_count + 1] == 0x5F;
+            })) {
+            return 118;
+        }
+        transport->push(make_jielian_frame(/*autonomous_detection=*/true, /*tracking=*/false));
+        std::this_thread::sleep_for(60ms);
+
+        // 6. 取消任务自动锁定 -> 依次下发 0xF5 和 0x8E
+        const auto before_unlock_count = transport->sent_commands_snapshot().size();
+        jl_cam.set_task_auto_lock_enabled(false);
+        if (!wait_for([&] {
+                const auto cmds = transport->sent_commands_snapshot();
+                return cmds.size() >= before_unlock_count + 2 && cmds[before_unlock_count] == 0xF5 &&
+                       cmds[before_unlock_count + 1] == 0x8E;
+            })) {
+            return 119;
+        }
+        jl_cam.stop();
+    }
     return 0;
 }
