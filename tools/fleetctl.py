@@ -2179,9 +2179,9 @@ def flight_system_connected(text: str) -> bool:
 
 
 def terminal_guidance_ready(text: str) -> bool:
-    """确认三字节末制导状态已上报 ready=true/state=NotStarted。"""
+    """确认三字节末制导状态已上报且处于待命态 state=NotStarted。"""
     return re.search(
-        r"末制导状态变化: ready=true ready_msg=0x[0-9A-Fa-f]{2} .* state=NotStarted(?=\s|$)",
+        r"末制导状态变化: ready=(?:true|false) ready_msg=0x[0-9A-Fa-f]{2} .* state=NotStarted(?=\s|$)",
         text,
     ) is not None
 
@@ -2381,7 +2381,7 @@ def midcourse_cleanup_evidence(
 ) -> dict[str, object] | None:
     """核对外部 Task Stop 后的末制导停止和导引头解锁顺序。"""
     markers = (
-        "末制导 Stop 已下发，开始清理自动控制",
+        "末制导 Stop 已下发，等待飞控复位至 NotStarted",
         f"任务请求吊舱自动锁定状态: pod_model={pod_model} enabled=false",
         f"任务吊舱自动锁定状态已确认: pod_model={pod_model} enabled=false",
     )
@@ -2424,7 +2424,7 @@ class SitlHandoverFixture:
 def prepare_sitl_handover_fixture(
     config: FleetConfig, remote: RemoteExecutor, run_id: str, *, aircraft_id: int = 1
 ) -> SitlHandoverFixture:
-    """在已运行的 headless 场景中启动正式雷达服务和 PX4 末制导模拟状态源。"""
+    """在已运行的 headless 场景中准备正式雷达服务与场景控制脚本（复用 PX4 原生末制导）。"""
     simulator = config.simulator
     scenario_runtime = f"/tmp/px4-scenarios/{Path(simulator.scenario_dir).name}"
     directory = f"/tmp/onboard-midcourse-{run_id}"
@@ -2474,27 +2474,6 @@ def prepare_sitl_handover_fixture(
             timeout=20,
         )
 
-    px4_root = str(Path(simulator.scenario_dir).parents[1])
-    module = shlex.quote(px4_root + "/build/px4_sitl_default/bin/px4-dyt_tg_sim")
-    instance = aircraft_id - 1
-    rootfs = shlex.quote(f"{scenario_runtime}/rootfs_{aircraft_id}")
-    try:
-        remote.run(
-            simulator,
-            f"cd {rootfs} && PX4_SIM_INSTANCE={instance} {module} stop >/dev/null 2>&1 || true; "
-            f"cd {rootfs} && PX4_SIM_INSTANCE={instance} {module} start -m striking",
-            timeout=20,
-        )
-    except (FleetError, OSError):
-        if owns_radar:
-            remote.run(
-                simulator,
-                f"pid_file={shlex.quote(radar_pid)}; "
-                "[ ! -s \"$pid_file\" ] || kill -TERM \"$(cat \"$pid_file\")\" 2>/dev/null || true",
-                timeout=10,
-                check=False,
-            )
-        raise
     return SitlHandoverFixture(
         directory, scenario_runtime, controller, radar_log, radar_pid, owns_radar, aircraft_id=aircraft_id
     )
@@ -2529,16 +2508,6 @@ def stop_sitl_handover_fixture(
     except OSError:
         pass
     simulator = config.simulator
-    px4_root = str(Path(simulator.scenario_dir).parents[1])
-    module = shlex.quote(px4_root + "/build/px4_sitl_default/bin/px4-dyt_tg_sim")
-    instance = fixture.aircraft_id - 1
-    rootfs = shlex.quote(f"{fixture.scenario_runtime}/rootfs_{fixture.aircraft_id}")
-    remote.run(
-        simulator,
-        f"cd {rootfs} && PX4_SIM_INSTANCE={instance} {module} stop >/dev/null 2>&1 || true",
-        timeout=20,
-        check=False,
-    )
     radar_text = remote.run(
         simulator, f"cat {shlex.quote(fixture.radar_log)} 2>/dev/null", check=False
     ).stdout
@@ -2684,8 +2653,8 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
                 "attitude": "Attitude",
             }.get(raw_mode.lower(), raw_mode)
             midcourse_command = {
-                "Velocity": "mode=Velocity value=VelocityAccelerationCommand",
-                "VelocityAcceleration": "mode=VelocityAcceleration value=VelocityAccelerationCommand",
+                "Velocity": "mode=Velocity value=VelocityCommand",
+                "VelocityAcceleration": "mode=Velocity value=VelocityCommand",
                 "Attitude": "mode=Attitude value=AttitudeCommand",
             }.get(mode)
             if midcourse_command is None:
@@ -2908,12 +2877,12 @@ def command_test_midcourse(args: argparse.Namespace, config: FleetConfig, remote
                 "target": "xiaobianfu",
                 "target_speed_m_s": 10.0,
                 "station": f"{plane.host}:7790",
-                "terminal_guidance": "dyt_tg_sim striking",
+                "terminal_guidance": "PX4 原生 strike_mode_tyfw",
             }
         save()
         if sitl_auto_target:
             print(
-                "\n[midcourse] 已启动官方雷达、唯一仿真靶机和 dyt_tg_sim striking，"
+                "\n[midcourse] 已启动官方雷达和唯一仿真靶机（使用 PX4 原生 strike_mode_tyfw 末制导），"
                 "正在等待确认航迹后自动下发反无任务。",
                 flush=True,
             )

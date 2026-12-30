@@ -157,7 +157,8 @@ GcsTargetUpdates TargetStore::gcs_target_updates_after(const std::string& track_
 }
 
 std::uint64_t TargetStore::prepare_task_targets(const std::string& requested_track_id,
-                                                const std::vector<plane::common::GcsTarget>& target_history) {
+                                                const std::vector<plane::common::GcsTarget>& target_history,
+                                                std::optional<std::uint64_t> queued_start_revision) {
     struct AcceptedTargetLog {
         plane::common::GcsTarget target;
         std::size_t history_size = 0;
@@ -169,12 +170,15 @@ std::uint64_t TargetStore::prepare_task_targets(const std::string& requested_tra
     std::vector<std::string> warnings;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        start_revision = gcs_target_revision_;
+        start_revision = queued_start_revision ? std::min(*queued_start_revision, gcs_target_revision_)
+                                               : gcs_target_revision_;
         if (!running_ || target_history.empty()) {
             return start_revision;
         }
         const auto now = plane::core::now_ms();
         const auto received_time = std::chrono::system_clock::now();
+        std::unordered_map<std::string, std::vector<plane::common::GcsTarget>> valid_batches;
+        std::vector<std::string> track_order;
         std::unordered_map<std::string, std::int64_t> batch_latest_timestamp;
         accepted.reserve(target_history.size());
         for (const auto& target : target_history) {
@@ -196,26 +200,53 @@ std::uint64_t TargetStore::prepare_task_targets(const std::string& requested_tra
                     target.trackId, target.timestamp_ms, batch_it->second, geo_text(target.geoPos)));
                 continue;
             }
-            auto& history = gcs_history_[target.trackId];
             if (batch_it == batch_latest_timestamp.end()) {
-                // 本次任务随带的新历史时间轴替换该航迹任务前残留缓存，避免历史时间戳被旧缓存阻塞。
-                history.clear();
+                track_order.push_back(target.trackId);
             }
             batch_latest_timestamp[target.trackId] = target.timestamp_ms;
-            auto& state = receptions_[target.trackId];
-            state.received_ms = now;
-            state.received_time = received_time;
-            gcs_latest_[target.trackId] = target;
-            const std::uint64_t revision = ++gcs_target_revision_;
-            history.push_back(TargetHistoryItem{target, revision, now});
-            const std::size_t max_history =
-                config_.midcourse_target_history_size > 0
-                    ? static_cast<std::size_t>(config_.midcourse_target_history_size)
-                    : 1;
-            if (history.size() > max_history) {
-                history.pop_front();
+            valid_batches[target.trackId].push_back(target);
+        }
+
+        const std::size_t max_history =
+            config_.midcourse_target_history_size > 0
+                ? static_cast<std::size_t>(config_.midcourse_target_history_size)
+                : 1;
+        for (const auto& track_id : track_order) {
+            const auto& batch = valid_batches[track_id];
+            auto& history = gcs_history_[track_id];
+            std::vector<TargetHistoryItem> newer_live_items;
+            if (queued_start_revision.has_value()) {
+                const std::int64_t batch_last_ts = batch.back().timestamp_ms;
+                for (const auto& item : history) {
+                    if (item.revision > *queued_start_revision && item.target.timestamp_ms > batch_last_ts) {
+                        newer_live_items.push_back(item);
+                    }
+                }
             }
-            accepted.push_back(AcceptedTargetLog{target, history.size(), revision});
+            // 用本次任务预置历史替换任务前旧缓存，同时合并任务入队后新到达的更新实时帧。
+            history.clear();
+            for (const auto& target : batch) {
+                const std::uint64_t revision = ++gcs_target_revision_;
+                history.push_back(TargetHistoryItem{target, revision, now});
+                if (history.size() > max_history) {
+                    history.pop_front();
+                }
+                accepted.push_back(AcceptedTargetLog{target, history.size(), revision});
+            }
+            for (const auto& live_item : newer_live_items) {
+                history.push_back(live_item);
+                if (history.size() > max_history) {
+                    history.pop_front();
+                }
+            }
+            if (!history.empty()) {
+                gcs_latest_[track_id] = history.back().target;
+            }
+            if (newer_live_items.empty()) {
+                auto& state = receptions_[track_id];
+                state.received_ms = now;
+                state.received_time = received_time;
+            }
         }
     }
     if (!accepted.empty()) {

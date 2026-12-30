@@ -164,7 +164,17 @@ void TaskExecutionEngine::launch_tree_locked(std::uint64_t execution_id, BT::Tre
     tick_thread_ = std::thread([this]() { tick_loop(); });
 }
 
+std::optional<std::uint64_t> TaskExecutionEngine::snapshot_target_revision() const {
+    return target_store_.gcs_target_revision();
+}
+
 bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common::TaskInfo& task, std::string& error) {
+    return start_with_target_revision(execution_id, task, std::nullopt, error);
+}
+
+bool TaskExecutionEngine::start_with_target_revision(std::uint64_t execution_id, const plane::common::TaskInfo& task,
+                                                     std::optional<std::uint64_t> queued_target_revision,
+                                                     std::string& error) {
     if (task.taskCode != plane::common::TaskCode::AntiUav) {
         error = "不支持的任务类型";
         return false;
@@ -206,7 +216,7 @@ bool TaskExecutionEngine::start(std::uint64_t execution_id, const plane::common:
     task_context_.taskId = task.taskId;
     task_context_.targetTrackId = task.targetTrackId;
     task_context_.targetHistoryStartRevision =
-        target_store_.prepare_task_targets(task.targetTrackId, task.targetHistory);
+        target_store_.prepare_task_targets(task.targetTrackId, task.targetHistory, queued_target_revision);
     task_context_.activeHandoverSignal = config_.midcourse_handover_signal;
     task_context_.attackAttempt = 1;
     command_context_.takeoffHeight_m = static_cast<float>(system_param_.current().safeHeight_m);

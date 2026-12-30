@@ -93,7 +93,7 @@ Radar UDP :7790 ── gcs_sim ──┘
 
 ### 3.1 控制边界
 
-- **单执行槽、最新优先与急停第一优先级通路**：任意时刻只允许一个 `Task` 或独立 `Command` 执行；新控制请求由 `Task Scheduler` 先中止当前执行再启动最新内容。`CommunicationModule` 为 `StopMotor`/`Disarm` 设立独立紧急接收队列与专用 `emergency_worker_` 线程，绕过主 `worker_` 可能阻塞在慢清理中的头阻塞；`TaskScheduler` 在获取 `dispatch_mutex_` 前无锁递增 `emergency_epoch_` 并调用 `TaskExecutionEngineApi::cancel_cleanup()` 即时打断高速缓减速、PX4 末制导 `Stop` 等待及在途飞控异步 RPC，旧普通请求见 `emergency_epoch_` 变化放弃启动；`TaskExecutionEngine` 按 `AbortMode`（`Normal` / `HoldNonOffboard` / `RcSmoothTakeover` / `Takeover` / `Emergency`）统一收口清理策略——`Emergency` 零等待跳过缓减速、`Hold`、PX4 `Stop` 4 s 确认（仅尽力非阻塞发 1 次 `TUNNEL Stop`）及 E2E `fsync` 刷盘（延迟至下次正常停止或析构落盘），`HoldNonOffboard` 在 `TaskInfo(Stop)`、新任务替换及地理围栏超限时对空中/起飞态非 `Offboard` 动作调用 `FlightControlApi::hold_on_cleanup()` 主动切 `Hold`，`RcSmoothTakeover` 在此基础上同步启用自检恢复上锁并保留模式开关硬接管优先权（清理期间硬接管由 `end_control` 返回 `false` 让位给 `on_manual_takeover`）；`StopMotorNode` / `DisarmNode` 与 `FlightControlModule::allow_outgoing_message()` 穿透控制门控直达飞控。`SelfCheck` 仅占用空闲调度槽，基础指令与自检优先级规则见 [`SPEC.md#41-控制模型`](SPEC.md#41-控制模型) 与 [`SPEC.md#42-基础指令`](SPEC.md#42-基础指令)。
+- **单执行槽、最新优先与急停第一优先级通路**：任意时刻只允许一个 `Task` 或独立 `Command` 执行；新控制请求由 `Task Scheduler` 内部单条异步工作线程 `dispatch_worker_` 先中止当前执行再启动最新内容。`CommunicationModule` 由单 `worker_` 线程负责收发、去重、周期状态上报与即时 `Ack`（普通 `TaskInfo`/非急停 `Command` 校验去重后先 `send_ack` 再发布事件；急停 `StopMotor`/`Disarm` 先发布事件触发无锁打断与置顶入队再 `send_ack`）；`TaskScheduler` 的 `EventBus` 回调微秒级非阻塞入队（受叶子锁 `queue_mutex_` 保护，维护急停队列 `emergency_queue_`、待停止槽 `pending_stop_` 与最新普通控制槽 `pending_normal_`，不阻塞通信线程的状态上报与 `Ack`）。收到 `StopMotor`/`Disarm` 时，`TaskScheduler` 在入队前无锁递增 `emergency_epoch_` 并调用 `TaskExecutionEngineApi::cancel_cleanup()` 即时打断高速缓减速、PX4 末制导 `Stop` 等待及在途飞控异步 RPC，同时在 `queue_mutex_` 内更新急停序号/时间栅栏并原子清空所有早于急停的挂起普通控制（对被抢占 `SelfCheck` 补发拒绝结果），杜绝急停后旧指令复活；`TaskExecutionEngine` 按 `AbortMode`（`Normal` / `HoldNonOffboard` / `RcSmoothTakeover` / `Takeover` / `Emergency`）统一收口清理策略——`Emergency` 零等待跳过缓减速、`Hold`、PX4 `Stop` 4 s 确认（仅尽力非阻塞发 1 次 `TUNNEL Stop`）及 E2E `fsync` 刷盘（延迟至下次正常停止或析构落盘），`HoldNonOffboard` 在 `TaskInfo(Stop)`、新任务替换及地理围栏超限时对空中/起飞态非 `Offboard` 动作调用 `FlightControlApi::hold_on_cleanup()` 主动切 `Hold`，`RcSmoothTakeover` 在此基础上同步启用自检恢复上锁并保留模式开关硬接管优先权（清理期间硬接管由 `end_control` 返回 `false` 让位给 `on_manual_takeover`）；`StopMotorNode` / `DisarmNode` 与 `FlightControlModule::allow_outgoing_message()` 穿透控制门控直达飞控。`SelfCheck` 仅占用空闲调度槽，基础指令与自检优先级规则见 [`SPEC.md#41-控制模型`](SPEC.md#41-控制模型) 与 [`SPEC.md#42-基础指令`](SPEC.md#42-基础指令)。
 - **调度与执行分离**：`Task Scheduler` 不创建 BehaviorTree，也不直接调用 PX4；`Task Execution Engine` 在行为树节点内同步调用 `Flight Control`、`State` 和 `Camera Control` 能力。地理围栏纯策略状态机 `Geofence` 封装于 `src/task/geofence.h`（无外部依赖，预留后续扩展其他围栏类型），由 `Task Scheduler` 在中断现行控制前调用 `TaskExecutionEngineApi::allow_task_start` / `allow_command_start` 执行启动门控，并由 `TaskExecutionEngine::tick_loop()` 每拍在 `tree_.tickOnce()` 之前统一评估，超限时直接中止整棵行为树并经 `finish()` / `cleanup_control_for()` 执行受控切 `Hold`（非 Offboard 空中模式显式调用 `hold()`，PX4 末制导 `Stop` 超时仍严格遵守禁止强切 `Hold` 红线）并透传 `TaskEngineResult::geofence_triggered` 上报 `geofence_triggered` 告警。
 - **高速受控缓减速收敛边界**：机载受控缓减速仅在退出 `Offboard` 路径生效，统一收敛至 `FlightControlModule::clear_offboard_impl()` 调用 `run_smooth_brake()`（纯算法封装于 `src/flight_control/smooth_brake.h`），在调用线程以 `20 Hz` 独占直发纯 `VelocityNedYaw` 双边钳位斜坡（暂停 `offboard_loop()` 避免旧设定值覆写），经 `control_cv_` 休眠并支持人工接管与 `TaskScheduler` 在锁前通过 `cancel_cleanup()` / `abort_smooth_brake()` 无锁即时打断 `StopMotor`/`Disarm` 急停；`hold()` 与 `hold_on_cleanup()` 直接下发 `Hold` 交由飞控原生平滑处理。
 - **MAVSDK 连接身份**：连接 UDP `14580`～`14589` 或兼容仿真端口 `14280`～`14289` 时以 MAVSDK `GroundStation` 身份发送 GCS 心跳；串口及其他 UDP 端口以 `CompanionComputer` 身份接入。
@@ -221,13 +221,13 @@ Radar UDP :7790 ── gcs_sim ──┘
    飞控连接建立后后台读取并缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、
    `MPC_ACC_HOR_MAX` 四项 PX4 参数（断连立即失效，重连后台重读）。末制导 MAVLink `TUNNEL` 状态缓存
    同时绑定**飞控连接代次 + 本机单调时钟**，重连后旧代次状态立即失效。
-3. **Communication**：Zenoh 接收有界队列容量 `communication.rx_queue_max = 1024`（满淘汰最旧）；
+3. **Communication**：由单 `worker_` 线程统一处理 Zenoh 收发、信封解码、会话去重、周期状态上报与即时 `Ack`。Zenoh 接收有界队列容量 `communication.rx_queue_max = 1024`（满淘汰最旧）；
    `Alert` 发送有界队列容量 `kAlertQueueLimit = 256`（`init` 阶段即通过 `EventBus::ScopedSubscription` 订阅飞控诊断事件，满淘汰最旧并记
    中文告警；**通信工作线程在队列锁外调用底层发送**，避免递归入队与飞控回调阻塞网络 I/O；`stop` 时先在锁外退订事件并关闭
    入队入口、清空队列）；可靠发送在途等待表 `pending_` 上限 `kPendingLimit = 256`（超出淘汰最旧等待项）。
    同一通信会话指令去重有界队列：飞行控制（`TaskInfo`／`Command`）保留最近 `1024`
-   条，离散 `PodCommand` 保留最近 `1024` 条。`ZenohTransport` 将 `Session` 封装为不可变共享快照并在所有 Rust FFI
-   回调入口设置异常防火墙；停机时在 `worker` 线程 `join` 后**先释放 `queryable`，再关闭 Zenoh `Session`**。
+   条，离散 `PodCommand` 保留最近 `1024` 条。普通 `TaskInfo`/非急停 `Command` 校验去重后立即 `send_ack` 再发布事件，急停 `StopMotor`/`Disarm` 先发布事件再 `send_ack`。`ZenohTransport` 将 `Session` 封装为不可变共享快照并在所有 Rust FFI
+   回调入口设置异常防火墙；停机时在 `worker_` 线程 `join` 后**先释放 `queryable`，再关闭 Zenoh `Session`**。
 4. **Camera Control & PodDriver**：每条吊舱传输链路由 `1` 条专用 Standalone Asio（`plane::asio`）I/O
    线程串行处理异步接收、超时发送与重连，收到字节经 `set_rx_notify` 立即唤醒 `CameraControlModule`
    工作线程解码，状态快照由独立 `std::shared_mutex` 保护。`CameraControlModule` 仅对 `SetRate`／`ZeroPitch`／`ZeroYaw`／`SetAngles`
@@ -241,11 +241,11 @@ Radar UDP :7790 ── gcs_sim ──┘
 5. **PodFrameForwarder**：使用独立工作线程与容量 `128` 的有界队列；链路拥塞或打开／发送失败时丢旧保新、
    每 `1 s` 重连恢复、按 `5 s` 限频记录中文日志（恢复时记录一次），串口单帧写入超时 `500 ms`，全程不阻塞
    `Camera` 工作线程。
-6. **Target Management & Task Execution / EventBus**：`TargetStore` 接受有效目标时在锁内原子更新最新值、
+6. **Target Management & Task Scheduler / Execution / EventBus**：`TargetStore` 接受有效目标时在锁内原子更新最新值、
    航迹历史（每航迹容量 `[midcourse].target_history_size` 为 `5～30`，跨任务持久保留）、单调接收时间与
    墙钟接收时间，并递增全局 `revision`（重复／乱序不递增，由 `TargetStoreApi::gcs_target_updates_after` 按快照提取本次任务有效帧）；
-   独立可唤醒监测线程仅在存在目标需求时运行，不等待 BehaviorTree、MAVSDK 或算法锁。`Task Execution Engine` 在成功创建 `AntiUav` 树后、
-   启动执行线程前通过 `TargetStoreApi::prepare_task_targets` 在单次锁内原子记录起始 `revision` 快照并导入 `TaskInfo(Start)` 随带的有效 `targetHistory`（对应航迹首帧有效预置历史重置该航迹任务前历史窗口并逐帧递增 `revision`），随后通过 `TargetStoreApi::set_required_gcs_target` 声明目标需求（`nullopt` 取消、空串自动、非空指定航迹；
+   独立可唤醒监测线程仅在存在目标需求时运行，不等待 BehaviorTree、MAVSDK 或算法锁。`TaskScheduler` 内部维护唯一异步派发线程 `dispatch_worker_` 与受叶子锁 `queue_mutex_` 保护的语义槽位（`emergency_queue_`、`pending_stop_`、`pending_normal_`），`EventBus` 控制回调微秒级入队并立即返回（`TaskInfo(Start)` 入队瞬间同步快照 `TargetStore` 版本），`dispatch_worker_` 外层包裹异常防火墙并支持 `stop()` 时前置 `engine_->cancel_cleanup()` 毫秒级收敛退出。`Task Execution Engine` 在成功创建 `AntiUav` 树后、
+   启动执行线程前通过 `TargetStoreApi::prepare_task_targets` 在单次锁内原子记录起始 `revision` 快照并导入 `TaskInfo(Start)` 随带的有效 `targetHistory`（存在任务入队快照版本时保留其后新到达的更新实时帧并与预置历史按时间戳升序合并，不覆盖最新时间戳），随后通过 `TargetStoreApi::set_required_gcs_target` 声明目标需求（`nullopt` 取消、空串自动、非空指定航迹；
    自动锁定后调用 `lock_required_gcs_target` 收敛航迹且不重开已取消需求），**停止、替换、接管、失败、完成或退出时取消目标需求必须先于执行线程
    `join`**。`EventBus` 发布同步执行轻量回调，模块统一通过 `subscribe_scoped()` 持有 `EventBus::ScopedSubscription` 并在**释放自身业务锁后**执行退订（退订自动等待跨线程在途回调排空，并识别同线程自退订避免自死锁）；**结果与诊断回调不得获取用于派发或等待执行线程 `join` 的锁，
    也不反查飞控或执行阻塞 I/O**；任务开始事件在启动执行前生成，终态按 `execution_id` 唯一认领一次。

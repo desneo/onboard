@@ -30,9 +30,11 @@ class TargetStoreApi {
     virtual GcsTargetUpdates gcs_target_updates_after(const std::string& track_id,
                                                       std::uint64_t after_revision) const = 0;
     /// 原子记录本次任务起始目标版本，并在非空时导入随 TaskInfo(Start) 下发的预置目标历史。
-    /// 返回导入前的全局 revision，使导入的有效帧均满足 revision > 返回值。
-    virtual std::uint64_t prepare_task_targets(const std::string& requested_track_id,
-                                               const std::vector<plane::common::GcsTarget>& target_history) = 0;
+    /// 若提供 queued_start_revision（任务入队瞬间快照版本），则保留其后新到达的实时目标帧并与预置历史按时间戳升序合并。
+    /// 返回任务起始前的全局 revision，使导入的有效帧与排队期新到达实时帧均满足 revision > 返回值。
+    virtual std::uint64_t prepare_task_targets(
+        const std::string& requested_track_id, const std::vector<plane::common::GcsTarget>& target_history,
+        std::optional<std::uint64_t> queued_start_revision = std::nullopt) = 0;
 
     /// nullopt 取消目标需求；空字符串表示自动选择，非空字符串指定航迹。
     virtual void set_required_gcs_target(std::optional<std::string> track_id) = 0;

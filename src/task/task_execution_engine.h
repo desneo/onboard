@@ -51,7 +51,11 @@ class TaskExecutionEngine final : public plane::core::IModule,
 
     bool allow_task_start(const plane::common::TaskInfo& task, std::string& reason) const override;
     bool allow_command_start(const plane::common::Command& command, std::string& reason) const override;
+    std::optional<std::uint64_t> snapshot_target_revision() const override;
     bool start(std::uint64_t execution_id, const plane::common::TaskInfo& task, std::string& error) override;
+    bool start_with_target_revision(std::uint64_t execution_id, const plane::common::TaskInfo& task,
+                                    std::optional<std::uint64_t> queued_target_revision,
+                                    std::string& error) override;
     bool start_command(std::uint64_t execution_id, const plane::common::Command& command,
                        std::string& error) override;
     bool abort(bool acknowledge_takeover = false) override;

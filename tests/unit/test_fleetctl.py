@@ -1521,9 +1521,13 @@ class FleetCtlTest(unittest.TestCase):
             "[info] 末制导状态变化: ready=true ready_msg=0x0F "
             "ready_msg翻译=[目标已识别] state=NotStarted"
         ))
+        self.assertTrue(fleetctl.terminal_guidance_ready(
+            "[info] 末制导状态变化: ready=false ready_msg=0x08 "
+            "ready_msg翻译=[目标未识别，飞机未解锁，高度条件未满足，遥控器打击开关已就绪] state=NotStarted"
+        ))
         self.assertFalse(fleetctl.terminal_guidance_ready(
-            "[info] 末制导状态变化: ready=false ready_msg=0x07 "
-            "ready_msg翻译=[高度条件已满足] state=NotStarted"
+            "[info] 末制导状态变化: ready=true ready_msg=0x0F "
+            "ready_msg翻译=[目标已识别] state=Striking"
         ))
         self.assertFalse(fleetctl.terminal_guidance_ready(
             "[info] 末制导状态变化: ready=true state=NotStarted"
@@ -1604,7 +1608,7 @@ class FleetCtlTest(unittest.TestCase):
                 "末制导 Start 已首次下发",
                 "任务吊舱自动锁定状态已确认: pod_model=aisheng-d65 enabled=true",
                 "末制导已进入打击状态: state=Striking",
-                "末制导 Stop 已下发，开始清理自动控制",
+                "末制导 Stop 已下发，等待飞控复位至 NotStarted",
                 "任务请求吊舱自动锁定状态: pod_model=aisheng-d65 enabled=false",
                 "任务吊舱自动锁定状态已确认: pod_model=aisheng-d65 enabled=false",
             ))
@@ -1674,7 +1678,7 @@ class FleetCtlTest(unittest.TestCase):
             "AntiUav 任务已创建: taskId=user-task targetTrackId=target\n"
             "中制导会话启动\n中制导初始化完成: trackId=target history_size=30\n"
             "中制导算法 MidcourseAlgorithm::update 输出: 返回值=true "
-            "output={cmd={mode=Velocity value=VelocityAccelerationCommand{}}} error=\n"
+            "output={command={mode=Velocity value=VelocityCommand{}}} error=\n"
             "中制导算法首次增量量测更新\n"
         ) + self.midcourse_update_logs()
         failure = (
@@ -2079,14 +2083,12 @@ class FleetCtlTest(unittest.TestCase):
                 fleetctl.check_sitl_jielian_mount_pitch(jielian_config, 45.0, reuse_remote, aircraft_ids=(2,))
             self.assertIn("generated/aircraft_*/rocket_jielian_a2416a/manifest.json", reuse_remote.run.call_args.args[1])
 
-            # 2 号机交班夹具使用 rootfs_2、PX4_SIM_INSTANCE=1 与 bridge_2.log
+            # 2 号机交班夹具复用 PX4 原生末制导（不启停 dyt_tg_sim），停止时采集 bridge_2.log
             fixture_remote = Mock()
             fixture_remote.run.side_effect = [
                 Mock(stdout=""),  # mkdir
-                Mock(stdout="geo_32_217857_119_105878\n/assets\n12345\n"),  # discovery (existing radar)
-                Mock(stdout=""),  # px4-dyt_tg_sim start
+                Mock(stdout="geo_31_992094_118_672531\n/assets\n12345\n"),  # discovery (existing radar)
                 Mock(stdout=""),  # stop scenario control
-                Mock(stdout=""),  # px4-dyt_tg_sim stop
                 Mock(stdout=""),  # radar log
                 Mock(stdout="bridge2"),  # bridge_2.log
             ]
@@ -2094,14 +2096,10 @@ class FleetCtlTest(unittest.TestCase):
                 jielian_config, fixture_remote, "run-uav2", aircraft_id=2
             )
             self.assertEqual(fixture.aircraft_id, 2)
-            start_script = fixture_remote.run.call_args_list[2].args[1]
-            self.assertIn("rootfs_2", start_script)
-            self.assertIn("PX4_SIM_INSTANCE=1", start_script)
             fleetctl.stop_sitl_handover_fixture(jielian_config, fixture, fixture_remote, Path(directory))
-            stop_script = fixture_remote.run.call_args_list[4].args[1]
-            bridge_script = fixture_remote.run.call_args_list[6].args[1]
-            self.assertIn("rootfs_2", stop_script)
-            self.assertIn("PX4_SIM_INSTANCE=1", stop_script)
+            executed_commands = [call.args[1] for call in fixture_remote.run.call_args_list]
+            self.assertFalse(any("dyt_tg_sim" in cmd for cmd in executed_commands))
+            bridge_script = fixture_remote.run.call_args_list[4].args[1]
             self.assertIn("bridge_2.log", bridge_script)
 
 

@@ -22,7 +22,7 @@ namespace {
 using namespace plane;
 using Clock = std::chrono::steady_clock;
 
-void require(bool condition, const char* detail) {
+void require(bool condition, const std::string& detail) {
     if (!condition) {
         throw std::runtime_error(detail);
     }
@@ -231,6 +231,7 @@ void task_scheduler_reports_takeover_once() {
         task.taskAction = common::TaskAction::Start;
         bus.publish(communication::events::kTaskInfoReceived, communication::ReceivedControl<common::TaskInfo>{
                                                                task, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待任务派发空闲超时: " + id);
     };
     auto send_command = [&](const std::string& id, Clock::time_point received_at) {
         common::Command command;
@@ -238,6 +239,7 @@ void task_scheduler_reports_takeover_once() {
         command.type = common::CommandType::Route;
         bus.publish(communication::events::kCommandReceived, communication::ReceivedControl<common::Command>{
                                                               command, received_at});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待指令派发空闲超时: " + id);
     };
     auto takeover = [&](std::uint64_t execution_id, const std::string& mode, const std::string& previous) {
         bus.publish(flight_control::events::kManualTakeover,
@@ -324,6 +326,7 @@ void task_scheduler_arbitrates_self_check() {
         request.taskAction = common::TaskAction::Start;
         bus.publish(communication::events::kTaskInfoReceived,
                     communication::ReceivedControl<common::TaskInfo>{request, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待任务派发空闲超时: " + id);
     };
     auto send_command = [&](const std::string& id, CommandType type) {
         common::Command request;
@@ -331,6 +334,7 @@ void task_scheduler_arbitrates_self_check() {
         request.type = type;
         bus.publish(communication::events::kCommandReceived,
                     communication::ReceivedControl<common::Command>{request, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待指令派发空闲超时: " + id);
     };
     auto finish = [&](std::uint64_t id, TaskStatus status, const std::string& detail = {}) {
         bus.publish(task::events::kEngineResult, task::TaskEngineResult{id, status, detail});
@@ -447,6 +451,7 @@ void task_scheduler_reports_task_failure_once() {
         const common::TaskInfo request{task_id, common::TaskCode::AntiUav, "target", common::TaskAction::Start};
         bus.publish(communication::events::kTaskInfoReceived,
                     communication::ReceivedControl<common::TaskInfo>{request, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待任务派发空闲超时: " + task_id);
     };
 
     send_task("task-failed");
@@ -494,6 +499,7 @@ void task_scheduler_reports_complete_lifecycles() {
         const common::TaskInfo request{id, common::TaskCode::AntiUav, "target-1", action};
         bus.publish(communication::events::kTaskInfoReceived,
                     communication::ReceivedControl<common::TaskInfo>{request, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待任务派发空闲超时: " + id);
     };
     auto send_command = [&](const std::string& id, CommandType type) {
         common::Command command;
@@ -501,6 +507,7 @@ void task_scheduler_reports_complete_lifecycles() {
         command.type = type;
         bus.publish(communication::events::kCommandReceived,
                     communication::ReceivedControl<common::Command>{command, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待指令派发空闲超时: " + id);
     };
     auto finish = [&](std::uint64_t execution, TaskStatus status, const std::string& detail = {}) {
         bus.publish(task::events::kEngineResult, task::TaskEngineResult{execution, status, detail});
@@ -571,6 +578,7 @@ void task_scheduler_handles_synchronous_results_and_abort_races() {
         const common::TaskInfo request{id, common::TaskCode::AntiUav, "target-1", action};
         bus.publish(communication::events::kTaskInfoReceived,
                     communication::ReceivedControl<common::TaskInfo>{request, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待任务派发空闲超时: " + id);
     };
     engine.task_start_hook = [&](std::uint64_t id) { finish(id, TaskStatus::Completed); };
     send_task("task-immediate");
@@ -583,6 +591,7 @@ void task_scheduler_handles_synchronous_results_and_abort_races() {
     command.type = CommandType::Arm;
     bus.publish(communication::events::kCommandReceived,
                 communication::ReceivedControl<common::Command>{command, Clock::now()});
+    require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待同步指令派发空闲超时");
     engine.command_start_hook = {};
     expect_lifecycle(communication, false, "command-immediate", "Failed", "同步执行结果");
 
@@ -629,6 +638,7 @@ void task_scheduler_flushes_terminal_summaries() {
                 bus.publish(communication::events::kCommandReceived,
                             communication::ReceivedControl<common::Command>{request, Clock::now()});
             }
+            require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待刷盘测试派发空闲超时: " + id);
             const auto flushes_before = logs.flush_count();
             const task::TaskEngineResult result{engine.starts.back(), outcome.value, "结束摘要即时刷新测试",
                                                 kind == "task" ? "AntiUav" : "cmd-test", "测试节点"};
@@ -658,17 +668,22 @@ void task_scheduler_cancels_cleanup_on_emergency_commands() {
     scheduler.set_communication(communication);
     require(scheduler.start(), "任务调度器启动失败");
 
-    auto send_cmd = [&](const std::string& id, common::CommandType type, Clock::time_point ts = Clock::now()) {
+    auto send_cmd = [&](const std::string& id, common::CommandType type, Clock::time_point ts = Clock::now(),
+                        bool wait_idle = true) {
         common::Command cmd;
         cmd.commandId = id;
         cmd.type = type;
         bus.publish(communication::events::kCommandReceived,
                     communication::ReceivedControl<common::Command>{cmd, ts});
+        if (wait_idle) {
+            require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待指令派发空闲超时: " + id);
+        }
     };
     auto send_task = [&](const std::string& id, common::TaskAction action) {
         const common::TaskInfo task{id, common::TaskCode::AntiUav, "target-1", action};
         bus.publish(communication::events::kTaskInfoReceived,
                     communication::ReceivedControl<common::TaskInfo>{task, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待任务派发空闲超时: " + id);
     };
 
     // 1) 普通指令与任务映射准确的 AbortMode
@@ -725,13 +740,12 @@ void task_scheduler_cancels_cleanup_on_emergency_commands() {
         unblock_abort = true;
         race_cv.notify_all();
     };
-    std::thread normal_thread([&]() { send_cmd("cmd-hover-preempted", common::CommandType::Hover); });
+    send_cmd("cmd-hover-preempted", common::CommandType::Hover, Clock::now(), false);
     {
         std::unique_lock<std::mutex> lock(race_mutex);
         race_cv.wait(lock, [&]() { return entered_abort; });
     }
     send_cmd("cmd-stop-motor-preempt", common::CommandType::StopMotor);
-    normal_thread.join();
     engine.cancel_cleanup_hook = {};
     require(engine.commands.back() == common::CommandType::StopMotor,
             "被紧急指令打断的普通指令必须放弃启动，最终生效必须为 StopMotor");
@@ -751,6 +765,7 @@ void task_scheduler_handles_rc_smooth_takeover_and_races() {
         const common::TaskInfo task{id, common::TaskCode::AntiUav, "target-1", common::TaskAction::Start};
         bus.publish(communication::events::kTaskInfoReceived,
                     communication::ReceivedControl<common::TaskInfo>{task, ts});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待任务派发空闲超时: " + id);
     };
     auto send_cmd = [&](const std::string& id, common::CommandType type, Clock::time_point ts = Clock::now()) {
         common::Command cmd;
@@ -758,6 +773,7 @@ void task_scheduler_handles_rc_smooth_takeover_and_races() {
         cmd.type = type;
         bus.publish(communication::events::kCommandReceived,
                     communication::ReceivedControl<common::Command>{cmd, ts});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "等待指令派发空闲超时: " + id);
     };
     auto send_rc_takeover = [&](const std::string& mode, std::uint16_t pwm = 1000,
                                 Clock::time_point ts = Clock::now()) {

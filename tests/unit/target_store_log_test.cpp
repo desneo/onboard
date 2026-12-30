@@ -372,6 +372,47 @@ void test_prepare_task_targets() {
                     updates.history.back().timestamp_ms == 10500,
                 "target_history_size 小于预置帧数时应保留最新 N 帧");
     }
+
+    // T1: 无 targetHistory 改目标时，使用入队快照 queued_start_revision 保留排队清理期间到达的全部实时帧。
+    {
+        Fixture fixture;
+        fixture.send(300000, "T3", 500);  // 任务前旧缓存
+        const std::uint64_t queued_rev = fixture.store.gcs_target_revision();
+        fixture.send(301000, "T3", 1000);
+        fixture.send(301500, "T3", 1500);
+        fixture.send(302000, "T3", 2000);
+        const std::uint64_t start_rev = fixture.store.prepare_task_targets("T3", {}, queued_rev);
+        require(start_rev == queued_rev, "空 targetHistory 使用 queued_start_revision 时应返回入队快照版本");
+        const auto updates = fixture.store.gcs_target_updates_after("T3", start_rev);
+        require(updates.history.size() == 3 && updates.history.front().timestamp_ms == 1000 &&
+                    updates.history.back().timestamp_ms == 2000 && updates.last_received_ms == 302000,
+                "排队清理期间到达的 3 帧实时目标未完整保留");
+    }
+
+    // T2: 带 targetHistory 改目标时，按时间戳严格升序合并排队期更新实时帧，绝不清空新帧或使 gcs_latest_ 倒流。
+    {
+        Fixture fixture;
+        fixture.send(400000, "T4", 50);  // 任务前旧缓存，应被预置历史清除
+        const std::uint64_t queued_rev = fixture.store.gcs_target_revision();
+        fixture.send(401000, "T4", 300);  // 排队期实时帧 1
+        fixture.send(401500, "T4", 400);  // 排队期实时帧 2
+        test_now_ms = 402000;
+        const std::vector<plane::common::GcsTarget> batch = {
+            plane::common::GcsTarget{"T4", {31.1, 121.1, 20.0F, 90.0F}, 100},
+            plane::common::GcsTarget{"T4", {31.2, 121.2, 20.0F, 90.0F}, 200},
+        };
+        const std::uint64_t start_rev = fixture.store.prepare_task_targets("T4", batch, queued_rev);
+        const auto updates = fixture.store.gcs_target_updates_after("T4", start_rev);
+        require(updates.history.size() == 4 && updates.history[0].timestamp_ms == 100 &&
+                    updates.history[1].timestamp_ms == 200 && updates.history[2].timestamp_ms == 300 &&
+                    updates.history[3].timestamp_ms == 400,
+                "预置历史与排队期实时帧未按时间戳升序合并");
+        plane::common::GcsTarget latest;
+        require(fixture.store.gcs_target("T4", latest) && latest.timestamp_ms == 400,
+                "合并后 gcs_latest_ 不得时间倒流");
+        require(fixture.store.gcs_target_last_received_ms("T4") == 401500 && updates.last_received_ms == 401500,
+                "合并后接收时间应保留最新实时帧真实接收时刻");
+    }
 }
 
 }  // namespace

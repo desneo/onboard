@@ -321,7 +321,7 @@ pgrep -a -x plane
 - `--radar-cache-frames <n>` / `--radar-cache-timeout-ms <ms>`：启用雷达 UDP 并下发 `--anti-uav` 时，先本地缓存满 `n`（`1`～`20`）帧经友机过滤的 `confirmed` 航迹（开战前不转发），满帧后随 `TaskInfo.targetHistory` 原子下发并持续转发后续实时 `GcsTarget`（等待超时默认 `30000` ms）。
 - `--listen-seconds <s>`：指令或任务发送后的额外监听秒数（`0` 表示持续运行）。
 
-### 中末制导自动化验收与 PX4 末制导模拟
+### 中末制导自动化验收
 
 按 `tests/fleet.ini` 在仿真主机 `192.168.1.56` 启动 PX4 SITL 后，可通过 `fleetctl.py` 部署到 `uav1`（`192.168.1.100:/home/firefly/plane`）执行验收（报告默认输出至 `/tmp/onboard_logs/fleet/<run_id>/`，可通过全局选项 `--log-dir <路径>` 覆盖）：
 
@@ -329,20 +329,11 @@ pgrep -a -x plane
 # 指定目标航迹验证中制导初始化、增量更新与停止清理
 python3 tools/fleetctl.py test-midcourse --count 1 --target-track-id <track_id>
 
-# 场景 02 自动靶机 + PX4 末制导模拟全链路交班与清理验收
+# 场景 02 自动靶机 + PX4 原生末制导（strike_mode_tyfw）全链路交班与清理验收
 python3 tools/fleetctl.py test-midcourse --count 1 --sitl-auto-target
 
 # 人工发令联合验收（旁路观测 GCS 自动启用 --no-radar-udp，不接管用户雷达与发令）
 python3 tools/fleetctl.py test-midcourse --count 1 --manual-task
-```
-
-在 `192.168.1.56` 的 PX4 SITL 控制台可启动 `dyt_tg_sim` 切换末制导模拟场景：
-
-```bash
-dyt_tg_sim start -m striking        # 正常进入并维持末制导打击
-dyt_tg_sim start -m failed          # 飞控上报末制导打击失败
-dyt_tg_sim start -m start_timeout   # 启动确认超时
-dyt_tg_sim start -m status_timeout  # Striking 运行期状态更新超时
 ```
 
 完整测试场景与验收标准见 [`docs/TESTING.md`](docs/TESTING.md) 与 [`docs/TESTING.md#8-中末制导验收`](docs/TESTING.md#8-中末制导验收)，跨端报文与末制导协议见 [`../common/docs/groundstation-onboard-flow.md`](../common/docs/groundstation-onboard-flow.md) 与 [`../common/docs/onboard-px4-terminal-guidance.md`](../common/docs/onboard-px4-terminal-guidance.md)。

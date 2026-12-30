@@ -1,5 +1,6 @@
 #include "task/task_scheduler.h"
 
+#include <exception>
 #include <utility>
 
 #include <magic_enum/magic_enum.hpp>
@@ -8,6 +9,16 @@
 #include "communication/communication_events.h"
 
 namespace plane::task {
+
+namespace {
+
+constexpr std::size_t kEmergencyQueueLimit = 64;
+
+bool is_emergency_command(plane::common::CommandType type) {
+    return type == plane::common::CommandType::Disarm || type == plane::common::CommandType::StopMotor;
+}
+
+}  // namespace
 
 TaskScheduler::TaskScheduler(plane::core::EventBus& event_bus, const plane::core::AppConfig& config,
                              TaskExecutionEngineApi* engine)
@@ -27,11 +38,16 @@ bool TaskScheduler::start() {
     using ReceivedTask = ReceivedControl<plane::common::TaskInfo>;
     using ReceivedCommand = ReceivedControl<plane::common::Command>;
     {
-        std::lock_guard<std::mutex> lock(dispatch_mutex_);
+        std::lock_guard<std::mutex> lock(queue_mutex_);
         if (running_) {
             return true;
         }
         running_ = true;
+        dispatch_busy_ = false;
+        emergency_queue_.clear();
+        pending_stop_.reset();
+        pending_normal_.reset();
+        dispatch_worker_ = std::thread([this]() { dispatch_worker_loop(); });
     }
     if (subscriptions_.empty()) {
         subscriptions_.push_back(event_bus_.subscribe_scoped<ReceivedTask>(
@@ -59,17 +75,26 @@ void TaskScheduler::stop() {
     if (engine_ != nullptr) {
         engine_->cancel_cleanup();
     }
+    std::thread worker;
     {
-        std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+        std::lock_guard<std::mutex> lock(queue_mutex_);
         running_ = false;
-        std::lock_guard<std::mutex> lock(mutex_);
-        clear_control_locked();
+        emergency_queue_.clear();
+        pending_stop_.reset();
+        pending_normal_.reset();
+        worker = std::move(dispatch_worker_);
+    }
+    queue_cv_.notify_all();
+    queue_idle_cv_.notify_all();
+    if (worker.joinable()) {
+        worker.join();
     }
     // 必须在释放内部互斥锁后退订，排空在途 EventBus 回调并防止 AB-BA 死锁。
     subscriptions_.clear();
     {
         std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
         std::lock_guard<std::mutex> lock(mutex_);
+        clear_control_locked();
         communication_ = nullptr;
     }
 }
@@ -85,10 +110,23 @@ plane::common::TaskState TaskScheduler::current_task_state() const {
     return task_state_;
 }
 
+bool TaskScheduler::wait_idle_for(std::chrono::milliseconds timeout) const {
+    std::unique_lock<std::mutex> lock(queue_mutex_);
+    return queue_idle_cv_.wait_for(lock, timeout, [this]() {
+        return !dispatch_busy_ && emergency_queue_.empty() && !pending_stop_.has_value() &&
+               !pending_normal_.has_value();
+    });
+}
+
 bool TaskScheduler::prepare_control(ControlTime received_at, const std::string& interruption,
                                     TaskExecutionEngineApi::AbortMode mode) {
     const bool emergency = mode == TaskExecutionEngineApi::AbortMode::Emergency;
-    if (!running_ || (!emergency && received_at <= last_takeover_finished_at_)) {
+    bool running = false;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        running = running_;
+    }
+    if (!running || (!emergency && received_at <= last_takeover_finished_at_)) {
         return false;
     }
     std::uint64_t previous_execution;
@@ -164,8 +202,9 @@ void TaskScheduler::report_finished(ControlSnapshot snapshot, plane::common::Tas
         if (self_check) {
             reason = status == TaskStatus::Completed ? "已确认解锁并恢复上锁" : "自检执行失败，未确认恢复上锁";
         } else {
-            reason = status == TaskStatus::Completed ? "执行完成" :
-                     status == TaskStatus::Aborted ? "执行已中止" : "执行失败，未提供详情";
+            reason = status == TaskStatus::Completed ? "执行完成"
+                     : status == TaskStatus::Aborted ? "执行已中止"
+                                                     : "执行失败，未提供详情";
         }
     }
     std::string detail = task ? "任务结束：taskId=" + snapshot.task_state.taskId + " taskCode=" + snapshot.type
@@ -175,7 +214,7 @@ void TaskScheduler::report_finished(ControlSnapshot snapshot, plane::common::Tas
     if (!snapshot.current_node.empty()) detail += " currentNode=" + snapshot.current_node;
     detail += "，" + reason;
     SPDLOG_INFO("{}", detail);
-    // 结束摘要需要立即可见，不等待普通日志的定时刷新。
+    // 任务/指令结束摘要与告警按规范须立即刷盘。
     if (auto logger = spdlog::default_logger()) {
         logger->flush();
     }
@@ -188,8 +227,8 @@ void TaskScheduler::report_finished(ControlSnapshot snapshot, plane::common::Tas
     } else if (self_check) {
         report_self_check_result({snapshot.command_id, status == TaskStatus::Completed, reason});
     } else if (status == TaskStatus::Failed) {
-        const std::string failure = "指令执行失败：commandId=" + snapshot.command_id + " type=" + snapshot.type +
-                                    "，" + reason;
+        const std::string failure =
+            "指令执行失败：commandId=" + snapshot.command_id + " type=" + snapshot.type + "，" + reason;
         report_error(failure);
         send_alert(failure);
     }
@@ -204,9 +243,258 @@ void TaskScheduler::report_rejected_command(const plane::common::Command& comman
     send_alert(detail, "command_finished");
 }
 
+void TaskScheduler::notify_dropped_pending_normal(const QueuedNormal& dropped, const std::string& reason,
+                                                  bool aborted_by_stop) {
+    if (const auto* queued_task = std::get_if<QueuedTask>(&dropped)) {
+        const std::string type(magic_enum::enum_name(queued_task->task.taskCode));
+        const auto status = aborted_by_stop ? plane::common::TaskStatus::Aborted : plane::common::TaskStatus::Failed;
+        const std::string prefix = aborted_by_stop ? "任务结束：" : "任务未开始：";
+        const std::string detail = prefix + "taskId=" + queued_task->task.taskId + " taskCode=" + type +
+                                   " status=" + std::string(magic_enum::enum_name(status)) + "，" + reason;
+        if (aborted_by_stop) {
+            SPDLOG_INFO("{}", detail);
+        } else {
+            SPDLOG_WARN("{}", detail);
+        }
+        send_alert(detail, "task_finished");
+        plane::common::TaskState state;
+        state.taskId = queued_task->task.taskId;
+        state.status = status;
+        report_task_state(state);
+        return;
+    }
+    const auto& queued_cmd = std::get<QueuedCommand>(dropped);
+    SPDLOG_WARN("排队指令已取消: commandId={} type={} reason={}", queued_cmd.command.commandId,
+                magic_enum::enum_name(queued_cmd.command.type), reason);
+    report_rejected_command(queued_cmd.command, reason);
+}
+
 void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTime received_at) {
+    std::optional<std::uint64_t> target_start_revision;
+    if (task.taskAction == plane::common::TaskAction::Start && engine_ != nullptr) {
+        // 在接收线程与 GcsTarget 严格同序快照目标版本，防止排队期间新到达实时帧被跳过或清空。
+        target_start_revision = engine_->snapshot_target_revision();
+    }
+
+    std::optional<QueuedNormal> dropped;
+    std::string dropped_reason;
+    bool dropped_by_stop = false;
+    bool ignored_by_emergency = false;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_) {
+            return;
+        }
+        if (received_at < last_emergency_at_) {
+            ignored_by_emergency = true;
+        } else if (task.taskAction == plane::common::TaskAction::Stop) {
+            if (pending_normal_.has_value()) {
+                if (const auto* queued_task = std::get_if<QueuedTask>(&*pending_normal_);
+                    queued_task != nullptr && queued_task->task.taskAction == plane::common::TaskAction::Start &&
+                    queued_task->task.taskId == task.taskId) {
+                    dropped = std::move(pending_normal_);
+                    pending_normal_.reset();
+                    dropped_reason = "收到任务停止请求";
+                    dropped_by_stop = true;
+                }
+            }
+            if (!dropped_by_stop) {
+                const std::uint64_t seq = ++next_enqueue_seq_;
+                pending_stop_ = QueuedTask{task, received_at, seq, std::nullopt};
+                queue_cv_.notify_one();
+            }
+        } else {
+            if (pending_normal_.has_value()) {
+                dropped = std::move(pending_normal_);
+                dropped_reason = "排队期间被新任务替换（taskId=" + task.taskId + "）";
+            }
+            const std::uint64_t seq = ++next_enqueue_seq_;
+            pending_normal_ = QueuedTask{task, received_at, seq, target_start_revision};
+            queue_cv_.notify_one();
+        }
+    }
+
+    if (ignored_by_emergency) {
+        SPDLOG_WARN("忽略早于紧急指令（StopMotor/Disarm）收到的任务: taskId={}", task.taskId);
+        if (task.taskAction == plane::common::TaskAction::Start) {
+            const std::string type(magic_enum::enum_name(task.taskCode));
+            send_alert("任务未开始：taskId=" + task.taskId + " taskCode=" + type +
+                           " status=Failed，被紧急指令抢占，任务未启动",
+                       "task_finished");
+            plane::common::TaskState state;
+            state.taskId = task.taskId;
+            state.status = plane::common::TaskStatus::Failed;
+            report_task_state(state);
+        }
+        return;
+    }
+    if (dropped.has_value()) {
+        notify_dropped_pending_normal(*dropped, dropped_reason, dropped_by_stop);
+        if (dropped_by_stop) {
+            SPDLOG_INFO("任务中止: taskId={}", task.taskId);
+        }
+    }
+}
+
+void TaskScheduler::on_command(const plane::common::Command& command, ControlTime received_at) {
+    const bool priority = is_emergency_command(command.type);
+    if (priority) {
+        emergency_epoch_.fetch_add(1, std::memory_order_acq_rel);
+        if (engine_ != nullptr) {
+            // StopMotor/Disarm 在全场景下具有第一优先级：入队前无锁即时打断在途慢清理。
+            engine_->cancel_cleanup();
+        }
+    }
+
+    std::optional<QueuedNormal> dropped;
+    std::string dropped_reason;
+    bool rejected_by_emergency = false;
+    bool rejected_self_check_busy = false;
+    bool dropped_oldest_emergency = false;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_) {
+            return;
+        }
+        if (priority) {
+            const std::uint64_t seq = ++next_enqueue_seq_;
+            last_emergency_seq_ = seq;
+            if (received_at > last_emergency_at_) {
+                last_emergency_at_ = received_at;
+            }
+            if (pending_stop_.has_value() &&
+                (pending_stop_->enqueue_seq < last_emergency_seq_ || pending_stop_->received_at < last_emergency_at_)) {
+                pending_stop_.reset();
+            }
+            if (pending_normal_.has_value()) {
+                const auto [normal_seq, normal_time] = std::visit(
+                    [](const auto& item) { return std::make_pair(item.enqueue_seq, item.received_at); },
+                    *pending_normal_);
+                if (normal_seq < last_emergency_seq_ || normal_time < last_emergency_at_) {
+                    dropped = std::move(pending_normal_);
+                    pending_normal_.reset();
+                    dropped_reason = "被紧急指令（" + std::string(magic_enum::enum_name(command.type)) + "）抢占";
+                }
+            }
+            if (emergency_queue_.size() >= kEmergencyQueueLimit) {
+                emergency_queue_.pop_front();
+                dropped_oldest_emergency = true;
+            }
+            emergency_queue_.push_back(QueuedCommand{command, received_at, seq});
+            queue_cv_.notify_one();
+        } else if (received_at < last_emergency_at_) {
+            rejected_by_emergency = true;
+        } else if (command.type == plane::common::CommandType::SelfCheck && pending_normal_.has_value()) {
+            rejected_self_check_busy = true;
+        } else {
+            if (pending_normal_.has_value()) {
+                dropped = std::move(pending_normal_);
+                dropped_reason = "排队期间被新指令替换（commandId=" + command.commandId + " type=" +
+                                 std::string(magic_enum::enum_name(command.type)) + "）";
+            }
+            const std::uint64_t seq = ++next_enqueue_seq_;
+            pending_normal_ = QueuedCommand{command, received_at, seq};
+            queue_cv_.notify_one();
+        }
+    }
+
+    if (dropped_oldest_emergency) {
+        SPDLOG_WARN("任务调度器紧急指令队列已满，丢弃最旧紧急指令");
+    }
+    if (rejected_by_emergency) {
+        SPDLOG_WARN("忽略早于紧急指令（StopMotor/Disarm）收到的指令: commandId={} type={}", command.commandId,
+                    magic_enum::enum_name(command.type));
+        report_rejected_command(command, "被紧急指令抢占，指令未执行");
+        return;
+    }
+    if (rejected_self_check_busy) {
+        report_rejected_command(command, "飞机正在执行任务或指令，无法开始自检");
+        return;
+    }
+    if (dropped.has_value()) {
+        notify_dropped_pending_normal(*dropped, dropped_reason, false);
+    }
+}
+
+void TaskScheduler::dispatch_worker_loop() {
+    while (true) {
+        std::optional<QueuedCommand> emergency_item;
+        std::optional<QueuedTask> stop_item;
+        std::optional<QueuedNormal> normal_item;
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            queue_cv_.wait(lock, [this]() {
+                return !running_ || !emergency_queue_.empty() || pending_stop_.has_value() ||
+                       pending_normal_.has_value();
+            });
+            if (!running_) {
+                dispatch_busy_ = false;
+                queue_idle_cv_.notify_all();
+                break;
+            }
+            if (!emergency_queue_.empty()) {
+                emergency_item = std::move(emergency_queue_.front());
+                emergency_queue_.pop_front();
+            } else if (pending_stop_.has_value()) {
+                stop_item = std::move(pending_stop_);
+                pending_stop_.reset();
+            } else if (pending_normal_.has_value()) {
+                normal_item = std::move(pending_normal_);
+                pending_normal_.reset();
+            } else {
+                continue;
+            }
+            dispatch_busy_ = true;
+        }
+
+        try {
+            if (emergency_item.has_value()) {
+                handle_command_dispatch(emergency_item->command, emergency_item->received_at,
+                                        emergency_item->enqueue_seq);
+            } else if (stop_item.has_value()) {
+                handle_task_info_dispatch(stop_item->task, stop_item->received_at, stop_item->enqueue_seq,
+                                          stop_item->target_start_revision);
+            } else if (normal_item.has_value()) {
+                if (const auto* queued_task = std::get_if<QueuedTask>(&*normal_item)) {
+                    handle_task_info_dispatch(queued_task->task, queued_task->received_at, queued_task->enqueue_seq,
+                                              queued_task->target_start_revision);
+                } else {
+                    const auto& queued_cmd = std::get<QueuedCommand>(*normal_item);
+                    handle_command_dispatch(queued_cmd.command, queued_cmd.received_at, queued_cmd.enqueue_seq);
+                }
+            }
+        } catch (const std::exception& e) {
+            report_error(std::string("任务调度派发异常: ") + e.what());
+        } catch (...) {
+            report_error("任务调度派发异常: 未知异常");
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            dispatch_busy_ = false;
+            if (emergency_queue_.empty() && !pending_stop_.has_value() && !pending_normal_.has_value()) {
+                queue_idle_cv_.notify_all();
+            }
+        }
+    }
+}
+
+void TaskScheduler::handle_task_info_dispatch(const plane::common::TaskInfo& task, ControlTime received_at,
+                                              std::uint64_t enqueue_seq,
+                                              std::optional<std::uint64_t> target_start_revision) {
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
-    if (!running_) {
+    ControlTime last_emergency = ControlTime::min();
+    std::uint64_t last_emergency_seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_) {
+            return;
+        }
+        last_emergency = last_emergency_at_;
+        last_emergency_seq = last_emergency_seq_;
+    }
+    if (enqueue_seq < last_emergency_seq || received_at < last_emergency) {
+        SPDLOG_WARN("忽略早于紧急指令（StopMotor/Disarm）收到的任务: taskId={}", task.taskId);
         return;
     }
     {
@@ -278,9 +566,10 @@ void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTim
     }
     // 引擎可在 start 返回前同步发布结果，开始事件必须先入队。
     send_alert("开始执行任务：taskId=" + task.taskId + " taskCode=" + type +
-                   (task.targetTrackId.empty() ? "" : " targetTrackId=" + task.targetTrackId), "task_started");
+                   (task.targetTrackId.empty() ? "" : " targetTrackId=" + task.targetTrackId),
+               "task_started");
     std::string error;
-    if (engine_ != nullptr && engine_->start(execution_id, task, error)) {
+    if (engine_ != nullptr && engine_->start_with_target_revision(execution_id, task, target_start_revision, error)) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (execution_id_ == execution_id) {
             task_state_.status = plane::common::TaskStatus::InProgress;
@@ -294,20 +583,31 @@ void TaskScheduler::on_task_info(const plane::common::TaskInfo& task, ControlTim
     report_error(detail);
 }
 
-void TaskScheduler::on_command(const plane::common::Command& command, ControlTime received_at) {
+void TaskScheduler::handle_command_dispatch(const plane::common::Command& command, ControlTime received_at,
+                                            std::uint64_t enqueue_seq) {
     using plane::common::CommandType;
-    const bool priority = command.type == CommandType::Disarm || command.type == CommandType::StopMotor;
-    if (priority) {
-        emergency_epoch_.fetch_add(1, std::memory_order_acq_rel);
-        if (engine_ != nullptr) {
-            // StopMotor/Disarm 在全场景下具有第一优先级：获取 dispatch_mutex_ 前无锁打断在途清理。
-            engine_->cancel_cleanup();
-        }
-    }
+    const bool priority = is_emergency_command(command.type);
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
-    if (!running_) return;
+    ControlTime last_emergency = ControlTime::min();
+    std::uint64_t last_emergency_seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_) {
+            return;
+        }
+        last_emergency = last_emergency_at_;
+        last_emergency_seq = last_emergency_seq_;
+    }
     const std::uint64_t epoch = emergency_epoch_.load(std::memory_order_acquire);
     const bool self_check = command.type == CommandType::SelfCheck;
+    if (!priority && (enqueue_seq < last_emergency_seq || received_at < last_emergency)) {
+        SPDLOG_WARN("忽略早于紧急指令（StopMotor/Disarm）收到的指令: commandId={} type={}", command.commandId,
+                    magic_enum::enum_name(command.type));
+        if (self_check) {
+            report_rejected_command(command, "被紧急指令抢占，自检未开始");
+        }
+        return;
+    }
     ControlKind current;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -326,6 +626,9 @@ void TaskScheduler::on_command(const plane::common::Command& command, ControlTim
     }
     if (!priority && received_at <= last_takeover_finished_at_) {
         SPDLOG_WARN("忽略接管清理完成前收到的指令: commandId={}", command.commandId);
+        if (self_check) {
+            report_rejected_command(command, "飞控接管清理中，无法开始自检");
+        }
         return;
     }
     std::string geofence_reason;
@@ -382,7 +685,10 @@ void TaskScheduler::on_command(const plane::common::Command& command, ControlTim
 
 void TaskScheduler::on_manual_takeover(const plane::flight_control::ManualTakeoverEvent& event) {
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
-    if (!running_) return;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_) return;
+    }
     ControlSnapshot snapshot;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -408,8 +714,11 @@ void TaskScheduler::on_manual_takeover(const plane::flight_control::ManualTakeov
 
 void TaskScheduler::on_rc_smooth_takeover(const plane::flight_control::RcSmoothTakeoverEvent& event) {
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
-    if (!running_) {
-        return;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_) {
+            return;
+        }
     }
     if (event.triggered_at != ControlTime{} && event.triggered_at <= last_takeover_finished_at_) {
         SPDLOG_INFO("忽略接管清理完成前触发的遥控器平滑接管事件: channel={} pwm_us={}", event.channel, event.pwm_us);

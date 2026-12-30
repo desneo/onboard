@@ -231,6 +231,13 @@ if(BUILD_TESTING)
   add_test(NAME agent_info COMMAND agent_info_test)
   set_tests_properties(agent_info PROPERTIES TIMEOUT 45)
 
+  add_executable(communication_async_dispatch_test tests/unit/communication_async_dispatch_test.cpp)
+  target_compile_options(communication_async_dispatch_test PRIVATE ${PLANE_WARNING_FLAGS})
+  target_link_libraries(communication_async_dispatch_test PRIVATE
+    plane_comm plane_task plane_protocol plane::deps plane::magic_enum spdlog::spdlog)
+  add_test(NAME communication_async_dispatch COMMAND communication_async_dispatch_test)
+  set_tests_properties(communication_async_dispatch PROPERTIES TIMEOUT 45)
+
   add_executable(zenoh_liveliness_test tests/unit/zenoh_liveliness_test.cpp)
   target_compile_options(zenoh_liveliness_test PRIVATE -Wall -Wextra)
   target_link_libraries(zenoh_liveliness_test PRIVATE plane_protocol)

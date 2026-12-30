@@ -233,7 +233,10 @@ class FakeTargetStore final : public target::TargetStoreApi {
     std::optional<std::int64_t> gcs_target_last_received_ms(const std::string&) const override { return std::nullopt; }
     std::uint64_t gcs_target_revision() const override { return 0; }
     target::GcsTargetUpdates gcs_target_updates_after(const std::string&, std::uint64_t) const override { return {}; }
-    std::uint64_t prepare_task_targets(const std::string&, const std::vector<common::GcsTarget>&) override { return 0; }
+    std::uint64_t prepare_task_targets(const std::string&, const std::vector<common::GcsTarget>&,
+                                       std::optional<std::uint64_t>) override {
+        return 0;
+    }
     void set_required_gcs_target(std::optional<std::string>) override {}
     void lock_required_gcs_target(const std::string&) override {}
 };
@@ -456,6 +459,7 @@ void test_engine_and_scheduler_integration() {
         common::TaskInfo t{id, common::TaskCode::AntiUav, "", common::TaskAction::Start};
         bus.publish(communication::events::kTaskInfoReceived,
                     communication::ReceivedControl<common::TaskInfo>{t, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "调度器等待任务派发空闲超时: " + id);
     };
     auto send_cmd = [&](const std::string& id, common::CommandType type, float takeoff_h = 20.0F,
                         std::vector<common::GeoPoint> wps = {}) {
@@ -466,6 +470,7 @@ void test_engine_and_scheduler_integration() {
         c.waypoints = std::move(wps);
         bus.publish(communication::events::kCommandReceived,
                     communication::ReceivedControl<common::Command>{c, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "调度器等待指令派发空闲超时: " + id);
     };
 
     // 1. AntiUav 在 100 m 启动 -> 飞控切 Offboard -> 爬升至 255 m -> 立即中止并切 Hold/清 Offboard，不触发二次尾追

@@ -80,7 +80,7 @@ python3 tools/fleetctl.py test-midcourse --count 1 --target-track-id <track_id>
 python3 tools/fleetctl.py test-midcourse --count 1 --sitl-auto-target
 ```
 
-该模式调用场景正式的 `radar_manager.py` 和 `target_manager.py` 按 2.1 节默认约定启动唯一 `xiaobianfu` 靶机（速度 `10 m/s`），将雷达航迹发往板端 GCS `192.168.1.100:7790`，并启动 PX4 `dyt_tg_sim striking`。
+该模式调用场景正式的 `radar_manager.py` 和 `target_manager.py` 按 2.1 节默认约定启动唯一 `xiaobianfu` 靶机（速度 `10 m/s`），将雷达航迹发往板端 GCS `192.168.1.100:7790`，并直接复用场景 02 默认运行的 PX4 原生末制导模块 `strike_mode_tyfw`。
 工具在本次部署副本中显式确保 `midcourse.enter_on_handover` 为 `true`，按当前 `midcourse.handover_signal` 核对交班证据，实际下发 `AntiUav` 并逐项核对：
 有效算法类型、初始化、Offboard、平台式吊舱角度控制、自动锁定请求与状态确认、PX4 交班、`Start`、`Striking` 持续运行、Task Stop、`Stop`、解锁请求与状态确认；任一环节缺失都不得报告通过。
 
@@ -473,18 +473,7 @@ LD_LIBRARY_PATH=/home/firefly/plane/lib ./midcourse_controller_log_test
   首次状态或 `ready/ready_msg/state` 任一字段变化时翻译 `ready_msg` 低四位记录日志，位 `2`（高度条件位）为 `0` 和 `1` 时均附带当前连接最新 `geoPos.height`（无有效位置遥测记 `"不可用"`，机载不复算高度条件）；核对 PX4 `DYT_TG_STAT_HZ` 默认 `20 Hz`（范围 `10～50 Hz`），状态桥仅在新 uORB 样本到达时发送，停发 uORB 后机载必须触发状态更新超时。
   Task Stop、任务替换、异常或断连退出时严格按序执行：① `Stop` 每 `50 ms` 重发，直至满 `200 ms` 或收到首次 `Stop` 后新发布的 `NotStarted`（清理前缓存的 `NotStarted` 不得提前结束重试，清理前已为 `NotStarted` 且无中间状态变化时须发满 `200 ms` 覆盖在途 `Start`；断连重连不复用旧连接缓存） → ② 仅本会话曾触发任务自动锁定时发送 `UnlockTarget`（未触发、独立 Command 或自检禁发） → ③ 执行 Offboard 清理并切 `Hold`（人工接管执行相同的 `Stop`、导引头清理与设定值清理，但保留飞控实际模式）。
 
-真实末制导算法不可用时，在 `192.168.1.56` 的 PX4 SITL 控制台每次停止上一模拟实例后分别执行：
-
-```bash
-dyt_tg_sim start -m striking
-dyt_tg_sim start -m failed
-dyt_tg_sim start -m start_timeout
-dyt_tg_sim start -m status_timeout
-```
-
-`striking` 验证进入打击后持续运行并由 Task Stop 清理，`failed` 验证飞控失败，`start_timeout` 验证 `200 ms` 启动超时，
-`status_timeout` 验证 `1000 ms` 状态更新超时；模拟模块进入 `Striking` 后以 `100 Hz` 接管交班前最后一帧姿态设定值，
-不发送模式切换命令，也不进入实机启动配置。板端验收只有在用户确认 SITL 已启动后才允许发送控制；网络、权限或仿真环境缺失时必须明确报告阻塞。
+场景 02 SITL 默认自启 PX4 原生末制导模块 `strike_mode_tyfw`，用于验证真实中末制导交班、进入 `Striking` 与 `Task Stop` 清理；飞控上报 `Failed`、`200 ms` 启动确认超时与 `1000 ms` 状态更新超时等异常分支由机载单元测试（`terminal_guidance_node_test`、`anti_uav_reattack_test`）覆盖。板端验收只有在确认 SITL 已启动后才允许发送控制；网络、权限或仿真环境缺失时必须明确报告阻塞。
 报告保存在 `/tmp/onboard_logs/fleet/<run_id>/midcourse-report.json`，并保留各阶段 GCS 和机载原始日志。
 
 ### 8.1 端到端（E2E）分支验收

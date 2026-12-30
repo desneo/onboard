@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "model/message.h"
@@ -32,7 +33,16 @@ class TaskExecutionEngineApi {
         return true;
     }
 
+    /// 返回当前已接受 GCS 目标的全局版本快照；未接入目标存储的替身返回 nullopt。
+    virtual std::optional<std::uint64_t> snapshot_target_revision() const { return std::nullopt; }
+
     virtual bool start(std::uint64_t execution_id, const plane::common::TaskInfo& task, std::string& error) = 0;
+
+    /// 以任务入队瞬间快照的目标版本启动任务（默认转发至 start）。
+    virtual bool start_with_target_revision(std::uint64_t execution_id, const plane::common::TaskInfo& task,
+                                            std::optional<std::uint64_t>, std::string& error) {
+        return start(execution_id, task, error);
+    }
 
     /// 启动基础指令行为树；成功表示指令已被接受并开始执行。
     virtual bool start_command(std::uint64_t execution_id, const plane::common::Command& command,

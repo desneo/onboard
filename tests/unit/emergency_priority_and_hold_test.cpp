@@ -263,7 +263,10 @@ class FakeTargetStore final : public target::TargetStoreApi {
     std::optional<std::int64_t> gcs_target_last_received_ms(const std::string&) const override { return std::nullopt; }
     std::uint64_t gcs_target_revision() const override { return 0; }
     target::GcsTargetUpdates gcs_target_updates_after(const std::string&, std::uint64_t) const override { return {}; }
-    std::uint64_t prepare_task_targets(const std::string&, const std::vector<common::GcsTarget>&) override { return 0; }
+    std::uint64_t prepare_task_targets(const std::string&, const std::vector<common::GcsTarget>&,
+                                       std::optional<std::uint64_t>) override {
+        return 0;
+    }
     void set_required_gcs_target(std::optional<std::string>) override {}
     void lock_required_gcs_target(const std::string&) override {}
 };
@@ -327,17 +330,23 @@ void test_emergency_preempts_px4_terminal_without_4s_wait() {
     scheduler.set_communication(comm);
     require(engine.start() && scheduler.start(), "引擎与调度器启动失败");
 
-    auto send_task = [&](const std::string& id, common::TaskAction action) {
+    auto send_task = [&](const std::string& id, common::TaskAction action, bool wait_idle = true) {
         common::TaskInfo t{id, common::TaskCode::AntiUav, "target-1", action};
         bus.publish(communication::events::kTaskInfoReceived,
                     communication::ReceivedControl<common::TaskInfo>{t, Clock::now()});
+        if (wait_idle) {
+            require(scheduler.wait_idle_for(std::chrono::seconds(2)), "调度器等待任务派发空闲超时: " + id);
+        }
     };
-    auto send_cmd = [&](const std::string& id, common::CommandType type) {
+    auto send_cmd = [&](const std::string& id, common::CommandType type, bool wait_idle = true) {
         common::Command c;
         c.commandId = id;
         c.type = type;
         bus.publish(communication::events::kCommandReceived,
                     communication::ReceivedControl<common::Command>{c, Clock::now()});
+        if (wait_idle) {
+            require(scheduler.wait_idle_for(std::chrono::seconds(2)), "调度器等待指令派发空闲超时: " + id);
+        }
     };
 
     // 1) 直接在 midcourse_px4_terminal Striking 态下发 StopMotor：绝不能阻塞 4000 ms
@@ -370,13 +379,12 @@ void test_emergency_preempts_px4_terminal_without_4s_wait() {
     // 2) 并发场景：TaskInfo(Stop) 已进入 4000 ms PX4 Stop 等待，此时并发发 Disarm 必须立即唤醒打断并上锁
     send_task("px4-strike-2", common::TaskAction::Start);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    std::thread stop_thread([&]() { send_task("px4-strike-2", common::TaskAction::Stop); });
+    send_task("px4-strike-2", common::TaskAction::Stop, false);
     require(fc.wait_until([&]() { return fc.stop_terminal_calls >= 2; }, 500), "TaskInfo(Stop) 未进入末制导 Stop 等待");
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
     const auto t1 = Clock::now();
     send_cmd("emerg-disarm-2", common::CommandType::Disarm);
-    stop_thread.join();
     require(fc.wait_until([&]() { return fc.disarm_calls == 1; }, 500), "Disarm 未能及时打断在途 Stop 等待并下发");
     const auto elapsed2_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t1).count();
     require(elapsed2_ms < 400,
@@ -412,6 +420,7 @@ void test_non_offboard_hold_on_replace_stop_and_geofence() {
         common::TaskInfo t{id, common::TaskCode::AntiUav, "target-1", action};
         bus.publish(communication::events::kTaskInfoReceived,
                     communication::ReceivedControl<common::TaskInfo>{t, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "调度器等待任务派发空闲超时: " + id);
     };
     auto send_cmd = [&](const std::string& id, common::CommandType type, std::vector<common::GeoPoint> wps = {}) {
         common::Command c;
@@ -420,6 +429,7 @@ void test_non_offboard_hold_on_replace_stop_and_geofence() {
         c.waypoints = std::move(wps);
         bus.publish(communication::events::kCommandReceived,
                     communication::ReceivedControl<common::Command>{c, Clock::now()});
+        require(scheduler.wait_idle_for(std::chrono::seconds(2)), "调度器等待指令派发空闲超时: " + id);
     };
 
     // 1) Waypoint(Mission 阶段) 被 AntiUav 替换 -> 主动调用 hold_on_cleanup 切 Hold

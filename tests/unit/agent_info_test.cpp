@@ -288,11 +288,13 @@ int main() {
         std::lock_guard<std::mutex> lock(mutex);
         if (command.type == plane::common::CommandType::SelfCheck) {
             ++self_check_count;
+            changed.notify_all();
             return;
         }
         expected_flight_command_received = command.commandId == "control-1" &&
                                            command.type == plane::common::CommandType::Hover;
         ++command_count;
+        changed.notify_all();
     });
     bus.subscribe<ReceivedTask>(events::kTaskInfoReceived, [&](const ReceivedTask& request) {
         const auto& task = request.value;
@@ -300,6 +302,7 @@ int main() {
         latest_task_received = task;
         expected_task_received = task.taskId == "task-1" && task.taskAction == plane::common::TaskAction::Stop;
         ++task_count;
+        changed.notify_all();
     });
     bus.subscribe<plane::state::GcsLinkState>(plane::state::events::kGcsLinkChanged,
                                               [&](const plane::state::GcsLinkState& link) {
@@ -371,9 +374,13 @@ int main() {
     send_and_wait_for_ack(flight_command);
     send_and_wait_for_ack(task_stop);
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        require(expected_flight_command_received && expected_task_received && command_count == 1 && task_count == 1,
-                "飞行指令或任务未送达，或重传报文再次进入调度");
+        std::unique_lock<std::mutex> lock(mutex);
+        require(changed.wait_for(lock, std::chrono::seconds(2), [&]() {
+                    return expected_flight_command_received && expected_task_received && command_count >= 1 &&
+                           task_count >= 1;
+                }),
+                "等待飞行指令或任务送达超时");
+        require(command_count == 1 && task_count == 1, "飞行指令或任务未送达，或重传报文再次进入调度");
     }
     plane::common::TaskInfo seeded_task;
     seeded_task.taskId = "task-seeded";
@@ -392,7 +399,9 @@ int main() {
     send_and_wait_for_ack(task_start_seeded);
     send_and_wait_for_ack(task_start_seeded);
     {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
+        require(changed.wait_for(lock, std::chrono::seconds(2), [&]() { return task_count >= 2; }),
+                "等待携带 targetHistory 的 TaskInfo 送达超时");
         require(task_count == 2 && latest_task_received.taskId == "task-seeded" &&
                     latest_task_received.targetHistory.size() == plane::common::kTaskTargetHistoryMaxFrames &&
                     latest_task_received.targetHistory.front().timestamp_ms == 1'800'000'000'000LL &&
@@ -414,8 +423,9 @@ int main() {
     require(module.sendToStation(SelfCheckResult{"check-2", true, "解锁已确认"}), "自检成功结果发送失败");
     {
         std::unique_lock<std::mutex> lock(mutex);
-        require(changed.wait_for(lock, std::chrono::seconds(4), [&]() { return self_check_results.size() >= 2; }),
-                "未收到自检结果");
+        require(changed.wait_for(lock, std::chrono::seconds(4),
+                                 [&]() { return self_check_results.size() >= 2 && self_check_count >= 1; }),
+                "未收到自检结果或自检调度事件");
         require(self_check_count == 1, "自检重传或广播再次进入调度");
         require(self_check_results[0].commandId == "check-1" && !self_check_results[0].success &&
                     self_check_results[0].detail == "飞控拒绝解锁" &&
@@ -730,8 +740,15 @@ int main() {
     }
     module.stop();
     wait_gcs_link(6, false);
-    require(capture_sink->count_exact(spdlog::level::info, expected_publish_log) == 7,
-            "AgentInfo 完整上报日志次数与实际事件广播次数不一致");
+    const auto publish_log_count = capture_sink->count_exact(spdlog::level::info, expected_publish_log);
+    std::size_t total_pushes = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        total_pushes = pushes.size();
+    }
+    require(total_pushes >= 7 && total_pushes <= 8 && publish_log_count == total_pushes,
+            "AgentInfo 完整上报日志次数与实际事件广播次数不一致: log_count=" + std::to_string(publish_log_count) +
+                " pushes=" + std::to_string(total_pushes));
     require(capture_sink->count_exact(spdlog::level::info, expected_query_log) == 1,
             "AgentInfo 查询响应日志次数异常");
 

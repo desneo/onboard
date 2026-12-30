@@ -36,24 +36,6 @@ bool is_reliable(plane::common::MessageType type) {
     return type == plane::common::MessageType::Alert || type == plane::common::MessageType::Ack;
 }
 
-bool is_emergency_command_wire(const std::string& raw) {
-    if (raw.find("Command") == std::string::npos ||
-        (raw.find("StopMotor") == std::string::npos && raw.find("Disarm") == std::string::npos)) {
-        return false;
-    }
-    plane::common::Message envelope;
-    std::string error;
-    if (!decode_envelope(raw, envelope, error) || envelope.type != plane::common::MessageType::Command) {
-        return false;
-    }
-    plane::common::Command command;
-    if (!from_payload(envelope.payload, command, error)) {
-        return false;
-    }
-    return command.type == plane::common::CommandType::StopMotor ||
-           command.type == plane::common::CommandType::Disarm;
-}
-
 template <typename T>
 struct MessageTypeOf;
 
@@ -247,7 +229,6 @@ bool CommunicationModule::start() {
 
     running_ = true;
     worker_ = std::thread([this]() { worker_loop(); });
-    emergency_worker_ = std::thread([this]() { emergency_worker_loop(); });
     SPDLOG_INFO("通信模块已启动: plane_id={}", config_.plane_id);
     SPDLOG_INFO("模块启动完成: {}", name());
     return true;
@@ -256,7 +237,6 @@ bool CommunicationModule::start() {
 void CommunicationModule::stop() {
     diagnostic_sub_.reset();
     std::thread worker;
-    std::thread emergency_worker;
     {
         std::lock_guard<std::mutex> lock(rx_mutex_);
         accepting_alerts_ = false;
@@ -266,21 +246,13 @@ void CommunicationModule::stop() {
         running_ = false;
         worker = std::move(worker_);
     }
-    {
-        std::lock_guard<std::mutex> lock(emergency_mutex_);
-        emergency_worker = std::move(emergency_worker_);
-    }
     rx_cv_.notify_all();
-    emergency_cv_.notify_all();
     bool was_active = false;
     {
         std::lock_guard<std::mutex> lock(presence_mutex_);
         was_active = std::exchange(presence_active_, false);
         online_planes_.clear();
         online_stations_.clear();
-    }
-    if (emergency_worker.joinable()) {
-        emergency_worker.join();
     }
     if (worker.joinable()) {
         worker.join();
@@ -293,15 +265,8 @@ void CommunicationModule::stop() {
         std::lock_guard<std::mutex> lock(rx_mutex_);
         rx_queue_.clear();
     }
-    {
-        std::lock_guard<std::mutex> lock(emergency_mutex_);
-        emergency_rx_queue_.clear();
-    }
     recent_pod_commands_.clear();
-    {
-        std::lock_guard<std::mutex> lock(dedup_mutex_);
-        recent_flight_controls_.clear();
-    }
+    recent_flight_controls_.clear();
     std::lock_guard<std::mutex> lock(pending_mutex_);
     pending_.clear();
 }
@@ -343,20 +308,6 @@ plane::common::AgentInfo CommunicationModule::agent_info() const {
 
 void CommunicationModule::enqueue_wire(std::string raw, bool unicast) {
     const auto received_at = std::chrono::steady_clock::now();
-    if (is_emergency_command_wire(raw)) {
-        {
-            std::lock_guard<std::mutex> lock(emergency_mutex_);
-            const std::size_t limit =
-                config_.comm_rx_queue_max > 0 ? static_cast<std::size_t>(config_.comm_rx_queue_max) : 1;
-            if (!emergency_rx_queue_.empty() && emergency_rx_queue_.size() >= limit) {
-                emergency_rx_queue_.pop_front();
-                SPDLOG_WARN("紧急指令接收队列已满，丢弃最旧紧急指令");
-            }
-            emergency_rx_queue_.push_back({std::move(raw), unicast, received_at});
-        }
-        emergency_cv_.notify_one();
-        return;
-    }
     {
         std::lock_guard<std::mutex> lock(rx_mutex_);
         const std::size_t limit =
@@ -454,26 +405,6 @@ void CommunicationModule::on_station_liveliness(const std::string& key_expr, boo
         }
     }
     rx_cv_.notify_one();
-}
-
-void CommunicationModule::emergency_worker_loop() {
-    while (running_) {
-        std::deque<IncomingMessage> batch;
-        {
-            std::unique_lock<std::mutex> lock(emergency_mutex_);
-            emergency_cv_.wait(lock, [this]() { return !emergency_rx_queue_.empty() || !running_; });
-            if (!running_) {
-                break;
-            }
-            batch.swap(emergency_rx_queue_);
-        }
-        for (const auto& incoming : batch) {
-            if (!running_) {
-                break;
-            }
-            on_wire_message(incoming);
-        }
-    }
 }
 
 void CommunicationModule::worker_loop() {
@@ -600,7 +531,6 @@ void CommunicationModule::handle_pod_command(const plane::common::Message& envel
 
 bool CommunicationModule::remember_flight_control(const plane::common::Message& envelope) {
     const auto id = std::make_pair(envelope.senderId, envelope.messageId);
-    std::lock_guard<std::mutex> lock(dedup_mutex_);
     if (std::find(recent_flight_controls_.begin(), recent_flight_controls_.end(), id) != recent_flight_controls_.end()) {
         return false;
     }
@@ -633,11 +563,13 @@ void CommunicationModule::handle_envelope(const plane::common::Message& envelope
                 report_error("TaskInfo 解码失败: " + error);
                 return;
             }
-            if (remember_flight_control(envelope)) {
+            const bool accepted = remember_flight_control(envelope);
+            // Ack 仅确认收到并解码，须在事件发布前立即发出。
+            send_ack(envelope.messageId);
+            if (accepted) {
                 event_bus_.publish(events::kTaskInfoReceived,
                                    ReceivedControl<plane::common::TaskInfo>{std::move(value), incoming.received_at});
             }
-            send_ack(envelope.messageId);
             break;
         }
         case plane::common::MessageType::Command: {
@@ -653,11 +585,23 @@ void CommunicationModule::handle_envelope(const plane::common::Message& envelope
             if (value.type == plane::common::CommandType::SelfCheck && !incoming.unicast) {
                 return;
             }
-            if (remember_flight_control(envelope)) {
-                event_bus_.publish(events::kCommandReceived,
-                                   ReceivedControl<plane::common::Command>{std::move(value), incoming.received_at});
+            const bool accepted = remember_flight_control(envelope);
+            const bool emergency = value.type == plane::common::CommandType::StopMotor ||
+                                   value.type == plane::common::CommandType::Disarm;
+            if (emergency) {
+                // 急停保持最高优先级：先触发无锁打断与调度入队，再回发 Ack，避免网络发送拖慢急停。
+                if (accepted) {
+                    event_bus_.publish(events::kCommandReceived,
+                                       ReceivedControl<plane::common::Command>{std::move(value), incoming.received_at});
+                }
+                send_ack(envelope.messageId);
+            } else {
+                send_ack(envelope.messageId);
+                if (accepted) {
+                    event_bus_.publish(events::kCommandReceived,
+                                       ReceivedControl<plane::common::Command>{std::move(value), incoming.received_at});
+                }
             }
-            send_ack(envelope.messageId);
             break;
         }
         case plane::common::MessageType::SystemParam: {

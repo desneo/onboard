@@ -705,8 +705,8 @@ int main() {
                                                                      std::uint64_t) const override {
                 return {frames, plane::core::now_ms()};
             }
-            std::uint64_t prepare_task_targets(const std::string&,
-                                               const std::vector<plane::common::GcsTarget>&) override {
+            std::uint64_t prepare_task_targets(const std::string&, const std::vector<plane::common::GcsTarget>&,
+                                               std::optional<std::uint64_t>) override {
                 return 0;
             }
             void set_required_gcs_target(std::optional<std::string>) override {}
