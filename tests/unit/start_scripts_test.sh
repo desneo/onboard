@@ -109,3 +109,27 @@ rm -- "$timezone_check_file"
     INVOCATION_ID=test runplane_main --systemd "$test_runtime_dir" >/dev/null
 )
 [[ -e "$timezone_check_file" ]] || fail '--systemd 启动未检查时区'
+
+# 验证 plane_chrony_configure 与 plane_chrony_restore 的备份与回滚逻辑
+chrony_mock_dir="$test_dir/chrony"
+mkdir -p "$chrony_mock_dir/conf.d" "$chrony_mock_dir/dropin"
+printf '%s\n' 'pool ntp.ubuntu.com iburst' > "$chrony_mock_dir/chrony.conf"
+(
+    plane_chrony_conf="$chrony_mock_dir/chrony.conf"
+    plane_chrony_backup="$chrony_mock_dir/chrony.conf.plane-backup"
+    plane_chrony_gps_conf="$chrony_mock_dir/conf.d/plane-gps.conf"
+    plane_chrony_dropin="$chrony_mock_dir/dropin/plane-gps.conf"
+    plane_chrony_sock="$chrony_mock_dir/plane-gps.sock"
+    plane_chrony_restore
+    [[ "$(<"$plane_chrony_conf")" == 'pool ntp.ubuntu.com iburst' ]] || fail '未受管 chrony.conf 不应被 restore 修改'
+    cp -a "$plane_chrony_conf" "$plane_chrony_backup"
+    printf '%s\n' "$plane_chrony_marker" > "$plane_chrony_conf"
+    printf '%s\n' "$plane_chrony_marker" > "$plane_chrony_gps_conf"
+    printf '%s\n' "$plane_chrony_marker" > "$plane_chrony_dropin"
+    systemctl() { return 0; }
+    plane_chrony_restore
+    [[ ! -e "$plane_chrony_gps_conf" && ! -e "$plane_chrony_dropin" && ! -e "$plane_chrony_backup" ]] ||
+        fail 'plane_chrony_restore 未清理受管文件或备份'
+    [[ "$(<"$plane_chrony_conf")" == 'pool ntp.ubuntu.com iburst' ]] ||
+        fail 'plane_chrony_restore 未恢复原始 chrony.conf'
+)

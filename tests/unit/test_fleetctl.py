@@ -299,7 +299,32 @@ class FleetCtlTest(unittest.TestCase):
         self.assertEqual(config.board_arch, "aarch64")
         self.assertEqual(config.board_os_version, "22.04")
         self.assertEqual(config.apt_bootstrap_packages, ())
-        self.assertEqual(config.apt_packages, ("libzmq5",))
+        self.assertEqual(config.apt_packages, ("libzmq5", "chrony"))
+
+    def test_configure_gps_time_sync_chrony_reuses_runplane_single_source_without_ntp(self):
+        plane = fleetctl.load_config(fleetctl.DEFAULT_CONFIG).planes[0]
+        remote = Mock()
+        fleetctl.configure_gps_time_sync_chrony(plane, remote)
+        remote.run_sudo.assert_called_once()
+        script = remote.run_sudo.call_args.args[1]
+        self.assertIn("plane_chrony_configure --require firefly", script)
+        self.assertIn("refclock SOCK ${plane_chrony_sock} refid PGPS poll 1 filter 10", script)
+        self.assertIn("include ${plane_chrony_gps_conf}", script)
+        self.assertIn("makestep 0.5 3", script)
+        self.assertIn("rtcsync", script)
+        self.assertNotIn("pool.ntp.org", script)
+
+    def test_install_system_dependencies_only_configures_chrony_for_real_aircraft(self):
+        config = fleetctl.load_config(fleetctl.DEFAULT_CONFIG)
+        plane = config.planes[0]
+        remote = Mock()
+        with patch.object(fleetctl, "configure_apt_proxy"), \
+             patch.object(fleetctl, "missing_apt_packages", return_value=()), \
+             patch.object(fleetctl, "configure_gps_time_sync_chrony") as configure_chrony:
+            fleetctl.install_system_dependencies(config, plane, remote, configure_gps_chrony=False)
+            configure_chrony.assert_not_called()
+            fleetctl.install_system_dependencies(config, plane, remote, configure_gps_chrony=True)
+            configure_chrony.assert_called_once_with(plane, remote)
 
     def test_verify_command_requires_run_id(self):
         parser = fleetctl.build_parser()

@@ -23,6 +23,7 @@
 #include "core/event_bus.h"
 #include "core/module.h"
 #include "flight_control/async_wait.h"
+#include "flight_control/chrony_time_sync.h"
 #include "flight_control/flight_control_api.h"
 #include "flight_control/flight_control_diagnostics.h"
 #include "flight_control/flight_control_events.h"
@@ -170,7 +171,9 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     void request_motion_telemetry_rates_if_needed();
     void request_current_mode_stream_if_needed();
     void request_rc_channels_stream_if_needed();
+    void request_gps_time_sync_streams_if_needed();
     void suppress_raw_unused_streams_if_needed();
+    bool gps_time_sync_active() const;
     void on_flight_mode_observed(std::uint64_t generation, mavsdk::Telemetry::FlightMode value,
                                  bool from_current_mode);
     void refresh_flight_control_params_cache_if_needed();
@@ -227,6 +230,8 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_message_handle_;
     mavsdk::MavlinkPassthrough::MessageHandle current_mode_message_handle_;
     mavsdk::MavlinkPassthrough::MessageHandle rc_channels_message_handle_;
+    mavsdk::MavlinkPassthrough::MessageHandle gps_raw_int_message_handle_;
+    mavsdk::MavlinkPassthrough::MessageHandle system_time_message_handle_;
     std::optional<TerminalGuidanceStatus> terminal_guidance_status_;
     std::chrono::steady_clock::time_point last_terminal_guidance_invalid_log_{};
     // link_generation_ 标记连通边沿代次（业务重连检测）；connection_generation_ 标记 System 挂载代次（回调生命周期）。
@@ -241,6 +246,10 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     bool current_mode_rate_requested_ = false;
     bool rc_channels_rate_requested_ = false;
     bool raw_unused_streams_suppressed_ = false;
+    ManualTakeover::Clock::time_point last_gps_time_sync_rate_request_{};
+    bool system_time_rate_configured_ = false;
+    bool gps_raw_rate_configured_ = false;
+    bool gps_time_sync_rates_logged_ = false;
     std::optional<SelfCheckAction> self_check_action_;
     std::atomic<bool> connected_{false};
     std::atomic<std::uint64_t> connection_generation_{0};
@@ -282,6 +291,25 @@ class FlightControlModule final : public plane::core::IModule, public FlightCont
     std::condition_variable rc_takeover_cv_;
     RcSmoothTakeoverDetector rc_smooth_takeover_;
     std::optional<RcSmoothTakeoverEvent> rc_smooth_takeover_event_;
+
+    mutable std::mutex time_sync_mutex_;
+    GpsTimeSync gps_time_sync_;
+    std::uint64_t time_sync_link_generation_ = 0;
+    enum class TimeSyncRuntimeState { Idle, Syncing, Paused, WaitingGpsFix, SendError };
+    TimeSyncRuntimeState time_sync_state_ = TimeSyncRuntimeState::Idle;
+    GpsTimeSyncPauseReason last_time_sync_pause_reason_ = GpsTimeSyncPauseReason::None;
+    bool time_sync_has_ever_sent_ = false;
+    bool time_sync_saw_large_offset_ = false;
+    bool time_sync_converged_logged_ = false;
+    int time_sync_consecutive_sent_ = 0;
+    std::uint64_t time_sync_sent_count_ = 0;
+    std::chrono::steady_clock::time_point last_time_sync_heartbeat_at_{};
+    std::chrono::steady_clock::time_point last_time_sync_wait_gps_log_at_{};
+    std::chrono::steady_clock::time_point last_time_sync_utc_warn_at_{};
+    std::chrono::steady_clock::time_point last_time_sync_jump_warn_at_{};
+    std::chrono::steady_clock::time_point last_time_sync_send_warn_at_{};
+    // 仅由 SYSTEM_TIME 回调在释放 time_sync_mutex_ 后单入口访问；stop() 回收 MAVSDK 后显式关闭 fd。
+    ChronySockSender gps_time_sync_sender_;
 
     mutable std::mutex motion_listener_mutex_;
     std::function<void(const OwnMotionState&)> motion_state_listener_;

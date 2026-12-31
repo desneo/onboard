@@ -113,6 +113,9 @@ struct AppConfig {
     int fc_rc_smooth_takeover_high_us = 1700;
     int fc_rc_smooth_takeover_low_us = 1300;
     int fc_rc_smooth_takeover_debounce_ms = 60;
+    bool fc_gps_time_sync_enabled = true;
+    std::string fc_gps_time_sync_sock_path = "/run/chrony/plane-gps.sock";
+    int fc_gps_time_sync_rate_hz = 5;
 
     /// 是否仿真飞机：udp 链路且 fc_udp_url 端口处于当前 SITL 的 14580-14589，
     /// 或兼容的旧端口 14280-14289 时置为 true，同时用于 AgentInfo.isSim。

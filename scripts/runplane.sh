@@ -6,6 +6,12 @@ plane_service_file=/etc/systemd/system/plane.service
 plane_service_marker='# 由 install-plane-service.sh 管理'
 plane_timezone=Asia/Shanghai
 plane_timezone_fix_command='sudo timedatectl set-timezone Asia/Shanghai'
+plane_chrony_marker='# 由 plane GPS 校时配置管理'
+plane_chrony_conf=/etc/chrony/chrony.conf
+plane_chrony_backup=/etc/chrony/chrony.conf.plane-backup
+plane_chrony_gps_conf=/etc/chrony/conf.d/plane-gps.conf
+plane_chrony_dropin=/etc/systemd/system/chrony.service.d/plane-gps.conf
+plane_chrony_sock=/run/chrony/plane-gps.sock
 
 plane_timezone_warn() {
     printf '警告: %s\n' "$1" >&2
@@ -25,6 +31,98 @@ plane_timezone_check() {
 plane_timezone_configure() {
     if ! timedatectl set-timezone "$plane_timezone"; then
         plane_timezone_warn '设置时区为 Asia/Shanghai（UTC+8 北京时间）失败，将继续安装服务'
+    fi
+    return 0
+}
+
+plane_chrony_configure() {
+    local require_installed=0 deploy_user='' deploy_group='' actual_perm=''
+    if [[ "${1:-}" == --require ]]; then
+        require_installed=1
+        shift
+    fi
+    deploy_user=${1:-}
+    if [[ -z "$deploy_user" ]]; then
+        plane_service_error 'plane_chrony_configure 缺少部署账号参数'
+        return 1
+    fi
+    if ! command -v chronyd >/dev/null 2>&1; then
+        if (( require_installed )); then
+            plane_service_error '未安装 chronyd，无法配置飞控 GPS 校时源'
+            return 1
+        fi
+        printf '提示: 当前系统未安装 chrony，跳过飞控 GPS 校时服务配置（如需启用请先安装 chrony）\n' >&2
+        return 0
+    fi
+    deploy_group=$(id -gn -- "$deploy_user") || {
+        plane_service_error "无法解析账号 ${deploy_user} 所属用户组"
+        return 1
+    }
+    umask 022
+    mkdir -p /etc/chrony/conf.d /etc/systemd/system/chrony.service.d
+    if [[ -f "$plane_chrony_conf" && ! -f "$plane_chrony_backup" ]] &&
+        ! grep -Fq -- "$plane_chrony_marker" "$plane_chrony_conf"; then
+        cp -a -- "$plane_chrony_conf" "$plane_chrony_backup"
+    fi
+    cat > "$plane_chrony_conf" <<EOF
+${plane_chrony_marker}（禁用外部 NTP，仅使用本机飞控 GPS SOCK refclock）
+include ${plane_chrony_gps_conf}
+keyfile /etc/chrony/chrony.keys
+driftfile /var/lib/chrony/chrony.drift
+ntsdumpdir /var/lib/chrony
+logdir /var/log/chrony
+maxupdateskew 100.0
+rtcsync
+makestep 0.5 3
+leapsectz right/UTC
+EOF
+    cat > "$plane_chrony_gps_conf" <<EOF
+${plane_chrony_marker}
+refclock SOCK ${plane_chrony_sock} refid PGPS poll 1 filter 10 precision 1e-2 delay 0.05
+EOF
+    cat > "$plane_chrony_dropin" <<EOF
+${plane_chrony_marker}
+[Service]
+ExecStartPost=/bin/sh -c 'i=0; while [ "\$i" -lt 40 ] && [ ! -S ${plane_chrony_sock} ]; do sleep 0.05; i=\$((i + 1)); done; [ -S ${plane_chrony_sock} ] && chmod 0755 /run/chrony && chgrp ${deploy_group} ${plane_chrony_sock} && chmod 0660 ${plane_chrony_sock}'
+EOF
+    systemctl daemon-reload
+    systemctl enable chrony.service >/dev/null 2>&1 || true
+    if ! systemctl restart chrony.service; then
+        plane_service_error '重启 chrony.service 失败，飞控 GPS 校时源未就绪'
+        return 1
+    fi
+    if [[ ! -S "$plane_chrony_sock" ]]; then
+        plane_service_error "未找到 chrony SOCK 套接字: ${plane_chrony_sock}"
+        return 1
+    fi
+    actual_perm=$(stat -c '%G %a' -- "$plane_chrony_sock" 2>/dev/null || true)
+    if [[ "$actual_perm" != "${deploy_group} 660" ]]; then
+        plane_service_error "chrony SOCK 权限异常: 期望 '${deploy_group} 660'，实际 '${actual_perm:-未知}'"
+        return 1
+    fi
+    return 0
+}
+
+plane_chrony_restore() {
+    local changed=0
+    if [[ -f "$plane_chrony_gps_conf" ]] && grep -Fq -- "$plane_chrony_marker" "$plane_chrony_gps_conf"; then
+        rm -f -- "$plane_chrony_gps_conf"
+        changed=1
+    fi
+    if [[ -f "$plane_chrony_dropin" ]] && grep -Fq -- "$plane_chrony_marker" "$plane_chrony_dropin"; then
+        rm -f -- "$plane_chrony_dropin"
+        changed=1
+    fi
+    if [[ -f "$plane_chrony_conf" ]] && grep -Fq -- "$plane_chrony_marker" "$plane_chrony_conf" &&
+        [[ -f "$plane_chrony_backup" ]]; then
+        mv -f -- "$plane_chrony_backup" "$plane_chrony_conf"
+        changed=1
+    fi
+    if (( changed )); then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if systemctl is-active --quiet chrony.service || systemctl is-enabled --quiet chrony.service 2>/dev/null; then
+            systemctl restart chrony.service >/dev/null 2>&1 || true
+        fi
     fi
     return 0
 }

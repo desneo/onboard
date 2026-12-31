@@ -198,6 +198,11 @@ if(BUILD_TESTING)
   target_link_libraries(smooth_brake_test PRIVATE plane::common_include)
   add_test(NAME smooth_brake COMMAND smooth_brake_test)
 
+  add_executable(chrony_time_sync_test tests/unit/chrony_time_sync_test.cpp)
+  target_include_directories(chrony_time_sync_test PRIVATE src)
+  target_compile_options(chrony_time_sync_test PRIVATE -Wall -Wextra)
+  add_test(NAME chrony_time_sync COMMAND chrony_time_sync_test)
+
   add_executable(rc_smooth_takeover_test tests/unit/rc_smooth_takeover_test.cpp)
   target_include_directories(rc_smooth_takeover_test PRIVATE src)
   target_compile_options(rc_smooth_takeover_test PRIVATE -Wall -Wextra)

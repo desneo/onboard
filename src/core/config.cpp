@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <sys/un.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -434,6 +435,9 @@ std::string canonical_key(const std::string& section, const std::string& key) {
         {"flight_control.rc_smooth_takeover_high_us", "fc_rc_smooth_takeover_high_us"},
         {"flight_control.rc_smooth_takeover_low_us", "fc_rc_smooth_takeover_low_us"},
         {"flight_control.rc_smooth_takeover_debounce_ms", "fc_rc_smooth_takeover_debounce_ms"},
+        {"flight_control.gps_time_sync_enabled", "fc_gps_time_sync_enabled"},
+        {"flight_control.gps_time_sync_sock_path", "fc_gps_time_sync_sock_path"},
+        {"flight_control.gps_time_sync_rate_hz", "fc_gps_time_sync_rate_hz"},
         {"behavior_tree.tree_update_rate_hz", "bt_update_rate_hz"},
         {"behavior_tree.node_timeout_ms", "bt_node_timeout_ms"},
         {"behavior_tree.mission_start_timeout_ms", "bt_mission_start_timeout_ms"},
@@ -728,6 +732,26 @@ std::string read_main_config(const std::string& path, AppConfig& out, bool& onbo
                 throw std::invalid_argument("flight_control.rc_smooth_takeover_debounce_ms 必须为非负整数");
             }
             out.fc_rc_smooth_takeover_debounce_ms = debounce_ms;
+        } else if (key == "fc_gps_time_sync_enabled") {
+            if (value == "true") {
+                out.fc_gps_time_sync_enabled = true;
+            } else if (value == "false") {
+                out.fc_gps_time_sync_enabled = false;
+            } else {
+                throw std::invalid_argument("flight_control.gps_time_sync_enabled 必须为 true 或 false");
+            }
+        } else if (key == "fc_gps_time_sync_sock_path") {
+            if (value.empty() || value.front() != '/' || value.size() >= sizeof(sockaddr_un::sun_path)) {
+                throw std::invalid_argument(
+                    "flight_control.gps_time_sync_sock_path 必须为非空绝对路径且长度小于 108 字节");
+            }
+            out.fc_gps_time_sync_sock_path = value;
+        } else if (key == "fc_gps_time_sync_rate_hz") {
+            const int rate_hz = parse_positive_int(value);
+            if (rate_hz < 1 || rate_hz > 10) {
+                throw std::invalid_argument("flight_control.gps_time_sync_rate_hz 必须为 1 到 10 的整数");
+            }
+            out.fc_gps_time_sync_rate_hz = rate_hz;
         } else if (key == "bt_update_rate_hz") {
             const int rate_hz = parse_positive_int(value);
             if (rate_hz == 0) {

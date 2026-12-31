@@ -72,6 +72,7 @@ if [[ "$1" == uninstall ]]; then
         rm -- "$plane_service_file"
         systemctl daemon-reload
     fi
+    plane_chrony_restore
     printf '%s 已卸载\n' "$plane_service_unit"
     exit 0
 fi
@@ -129,6 +130,7 @@ staging=$(mktemp -d)
 unit_changed=0
 config_created=0
 core_applied=0
+chrony_applied=0
 service_started=0
 rollback() {
     local rc=$?
@@ -139,6 +141,9 @@ rollback() {
             if [[ "$plane_service_enabled" != enabled ]]; then
                 systemctl disable "$plane_service_unit"
             fi
+        fi
+        if (( chrony_applied )); then
+            plane_chrony_restore
         fi
         if (( core_applied )); then
             if ! sysctl -q -w "kernel.core_pattern=$current_core"; then
@@ -166,8 +171,8 @@ cat > "$staging/$plane_service_unit" <<EOF
 ${plane_service_marker}
 [Unit]
 Description=机载程序
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target chrony.service
+After=network-online.target chrony.service
 StartLimitIntervalSec=60s
 StartLimitBurst=5
 
@@ -200,6 +205,16 @@ if ! cmp -s -- "$staging/$plane_service_unit" "$plane_service_file"; then
 fi
 
 plane_timezone_configure
+
+# 若板卡已安装 chrony，复用 runplane.sh 单一事实来源配置纯本机飞控 GPS SOCK refclock（无外部 NTP）。
+if command -v chronyd >/dev/null 2>&1; then
+    chrony_applied=1
+    if ! plane_chrony_configure "$service_user"; then
+        plane_service_error '配置 chrony 飞控 GPS 校时源失败'
+    fi
+else
+    plane_chrony_configure "$service_user"
+fi
 
 if (( ! core_managed )); then
     printf '%s\n%s%s\n%s\n' "$plane_service_marker" "$previous_prefix" "$previous_core" "$core_assignment" > "$staging/core.conf"

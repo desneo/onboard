@@ -7,9 +7,11 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <magic_enum/magic_enum.hpp>
+#include <system_error>
 #include <utility>
 
 #include "algorithm/midcourse_alg.h"
@@ -47,6 +49,12 @@ constexpr int kCurrentModeRateHz = 20;
 constexpr float kCurrentModeIntervalUs = 1000000.0F / static_cast<float>(kCurrentModeRateHz);
 constexpr int kRcChannelsRateHz = 20;
 constexpr float kRcChannelsIntervalUs = 1000000.0F / static_cast<float>(kRcChannelsRateHz);
+constexpr int kGpsTimeSyncFixRateHz = 1;
+constexpr auto kGpsTimeSyncRateRetryInterval = std::chrono::seconds(5);
+constexpr auto kTimeSyncLogInterval = std::chrono::seconds(60);
+constexpr int kTimeSyncRecoveryFrames = 5;
+constexpr double kTimeSyncLargeOffsetMs = 500.0;
+constexpr double kTimeSyncConvergedOffsetMs = 50.0;
 constexpr auto kCurrentModeFreshness = std::chrono::seconds(3);
 constexpr double kDisableStreamRateHz = -1.0;
 constexpr float kDisableMessageIntervalUs = -1.0F;
@@ -172,10 +180,20 @@ RcSmoothTakeoverConfig make_rc_smooth_takeover_config(const plane::core::AppConf
     return out;
 }
 
+GpsTimeSyncConfig make_gps_time_sync_config(const plane::core::AppConfig& config) {
+    GpsTimeSyncConfig out{};
+    out.enabled = config.fc_gps_time_sync_enabled && !config.is_sim;
+    out.sock_path = config.fc_gps_time_sync_sock_path;
+    return out;
+}
+
 }  // namespace
 
 FlightControlModule::FlightControlModule(plane::core::EventBus& event_bus, const plane::core::AppConfig& config)
-    : event_bus_(event_bus), config_(config), rc_smooth_takeover_(make_rc_smooth_takeover_config(config)) {}
+    : event_bus_(event_bus),
+      config_(config),
+      rc_smooth_takeover_(make_rc_smooth_takeover_config(config)),
+      gps_time_sync_(make_gps_time_sync_config(config)) {}
 
 FlightControlModule::~FlightControlModule() { stop(); }
 
@@ -219,6 +237,12 @@ bool FlightControlModule::start() {
     SPDLOG_INFO("飞控连接参数: url={} fc_heartbeat_timeout_ms={} telemetry_rate_hz={} attitude_rate_hz={}", url,
                 config_.fc_heartbeat_timeout_ms, config_.fc_telemetry_rate_hz,
                 plane::core::effective_fc_attitude_rate_hz(config_));
+    if (gps_time_sync_active()) {
+        SPDLOG_INFO("飞控 GPS 校时已启用: sock_path={} system_time_rate_hz={} gps_fix_rate_hz={}",
+                    config_.fc_gps_time_sync_sock_path, config_.fc_gps_time_sync_rate_hz, kGpsTimeSyncFixRateHz);
+    } else if (config_.fc_gps_time_sync_enabled && config_.is_sim) {
+        SPDLOG_INFO("仿真模式已自动禁用飞控 GPS 校时（避免仿真时间改写板卡时钟）");
+    }
 
     {
         std::lock_guard<std::mutex> lock(plugin_set_mutex_);
@@ -277,6 +301,7 @@ void FlightControlModule::stop() {
         std::lock_guard<std::mutex> lock(plugin_set_mutex_);
         mavsdk_.reset();
     }
+    gps_time_sync_sender_.close_fd();
 }
 
 void FlightControlModule::release() {}
@@ -578,6 +603,7 @@ void FlightControlModule::monitor_loop() {
         request_current_mode_stream_if_needed();
         request_rc_channels_stream_if_needed();
         suppress_raw_unused_streams_if_needed();
+        request_gps_time_sync_streams_if_needed();
         refresh_flight_control_params_cache_if_needed();
     }
 }
@@ -756,11 +782,258 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
                 }
             });
     }
+    mavsdk::MavlinkPassthrough::MessageHandle gps_raw_int_handle{};
+    mavsdk::MavlinkPassthrough::MessageHandle system_time_handle{};
+    if (gps_time_sync_active()) {
+        gps_raw_int_handle = bundle->passthrough->subscribe_message(
+            MAVLINK_MSG_ID_GPS_RAW_INT,
+            [this, generation, target_system_id, target_component_id](const mavlink_message_t& message) {
+                if (message.sysid != target_system_id || message.compid != target_component_id) {
+                    return;
+                }
+                std::uint64_t observed_link_gen = 0;
+                {
+                    std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+                    if (!connected_ || connection_generation_ != generation) {
+                        return;
+                    }
+                    observed_link_gen = link_generation_;
+                }
+                mavlink_gps_raw_int_t gps{};
+                mavlink_msg_gps_raw_int_decode(&message, &gps);
+                bool fix_degraded = false;
+                {
+                    std::lock_guard<std::mutex> lock(time_sync_mutex_);
+                    if (!connected_.load() || connection_generation_.load() != generation ||
+                        time_sync_link_generation_ != observed_link_gen) {
+                        return;
+                    }
+                    fix_degraded =
+                        gps_time_sync_.observe_gps_fix(gps.fix_type, gps.satellites_visible, GpsTimeSync::Clock::now());
+                }
+                if (fix_degraded) {
+                    SPDLOG_WARN("飞控 GPS 定位退化，已暂停飞控 GPS 校时: fix_type={} satellites_visible={}",
+                                static_cast<unsigned int>(gps.fix_type),
+                                static_cast<unsigned int>(gps.satellites_visible));
+                }
+            });
+        system_time_handle = bundle->passthrough->subscribe_message(
+            MAVLINK_MSG_ID_SYSTEM_TIME,
+            [this, generation, target_system_id, target_component_id](const mavlink_message_t& message) {
+                if (message.sysid != target_system_id || message.compid != target_component_id) {
+                    return;
+                }
+                struct timeval wall_now{};
+                ::gettimeofday(&wall_now, nullptr);
+                const auto mono_now = GpsTimeSync::Clock::now();
+                std::uint64_t observed_link_gen = 0;
+                GpsTimeSyncGate gate{};
+                gate.task_or_command_active = active_execution_id_.load(std::memory_order_acquire) != 0;
+                {
+                    std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+                    if (!connected_ || connection_generation_ != generation) {
+                        return;
+                    }
+                    observed_link_gen = link_generation_;
+                    gate.armed_known = cache_.armed_updated != ManualTakeover::Clock::time_point{};
+                    gate.armed = cache_.armed;
+                    gate.ground_known = cache_.ground_updated != ManualTakeover::Clock::time_point{};
+                    gate.on_ground = !cache_.in_air && cache_.landed_state == mavsdk::Telemetry::LandedState::OnGround;
+                }
+                mavlink_system_time_t sys_time{};
+                mavlink_msg_system_time_decode(&message, &sys_time);
+
+                GpsTimeSync::Decision decision{};
+                bool log_paused = false;
+                bool log_waiting_gps = false;
+                bool log_invalid_utc = false;
+                bool log_clock_jump = false;
+                {
+                    std::lock_guard<std::mutex> lock(time_sync_mutex_);
+                    if (!connected_.load() || connection_generation_.load() != generation ||
+                        time_sync_link_generation_ != observed_link_gen) {
+                        return;
+                    }
+                    decision = gps_time_sync_.observe_system_time(sys_time.time_unix_usec, mono_now, wall_now, gate);
+                    if (decision.outcome == GpsTimeSync::Outcome::PausedByTaskOrFlight) {
+                        if (time_sync_state_ != TimeSyncRuntimeState::Paused ||
+                            last_time_sync_pause_reason_ != decision.pause_reason) {
+                            time_sync_state_ = TimeSyncRuntimeState::Paused;
+                            last_time_sync_pause_reason_ = decision.pause_reason;
+                            time_sync_consecutive_sent_ = 0;
+                            log_paused = true;
+                        }
+                    } else if (decision.outcome == GpsTimeSync::Outcome::WaitingGpsFix) {
+                        const bool entered = time_sync_state_ != TimeSyncRuntimeState::WaitingGpsFix;
+                        time_sync_state_ = TimeSyncRuntimeState::WaitingGpsFix;
+                        last_time_sync_pause_reason_ = GpsTimeSyncPauseReason::None;
+                        time_sync_consecutive_sent_ = 0;
+                        if (entered || last_time_sync_wait_gps_log_at_ == std::chrono::steady_clock::time_point{} ||
+                            mono_now - last_time_sync_wait_gps_log_at_ >= kTimeSyncLogInterval) {
+                            last_time_sync_wait_gps_log_at_ = mono_now;
+                            log_waiting_gps = true;
+                        }
+                    } else if (decision.outcome == GpsTimeSync::Outcome::InvalidUtcRange) {
+                        time_sync_consecutive_sent_ = 0;
+                        if (last_time_sync_utc_warn_at_ == std::chrono::steady_clock::time_point{} ||
+                            mono_now - last_time_sync_utc_warn_at_ >= kTimeSyncLogInterval) {
+                            last_time_sync_utc_warn_at_ = mono_now;
+                            log_invalid_utc = true;
+                        }
+                    } else if (decision.outcome == GpsTimeSync::Outcome::ClockJumpReset) {
+                        time_sync_consecutive_sent_ = 0;
+                        if (last_time_sync_jump_warn_at_ == std::chrono::steady_clock::time_point{} ||
+                            mono_now - last_time_sync_jump_warn_at_ >= kTimeSyncLogInterval) {
+                            last_time_sync_jump_warn_at_ = mono_now;
+                            log_clock_jump = true;
+                        }
+                    }
+                }
+
+                if (log_paused) {
+                    SPDLOG_INFO("暂停飞控 GPS 校时投递（保持当前已驯服时钟）: reason={} offset_ms={:.2f}",
+                                gps_time_sync_pause_reason_text(decision.pause_reason),
+                                normalize_log_zero(decision.offset_ms, 2));
+                    return;
+                }
+                if (log_waiting_gps) {
+                    SPDLOG_INFO("暂未投递飞控 GPS 校时样本: reason=等待有效 3D Fix fix_type={} satellites_visible={}",
+                                static_cast<unsigned int>(decision.fix_type),
+                                static_cast<unsigned int>(decision.satellites_visible));
+                    return;
+                }
+                if (log_invalid_utc) {
+                    SPDLOG_WARN("忽略非法飞控 SYSTEM_TIME 时间戳（超出有效 UTC 范围）: time_unix_usec={}",
+                                decision.curr_unix_usec);
+                    return;
+                }
+                if (log_clock_jump) {
+                    SPDLOG_WARN(
+                        "检测到飞控 SYSTEM_TIME 跳变或回退，已重置基线重新预热（不更新本次样本）: "
+                        "prev_unix_usec={} curr_unix_usec={} delta_unix_ms={:.2f} delta_mono_ms={:.2f}",
+                        decision.prev_unix_usec, decision.curr_unix_usec,
+                        normalize_log_zero(decision.delta_unix_ms, 2), normalize_log_zero(decision.delta_mono_ms, 2));
+                    return;
+                }
+                if (decision.outcome != GpsTimeSync::Outcome::ReadyToSend || !decision.sample) {
+                    return;
+                }
+
+                // 在释放全部业务锁后执行非阻塞 Unix Datagram 投递，遵循 ARCHITECTURE 锁外 I/O 契约。
+                int send_errno = 0;
+                const bool sent_ok =
+                    gps_time_sync_sender_.send(config_.fc_gps_time_sync_sock_path, *decision.sample, send_errno);
+
+                bool log_first_sent = false;
+                bool log_resumed = false;
+                std::string resumed_from;
+                bool log_converged = false;
+                bool log_heartbeat = false;
+                bool log_send_failed = false;
+                std::uint64_t sent_count = 0;
+                {
+                    std::lock_guard<std::mutex> lock(time_sync_mutex_);
+                    if (!connected_.load() || connection_generation_.load() != generation ||
+                        time_sync_link_generation_ != observed_link_gen) {
+                        return;
+                    }
+                    if (!sent_ok) {
+                        time_sync_state_ = TimeSyncRuntimeState::SendError;
+                        time_sync_consecutive_sent_ = 0;
+                        if (last_time_sync_send_warn_at_ == std::chrono::steady_clock::time_point{} ||
+                            mono_now - last_time_sync_send_warn_at_ >= kTimeSyncLogInterval) {
+                            last_time_sync_send_warn_at_ = mono_now;
+                            log_send_failed = true;
+                        }
+                    } else {
+                        ++time_sync_sent_count_;
+                        sent_count = time_sync_sent_count_;
+                        ++time_sync_consecutive_sent_;
+                        const double abs_offset_ms = std::abs(decision.offset_ms);
+                        if (abs_offset_ms > kTimeSyncLargeOffsetMs) {
+                            time_sync_saw_large_offset_ = true;
+                            time_sync_converged_logged_ = false;
+                        } else if (time_sync_saw_large_offset_ && !time_sync_converged_logged_ &&
+                                   abs_offset_ms <= kTimeSyncConvergedOffsetMs) {
+                            time_sync_converged_logged_ = true;
+                            log_converged = true;
+                        }
+
+                        if (!time_sync_has_ever_sent_) {
+                            time_sync_has_ever_sent_ = true;
+                            time_sync_state_ = TimeSyncRuntimeState::Syncing;
+                            last_time_sync_pause_reason_ = GpsTimeSyncPauseReason::None;
+                            last_time_sync_heartbeat_at_ = mono_now;
+                            log_first_sent = true;
+                        } else if (time_sync_state_ == TimeSyncRuntimeState::SendError) {
+                            // 从发送故障恢复须连续稳定 5 帧，避免抖动击穿 60 s 限频触发高频 fflush。
+                            if (time_sync_consecutive_sent_ >= kTimeSyncRecoveryFrames) {
+                                time_sync_state_ = TimeSyncRuntimeState::Syncing;
+                                last_time_sync_heartbeat_at_ = mono_now;
+                                resumed_from = "投递失败";
+                                log_resumed = true;
+                            }
+                        } else if (time_sync_state_ == TimeSyncRuntimeState::Paused ||
+                                   time_sync_state_ == TimeSyncRuntimeState::WaitingGpsFix) {
+                            resumed_from = time_sync_state_ == TimeSyncRuntimeState::Paused
+                                               ? std::string(gps_time_sync_pause_reason_text(last_time_sync_pause_reason_))
+                                               : std::string("等待有效 3D Fix");
+                            time_sync_state_ = TimeSyncRuntimeState::Syncing;
+                            last_time_sync_pause_reason_ = GpsTimeSyncPauseReason::None;
+                            last_time_sync_heartbeat_at_ = mono_now;
+                            log_resumed = true;
+                        } else {
+                            time_sync_state_ = TimeSyncRuntimeState::Syncing;
+                            if (last_time_sync_heartbeat_at_ == std::chrono::steady_clock::time_point{} ||
+                                mono_now - last_time_sync_heartbeat_at_ >= kTimeSyncLogInterval) {
+                                last_time_sync_heartbeat_at_ = mono_now;
+                                log_heartbeat = true;
+                            }
+                        }
+                    }
+                }
+
+                if (log_send_failed) {
+                    SPDLOG_WARN("飞控 GPS 校时投递 chrony 失败（将自动重试）: sock_path={} errno={} ({})",
+                                config_.fc_gps_time_sync_sock_path, send_errno,
+                                std::generic_category().message(send_errno));
+                    return;
+                }
+                if (log_first_sent) {
+                    SPDLOG_INFO(
+                        "飞控 GPS 校时样本已首次投递至 chrony: sock_path={} offset_ms={:.2f} fix_type={} "
+                        "satellites_visible={}",
+                        config_.fc_gps_time_sync_sock_path, normalize_log_zero(decision.offset_ms, 2),
+                        static_cast<unsigned int>(decision.fix_type),
+                        static_cast<unsigned int>(decision.satellites_visible));
+                } else if (log_resumed) {
+                    SPDLOG_INFO(
+                        "飞控 GPS 校时投递已恢复正常: previous_reason={} offset_ms={:.2f} fix_type={} "
+                        "satellites_visible={}",
+                        resumed_from, normalize_log_zero(decision.offset_ms, 2),
+                        static_cast<unsigned int>(decision.fix_type),
+                        static_cast<unsigned int>(decision.satellites_visible));
+                } else if (log_heartbeat) {
+                    SPDLOG_INFO(
+                        "飞控 GPS 校时运行正常: offset_ms={:.2f} sent_count={} fix_type={} satellites_visible={}",
+                        normalize_log_zero(decision.offset_ms, 2), sent_count,
+                        static_cast<unsigned int>(decision.fix_type),
+                        static_cast<unsigned int>(decision.satellites_visible));
+                }
+                if (log_converged) {
+                    SPDLOG_INFO("板卡时钟已通过飞控 GPS 收敛对齐: offset_ms={:.2f} fix_type={} satellites_visible={}",
+                                normalize_log_zero(decision.offset_ms, 2),
+                                static_cast<unsigned int>(decision.fix_type),
+                                static_cast<unsigned int>(decision.satellites_visible));
+                }
+            });
+    }
 
     // 先注册 subscribe_is_connected 再同步当前连接状态，避免建链边沿丢失窗口。
     const auto is_connected_handle = system->subscribe_is_connected([this, generation](bool connected) {
         std::optional<plane::common::Alert> link_alert;
         plane::common::VehicleState monitor_snapshot;
+        std::uint64_t new_link_gen = 0;
         {
             std::lock_guard<std::mutex> lock(control_mutex_);
             if (connection_generation_ != generation) {
@@ -769,6 +1042,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
             {
                 std::unique_lock<std::shared_mutex> cache_lock(cache_mutex_);
                 link_alert = update_link_state_locked(connected);
+                new_link_gen = link_generation_;
                 monitor_snapshot = build_own_state_locked();
             }
             if (!connected && control_gate_ == ControlGate::CheckingHold) {
@@ -779,6 +1053,20 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
             manual_takeover_.reset_link();
             last_current_mode_at_ = {};
             apply_takeover_result_locked({});
+        }
+        {
+            std::lock_guard<std::mutex> lock(time_sync_mutex_);
+            time_sync_link_generation_ = new_link_gen;
+            if (!connected) {
+                gps_time_sync_.reset_link();
+                time_sync_state_ = TimeSyncRuntimeState::Idle;
+                last_time_sync_pause_reason_ = GpsTimeSyncPauseReason::None;
+                time_sync_consecutive_sent_ = 0;
+                last_time_sync_wait_gps_log_at_ = {};
+                last_time_sync_utc_warn_at_ = {};
+                last_time_sync_jump_warn_at_ = {};
+                last_time_sync_send_warn_at_ = {};
+            }
         }
         if (!connected) {
             {
@@ -817,6 +1105,7 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
 
     std::optional<plane::common::Alert> link_alert;
     plane::common::VehicleState monitor_snapshot;
+    std::uint64_t initial_link_gen = 0;
     {
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         last_current_mode_at_ = {};
@@ -825,9 +1114,20 @@ void FlightControlModule::attach_system(const std::shared_ptr<mavsdk::System>& s
         terminal_guidance_message_handle_ = terminal_guidance_handle;
         current_mode_message_handle_ = current_mode_handle;
         rc_channels_message_handle_ = rc_channels_handle;
+        gps_raw_int_message_handle_ = gps_raw_int_handle;
+        system_time_message_handle_ = system_time_handle;
         terminal_guidance_status_.reset();
         link_alert = update_link_state_locked(connected);
+        initial_link_gen = link_generation_;
         monitor_snapshot = build_own_state_locked();
+    }
+    {
+        std::lock_guard<std::mutex> lock(time_sync_mutex_);
+        time_sync_link_generation_ = initial_link_gen;
+        gps_time_sync_.reset_link();
+        time_sync_state_ = TimeSyncRuntimeState::Idle;
+        last_time_sync_pause_reason_ = GpsTimeSyncPauseReason::None;
+        time_sync_consecutive_sent_ = 0;
     }
     event_bus_.publish(plane::state::events::kOwnStateChanged, monitor_snapshot);
     publish_diagnostic(link_alert);
@@ -1078,6 +1378,8 @@ void FlightControlModule::detach_system() {
     mavsdk::MavlinkPassthrough::MessageHandle terminal_guidance_handle;
     mavsdk::MavlinkPassthrough::MessageHandle current_mode_handle;
     mavsdk::MavlinkPassthrough::MessageHandle rc_channels_handle;
+    mavsdk::MavlinkPassthrough::MessageHandle gps_raw_int_handle;
+    mavsdk::MavlinkPassthrough::MessageHandle system_time_handle;
     std::optional<plane::common::Alert> link_alert;
     {
         std::lock_guard<std::mutex> lock(control_mutex_);
@@ -1091,6 +1393,10 @@ void FlightControlModule::detach_system() {
             current_mode_message_handle_ = {};
             rc_channels_handle = rc_channels_message_handle_;
             rc_channels_message_handle_ = {};
+            gps_raw_int_handle = gps_raw_int_message_handle_;
+            gps_raw_int_message_handle_ = {};
+            system_time_handle = system_time_message_handle_;
+            system_time_message_handle_ = {};
             terminal_guidance_status_.reset();
         }
         if (control_gate_ == ControlGate::CheckingHold) {
@@ -1120,6 +1426,26 @@ void FlightControlModule::detach_system() {
     }
     if (plugins && plugins->passthrough && rc_channels_handle.valid()) {
         plugins->passthrough->unsubscribe_message(MAVLINK_MSG_ID_RC_CHANNELS, rc_channels_handle);
+    }
+    if (plugins && plugins->passthrough && gps_raw_int_handle.valid()) {
+        plugins->passthrough->unsubscribe_message(MAVLINK_MSG_ID_GPS_RAW_INT, gps_raw_int_handle);
+    }
+    if (plugins && plugins->passthrough && system_time_handle.valid()) {
+        plugins->passthrough->unsubscribe_message(MAVLINK_MSG_ID_SYSTEM_TIME, system_time_handle);
+    }
+    // 退订回调后再重置校时状态机与连接代次，杜绝旧连接在途回调回写陈旧 GPS Fix。
+    {
+        std::lock_guard<std::mutex> lock(time_sync_mutex_);
+        ++time_sync_link_generation_;
+        gps_time_sync_.reset_link();
+        time_sync_state_ = TimeSyncRuntimeState::Idle;
+        last_time_sync_pause_reason_ = GpsTimeSyncPauseReason::None;
+        time_sync_consecutive_sent_ = 0;
+        last_time_sync_heartbeat_at_ = {};
+        last_time_sync_wait_gps_log_at_ = {};
+        last_time_sync_utc_warn_at_ = {};
+        last_time_sync_jump_warn_at_ = {};
+        last_time_sync_send_warn_at_ = {};
     }
     OffboardHandle old_offboard;
     {
@@ -1195,6 +1521,10 @@ std::optional<plane::common::Alert> FlightControlModule::update_link_state_locke
     current_mode_rate_requested_ = false;
     rc_channels_rate_requested_ = false;
     raw_unused_streams_suppressed_ = false;
+    last_gps_time_sync_rate_request_ = {};
+    system_time_rate_configured_ = false;
+    gps_raw_rate_configured_ = false;
+    gps_time_sync_rates_logged_ = false;
     return diagnostic;
 }
 
@@ -1521,6 +1851,95 @@ void FlightControlModule::request_rc_channels_stream_if_needed() {
     }
 }
 
+bool FlightControlModule::gps_time_sync_active() const {
+    return config_.fc_gps_time_sync_enabled && !config_.is_sim;
+}
+
+void FlightControlModule::request_gps_time_sync_streams_if_needed() {
+    if (!gps_time_sync_active()) {
+        return;
+    }
+    auto plugins = current_plugins();
+    if (!plugins || !plugins->telemetry) {
+        return;
+    }
+    const auto now = ManualTakeover::Clock::now();
+    std::uint64_t generation = 0;
+    std::uint64_t link_gen = 0;
+    bool need_system_time = false;
+    bool need_gps_raw = false;
+    {
+        std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+        // 排在冗余高频流裁剪完成后再请求，避免低波特率链路建连初期拥塞。
+        if (!running_ || !connected_ || self_check_action_ || !raw_unused_streams_suppressed_ ||
+            pending_telemetry_rate_requests_ != 0) {
+            return;
+        }
+        need_system_time = !system_time_rate_configured_;
+        need_gps_raw = !gps_raw_rate_configured_;
+        if (!need_system_time && !need_gps_raw) {
+            return;
+        }
+        if (last_gps_time_sync_rate_request_ != ManualTakeover::Clock::time_point{} &&
+            now - last_gps_time_sync_rate_request_ < kGpsTimeSyncRateRetryInterval) {
+            return;
+        }
+        last_gps_time_sync_rate_request_ = now;
+        generation = connection_generation_.load();
+        link_gen = link_generation_;
+        pending_telemetry_rate_requests_ +=
+            static_cast<std::size_t>(need_system_time) + static_cast<std::size_t>(need_gps_raw);
+    }
+
+    const int system_time_rate_hz = config_.fc_gps_time_sync_rate_hz;
+    auto make_callback = [this, generation, link_gen, system_time_rate_hz](
+                             const char* stream_name, int requested_rate_hz, bool FlightControlModule::*flag) {
+        return [this, generation, link_gen, system_time_rate_hz, stream_name, requested_rate_hz,
+                flag](mavsdk::Telemetry::Result result) {
+            if (!running_) {
+                return;
+            }
+            bool all_configured = false;
+            {
+                std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+                if (connection_generation_ != generation || link_generation_ != link_gen) {
+                    return;
+                }
+                if (pending_telemetry_rate_requests_ > 0) {
+                    --pending_telemetry_rate_requests_;
+                }
+                if (result == mavsdk::Telemetry::Result::Success && connected_) {
+                    this->*flag = true;
+                    if (system_time_rate_configured_ && gps_raw_rate_configured_ && !gps_time_sync_rates_logged_) {
+                        gps_time_sync_rates_logged_ = true;
+                        all_configured = true;
+                    }
+                }
+            }
+            if (result != mavsdk::Telemetry::Result::Success) {
+                SPDLOG_WARN("请求飞控 {} 校时遥测流速率失败（5 s 后重试）: rate_hz={} ({})", stream_name,
+                            requested_rate_hz, result_text(result));
+                return;
+            }
+            if (all_configured) {
+                SPDLOG_INFO("飞控 GPS 校时遥测流速率已设置: system_time_rate_hz={} gps_raw_int_rate_hz={}",
+                            system_time_rate_hz, kGpsTimeSyncFixRateHz);
+            }
+        };
+    };
+
+    if (need_system_time) {
+        plugins->telemetry->set_rate_unix_epoch_time_async(
+            static_cast<double>(system_time_rate_hz),
+            make_callback("SYSTEM_TIME", system_time_rate_hz, &FlightControlModule::system_time_rate_configured_));
+    }
+    if (need_gps_raw) {
+        plugins->telemetry->set_rate_raw_gps_async(
+            static_cast<double>(kGpsTimeSyncFixRateHz),
+            make_callback("GPS_RAW_INT", kGpsTimeSyncFixRateHz, &FlightControlModule::gps_raw_rate_configured_));
+    }
+}
+
 void FlightControlModule::suppress_raw_unused_streams_if_needed() {
     auto plugins = current_plugins();
     if (!plugins || !plugins->passthrough) {
@@ -1557,11 +1976,15 @@ void FlightControlModule::suppress_raw_unused_streams_if_needed() {
 
     const std::uint8_t target_system_id = link->get_target_sysid();
     const std::uint8_t target_component_id = link->get_target_compid();
+    const bool keep_gps_raw_int = gps_time_sync_active();
     bool interrupted_by_self_check = false;
     bool aborted_by_link = false;
     std::size_t accepted_count = 0;
     std::size_t rejected_count = 0;
     for (const std::uint16_t msgid : kSuppressedMsgIds) {
+        if (keep_gps_raw_int && msgid == MAVLINK_MSG_ID_GPS_RAW_INT) {
+            continue;
+        }
         {
             std::shared_lock<std::shared_mutex> lock(cache_mutex_);
             if (!running_ || !connected_ || connection_generation_ != generation || link_generation_ != link_gen) {

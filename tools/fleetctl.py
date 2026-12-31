@@ -650,28 +650,52 @@ def apt_install(
         )
 
 
+def configure_gps_time_sync_chrony(plane: Plane, remote: RemoteExecutor) -> None:
+    """复用 scripts/runplane.sh 单一事实来源，将实机板卡 chrony 配置为纯本机飞控 GPS SOCK refclock（无外部 NTP）。"""
+    runplane_script = (ROOT / "scripts" / "runplane.sh").read_text(encoding="utf-8")
+    script = (
+        "set -euo pipefail\n"
+        "source <(cat <<'__PLANE_RUNPLANE_EOF__'\n"
+        f"{runplane_script}\n"
+        "__PLANE_RUNPLANE_EOF__\n"
+        ")\n"
+        f"plane_chrony_configure --require {shlex.quote(plane.user)}\n"
+    )
+    remote.run_sudo(plane, script, timeout=45)
+    print(f"[deps] {plane.plane_id}: chrony 飞控 GPS 校时源已就绪 (/run/chrony/plane-gps.sock)")
+
+
 def install_system_dependencies(
-    config: FleetConfig, plane: Plane, remote: RemoteExecutor
+    config: FleetConfig,
+    plane: Plane,
+    remote: RemoteExecutor,
+    *,
+    configure_gps_chrony: bool = False,
 ) -> None:
     configure_apt_proxy(config, plane, remote)
     bootstrap_missing = missing_apt_packages(plane, config.apt_bootstrap_packages, remote)
     regular_missing = missing_apt_packages(plane, config.apt_packages, remote)
     if not bootstrap_missing and not regular_missing:
         print(f"[deps] {plane.plane_id}: APT 依赖已完整")
-        return
+    else:
+        apt_update(plane, remote)
+        # 先安装基础包，再补装其他运行依赖。
+        apt_install(plane, bootstrap_missing, remote, label="安装基础依赖")
+        regular_missing = missing_apt_packages(plane, config.apt_packages, remote)
+        apt_install(plane, regular_missing, remote, label="补装运行依赖")
 
-    apt_update(plane, remote)
-    # 先安装基础包，再补装其他运行依赖。
-    apt_install(plane, bootstrap_missing, remote, label="安装基础依赖")
-    regular_missing = missing_apt_packages(plane, config.apt_packages, remote)
-    apt_install(plane, regular_missing, remote, label="补装运行依赖")
+        unresolved = missing_apt_packages(
+            plane, (*config.apt_bootstrap_packages, *config.apt_packages), remote
+        )
+        if unresolved:
+            raise FleetError(f"{plane.plane_id} APT 安装后仍缺少: {', '.join(unresolved)}")
+        print(f"[deps] {plane.plane_id}: APT 依赖安装完成")
 
-    unresolved = missing_apt_packages(
-        plane, (*config.apt_bootstrap_packages, *config.apt_packages), remote
-    )
-    if unresolved:
-        raise FleetError(f"{plane.plane_id} APT 安装后仍缺少: {', '.join(unresolved)}")
-    print(f"[deps] {plane.plane_id}: APT 依赖安装完成")
+    # 仅在非 SITL 实机部署时配置纯 GPS chrony（禁用外部 NTP），避免 SITL 测试板失去原有 NTP 校时源。
+    if configure_gps_chrony and (
+        "chrony" in config.apt_packages or "chrony" in config.apt_bootstrap_packages
+    ):
+        configure_gps_time_sync_chrony(plane, remote)
 
 
 def stop_planes(planes: Sequence[Plane], remote: RemoteExecutor) -> None:
@@ -3107,8 +3131,11 @@ def command_test(args: argparse.Namespace, config: FleetConfig, remote: RemoteEx
         for plane in planes:
             backup_plane_runtime(plane, remote, run_id)
         stop_planes(planes, remote)
-        for plane in planes:
-            install_system_dependencies(config, plane, remote)
+        for plane, item in zip(planes, deployments):
+            is_real_aircraft = not configured_sitl_ports((item.configuration,))
+            install_system_dependencies(
+                config, plane, remote, configure_gps_chrony=is_real_aircraft
+            )
         endpoints = EndpointSet((), ())
         if flight_ports:
             stop_simulator(config, remote)

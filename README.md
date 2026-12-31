@@ -128,7 +128,7 @@ tail -F logs/plane.log
 ```
 
 - **运行账号与权限检查**：安装与卸载均须通过 `sudo` 执行。服务默认以调用 `sudo` 的非 root 部署账号运行，直接以 `root` 执行时取当前运行目录属主账号；若最终账号 `UID=0` 则拒绝安装，并校验该账号对运行目录、`plane`、`config/plane.ini` 及 `logs/core`（自动设为 `0700`）的访问权限。
-- **时区配置**：安装脚本自动执行 `timedatectl set-timezone Asia/Shanghai`（UTC+8 北京时间），设置失败时提示修复命令并继续安装，卸载服务不恢复时区；`runplane.sh` 每次启动时均检查当前时区是否为 `Asia/Shanghai`，不符时输出警告与 `sudo timedatectl set-timezone Asia/Shanghai` 修复提示，但不阻断程序启动。
+- **时区与飞控 GPS 校时（`chrony`）**：安装脚本自动执行 `timedatectl set-timezone Asia/Shanghai`（UTC+8 北京时间），设置失败时提示修复命令并继续安装，卸载服务不恢复时区；`runplane.sh` 每次启动时均检查当前时区是否为 `Asia/Shanghai`，不符时输出警告与 `sudo timedatectl set-timezone Asia/Shanghai` 修复提示，但不阻断程序启动。`runplane.sh` 统一维护 `plane_chrony_configure` / `plane_chrony_restore`（单一事实来源，供 `install-plane-service.sh` 与 `tools/fleetctl.py` 实机部署共用）：若板卡已安装 `chrony`（`tests/fleet.ini` 自动补装 `chrony`，SITL 部署保留原 NTP 不覆写），配置纯本机飞控 GPS `SOCK` refclock（`/run/chrony/plane-gps.sock`，显式 `include` 禁用外部 NTP，`poll 1 filter 10`、`makestep 0.5 3` 与 `rtcsync`）、有界等待授予部署账号组写权限并在 `plane.service` 中加入 `Wants/After=chrony.service`；安装失败回滚或 `uninstall` 自动恢复原 `chrony.conf` 备份并清理受管配置。
 - **启动延迟、故障重启与限流**：开机自启时等待系统运行满 `10` 秒后再以 `./plane --no-console` 启动主程序（异常恢复重启无需重复等待开机延迟）。进程异常退出后等待 `5` 秒自动重启；`60` 秒内最多启动 `5` 次，超限后进入 `failed` 状态，排障后依次执行 `sudo systemctl reset-failed plane.service` 与 `./runplane.sh --service` 恢复。
 - **服务启停与日志查看**：使用 `./runplane.sh --service [plane_dir]` 启动后台服务，`./stopplane.sh` 停止服务（服务优雅停机超时 `10` 秒，主动停止会取消已排队的自动重启并保留下次开机自启）。应用日志写入 `logs/plane.log`，脚本与第三方库标准输出/错误通过 `sudo journalctl -u plane.service -f` 查看。
 - **Core 转储路由与服务卸载**：安装脚本通过 `/etc/sysctl.d/99-zz-plane-core.conf` 设置全局 `kernel.core_pattern`（总字节数须 `≤127`），将崩溃转储直接写入 `<运行目录>/logs/core/core.<进程名>.<PID>.<Unix 时间戳>`（板卡上具备该目录写权限的其他进程共用该路由，文件长期保留由运维清理）；若系统已配置 `|` 管道处理器、已被外部篡改或存在 `/etc/sysctl.conf` 及更高优先级 `sysctl.d` 覆盖冲突，安装脚本报错退出。升级服务前先执行 `./stopplane.sh`，同步新包后重新运行 `sudo ./install-plane-service.sh install`。执行 `sudo ./install-plane-service.sh uninstall` 停止并卸载服务，移除受管的 core 规则并在当前路由未被外部修改时恢复原值，同时完整保留 `config/`、`logs/` 与历史 `logs/core/` 文件。
@@ -197,6 +197,9 @@ pgrep -a -x plane
 | `flight_control.rc_smooth_takeover_high_us` | `1700` | 遥控器平滑接管通道逻辑 `1` 判定下限（μs，`[800, 2200]`） |
 | `flight_control.rc_smooth_takeover_low_us` | `1300` | 遥控器平滑接管通道逻辑 `0` 判定上限（μs，`[800, 2200]`，须 `< high_us`） |
 | `flight_control.rc_smooth_takeover_debounce_ms` | `60` | 遥控器平滑接管通道状态跃迁去抖稳定时长（ms，非负整数） |
+| `flight_control.gps_time_sync_enabled` | `true` | 是否启用实机飞控 GPS 时间同步至板卡 `chrony`（`true` 或 `false`，SITL 仿真强制禁用，仅地面上锁空闲态投递，重启生效） |
+| `flight_control.gps_time_sync_sock_path` | `/run/chrony/plane-gps.sock` | `chronyd` 监听的 `SOCK` refclock 绝对路径（长度须 `< 108` 字节） |
+| `flight_control.gps_time_sync_rate_hz` | `5` | 实机飞控 `SYSTEM_TIME` 校时流请求频率（Hz，`1`～`10` 整数；配套 `GPS_RAW_INT` 按 `1 Hz` 校验 3D Fix） |
 | `behavior_tree.tree_update_rate_hz` | 必填（正整数） | 行为树刷新频率（Hz），同时决定中制导调用周期 `update_dt_s = 1 / tree_update_rate_hz` |
 | `behavior_tree.node_timeout_ms` | `600000` | 普通行为树节点统一超时（ms，含起飞与航线前调高；正式 `Route` 等待飞控任务完成） |
 | `behavior_tree.mission_start_timeout_ms` | `3000` | 下发 `StartMission` 后等待飞控实际进入 `Mission` 模式的确认超时（ms，正整数） |

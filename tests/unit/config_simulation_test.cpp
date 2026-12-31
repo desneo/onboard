@@ -780,6 +780,11 @@ int main() {
              "[geofence]\nmax_height_m = abc\n",
              "[geofence]\nunknown_key = 1\n",
              "[midcourse]\ninit_timeout_ms = 0\n",
+             "[flight_control]\ngps_time_sync_enabled = maybe\n",
+             "[flight_control]\ngps_time_sync_sock_path = relative/chrony.sock\n",
+             "[flight_control]\ngps_time_sync_sock_path = /run/chrony/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock\n",
+             "[flight_control]\ngps_time_sync_rate_hz = 0\n",
+             "[flight_control]\ngps_time_sync_rate_hz = 11\n",
          }) {
         if (!write_main(invalid_extra, tree_options)) return 80;
         if (plane::core::load_config(path, config, &first) ||
@@ -803,7 +808,10 @@ int main() {
                     "rc_smooth_takeover_channel = 8\n"
                     "rc_smooth_takeover_high_us = 1750\n"
                     "rc_smooth_takeover_low_us = 1250\n"
-                    "rc_smooth_takeover_debounce_ms = 80\n",
+                    "rc_smooth_takeover_debounce_ms = 80\n"
+                    "gps_time_sync_enabled = false\n"
+                    "gps_time_sync_sock_path = /run/chrony/custom-gps.sock\n"
+                    "gps_time_sync_rate_hz = 10\n",
                     tree_options) ||
         !plane::core::load_config(path, config, &first) ||
         config.fc_smooth_hover_enter_xy_speed_m_s != 6.5 ||
@@ -821,13 +829,19 @@ int main() {
         config.fc_rc_smooth_takeover_channel != 8 ||
         config.fc_rc_smooth_takeover_high_us != 1750 ||
         config.fc_rc_smooth_takeover_low_us != 1250 ||
-        config.fc_rc_smooth_takeover_debounce_ms != 80) {
+        config.fc_rc_smooth_takeover_debounce_ms != 80 ||
+        config.fc_gps_time_sync_enabled ||
+        config.fc_gps_time_sync_sock_path != "/run/chrony/custom-gps.sock" ||
+        config.fc_gps_time_sync_rate_hz != 10) {
         return 83;
     }
     if (!write_main("", tree_options) || !plane::core::load_config(path, config, &first) ||
         config.fc_rc_smooth_takeover_enabled || config.fc_rc_smooth_takeover_channel != 7 ||
         config.fc_rc_smooth_takeover_high_us != 1700 || config.fc_rc_smooth_takeover_low_us != 1300 ||
         config.fc_rc_smooth_takeover_debounce_ms != 60 ||
+        !config.fc_gps_time_sync_enabled ||
+        config.fc_gps_time_sync_sock_path != "/run/chrony/plane-gps.sock" ||
+        config.fc_gps_time_sync_rate_hz != 5 ||
         config.anti_uav_guidance_mode != plane::core::AntiUavGuidanceMode::MidcoursePx4Terminal ||
         config.e2e_timeout_ms != 300000 || config.e2e_terminal_timeout_ms != 60000 ||
         config.e2e_optical_loss_timeout_ms != 2000 || !config.geofence_enabled ||

@@ -42,6 +42,7 @@
 
 - 支持 UDP 与串口连接 PX4（心跳超时由 `[flight_control].heartbeat_timeout_ms` 配置），监测建连、断连与重连，屏蔽底层通信细节。
 - 建连后按 `[flight_control].telemetry_rate_hz` 请求核心运动遥测（`position`、`velocity_ned`、`attitude_euler`；高响应机载制导分支下 `attitude_euler` 按 `max(telemetry_rate_hz, high_rate_attitude_hz)` 请求），重连或失败自动重试；着地与空速保持低频请求，并停发未使用的冗余高频流。飞行模式优先采用高响应 `CURRENT_MODE` 通道（`3 s` 有效期内屏蔽低频迟到 `HEARTBEAT`），超时或不支持时无缝回退 `HEARTBEAT`。
+- 实机启用 `[flight_control].gps_time_sync_enabled`（默认 `true`，`isSim = true` 仿真模式强制禁用）时，建连在冗余流裁剪后按 `1 Hz` 保留 `GPS_RAW_INT` 校验 `fix_type >= 3`（3D Fix）并按 `[flight_control].gps_time_sync_rate_hz`（`1`～`10 Hz`，默认 `5 Hz`）请求 `SYSTEM_TIME`。**仅在飞控已上报有效解锁/着地遥测且处于地面、已上锁、无活动任务或控制指令的待命态**，经合法 UTC 范围与连续 `3` 帧单调一致性校验（遇时间回退或突跳自动重置基线重预热，不锁死）后，以非阻塞 Unix Datagram 投递至 `[flight_control].gps_time_sync_sock_path`（默认 `/run/chrony/plane-gps.sock`），由板卡 `chronyd`（禁用外部 NTP，`poll 1 filter 10` + `makestep 0.5 3` + `rtcsync`）完成开机对齐与频偏驯服；任务启动、解锁或离地立即停止投递（安全落地重新上锁回到空闲态后自动恢复），正常更新（首次投递、偏差收敛、`60 s` 周期心跳与恢复）及暂停/失星/跳变/投递失败原因均写入运行日志。
 - 建连后缓存 `MPC_XY_VEL_MAX`、`MPC_Z_VEL_MAX_UP`、`MPC_Z_VEL_MAX_DN`、`MPC_ACC_HOR_MAX` 四项 PX4 参数并输出诊断日志（断连失效、重连重读，不覆盖中制导算法限值）；持续采集飞控 `STATUSTEXT` 原级原文写入日志。
 
 ### 3.2 飞机状态
